@@ -1,7 +1,7 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-export class InitialSchema1784189247479 implements MigrationInterface {
-  name = 'InitialSchema1784189247479';
+export class TrueInitialSchema1784189035608 implements MigrationInterface {
+  name = 'TrueInitialSchema1784189035608';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(
@@ -20,22 +20,22 @@ export class InitialSchema1784189247479 implements MigrationInterface {
       `CREATE TABLE "gateways" ("id" uuid NOT NULL DEFAULT uuid_generate_v4(), "eui" character varying(100) NOT NULL, "name" character varying(150) NOT NULL, "is_online" boolean NOT NULL DEFAULT false, "last_seen_at" TIMESTAMP, "created_at" TIMESTAMP NOT NULL DEFAULT now(), "updated_at" TIMESTAMP NOT NULL DEFAULT now(), CONSTRAINT "UQ_78d34acefffe382e9c592c1782c" UNIQUE ("eui"), CONSTRAINT "PK_b53153080a6907017cf44cb7f58" PRIMARY KEY ("id"))`,
     );
     await queryRunner.query(
+      `CREATE TYPE "public"."bin_statuses_status_enum" AS ENUM('available', 'warning', 'full', 'offline')`,
+    );
+    await queryRunner.query(
+      `CREATE TABLE "bin_statuses" ("id" uuid NOT NULL DEFAULT uuid_generate_v4(), "bin_id" uuid NOT NULL, "fill_level_pct" integer NOT NULL DEFAULT '0', "battery_pct" integer, "status" "public"."bin_statuses_status_enum" NOT NULL DEFAULT 'available', "recorded_at" TIMESTAMP NOT NULL DEFAULT now(), CONSTRAINT "UQ_8d424499eccd3922b13177bd4d8" UNIQUE ("bin_id"), CONSTRAINT "REL_8d424499eccd3922b13177bd4d" UNIQUE ("bin_id"), CONSTRAINT "PK_dfc09613e46bf3c18345734eb58" PRIMARY KEY ("id"))`,
+    );
+    await queryRunner.query(
       `CREATE TABLE "sensor_readings" ("id" uuid NOT NULL DEFAULT uuid_generate_v4(), "bin_id" uuid NOT NULL, "fill_level_pct" integer NOT NULL, "battery_pct" integer, "raw_payload" text, "recorded_at" TIMESTAMP NOT NULL DEFAULT now(), CONSTRAINT "PK_ae97fcc8df9e5662d9d007d102b" PRIMARY KEY ("id"))`,
+    );
+    await queryRunner.query(
+      `CREATE TABLE "smart_bins" ("id" uuid NOT NULL DEFAULT uuid_generate_v4(), "owner_id" uuid NOT NULL, "station_id" uuid, "gateway_id" uuid, "device_eui" character varying(100) NOT NULL, "name" character varying(150) NOT NULL, "latitude" numeric(9,6), "longitude" numeric(9,6), "bin_depth_cm" numeric(6,2) NOT NULL DEFAULT '100', "warning_threshold" integer NOT NULL DEFAULT '80', "critical_threshold" integer NOT NULL DEFAULT '90', "created_at" TIMESTAMP NOT NULL DEFAULT now(), "updated_at" TIMESTAMP NOT NULL DEFAULT now(), CONSTRAINT "UQ_0e90baccf1924f47fc1d892c1c8" UNIQUE ("device_eui"), CONSTRAINT "PK_277992546b698569d3f61406684" PRIMARY KEY ("id"))`,
     );
     await queryRunner.query(
       `CREATE TYPE "public"."alerts_type_enum" AS ENUM('bin_warning', 'bin_full', 'bin_offline', 'battery_low', 'gateway_offline')`,
     );
     await queryRunner.query(
       `CREATE TABLE "alerts" ("id" uuid NOT NULL DEFAULT uuid_generate_v4(), "bin_id" uuid NOT NULL, "type" "public"."alerts_type_enum" NOT NULL, "message" text NOT NULL, "is_resolved" boolean NOT NULL DEFAULT false, "triggered_at" TIMESTAMP NOT NULL DEFAULT now(), "resolved_at" TIMESTAMP, CONSTRAINT "PK_60f895662df096bfcdfab7f4b96" PRIMARY KEY ("id"))`,
-    );
-    await queryRunner.query(
-      `CREATE TABLE "smart_bins" ("id" uuid NOT NULL DEFAULT uuid_generate_v4(), "owner_id" uuid NOT NULL, "station_id" uuid, "gateway_id" uuid, "device_eui" character varying(100) NOT NULL, "name" character varying(150) NOT NULL, "latitude" numeric(9,6), "longitude" numeric(9,6), "bin_depth_cm" numeric(6,2) NOT NULL DEFAULT '100', "warning_threshold" integer NOT NULL DEFAULT '80', "critical_threshold" integer NOT NULL DEFAULT '90', "created_at" TIMESTAMP NOT NULL DEFAULT now(), "updated_at" TIMESTAMP NOT NULL DEFAULT now(), CONSTRAINT "UQ_0e90baccf1924f47fc1d892c1c8" UNIQUE ("device_eui"), CONSTRAINT "PK_277992546b698569d3f61406684" PRIMARY KEY ("id"))`,
-    );
-    await queryRunner.query(
-      `CREATE TYPE "public"."bin_statuses_status_enum" AS ENUM('available', 'warning', 'full', 'offline')`,
-    );
-    await queryRunner.query(
-      `CREATE TABLE "bin_statuses" ("id" uuid NOT NULL DEFAULT uuid_generate_v4(), "bin_id" uuid NOT NULL, "fill_level_pct" integer NOT NULL DEFAULT '0', "battery_pct" integer, "status" "public"."bin_statuses_status_enum" NOT NULL DEFAULT 'available', "recorded_at" TIMESTAMP NOT NULL DEFAULT now(), CONSTRAINT "UQ_8d424499eccd3922b13177bd4d8" UNIQUE ("bin_id"), CONSTRAINT "REL_8d424499eccd3922b13177bd4d" UNIQUE ("bin_id"), CONSTRAINT "PK_dfc09613e46bf3c18345734eb58" PRIMARY KEY ("id"))`,
     );
     await queryRunner.query(
       `CREATE TYPE "public"."pages_status_enum" AS ENUM('draft', 'published', 'archived')`,
@@ -59,10 +59,10 @@ export class InitialSchema1784189247479 implements MigrationInterface {
       `ALTER TABLE "collection_logs" ADD CONSTRAINT "FK_472cb2b991fcaa7e2d802899cbc" FOREIGN KEY ("collector_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
     );
     await queryRunner.query(
-      `ALTER TABLE "sensor_readings" ADD CONSTRAINT "FK_025db1d9d45805965b3d3087ccb" FOREIGN KEY ("bin_id") REFERENCES "smart_bins"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
+      `ALTER TABLE "bin_statuses" ADD CONSTRAINT "FK_8d424499eccd3922b13177bd4d8" FOREIGN KEY ("bin_id") REFERENCES "smart_bins"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
     );
     await queryRunner.query(
-      `ALTER TABLE "alerts" ADD CONSTRAINT "FK_7a26bcf12df10773cd0089f93ad" FOREIGN KEY ("bin_id") REFERENCES "smart_bins"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
+      `ALTER TABLE "sensor_readings" ADD CONSTRAINT "FK_025db1d9d45805965b3d3087ccb" FOREIGN KEY ("bin_id") REFERENCES "smart_bins"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
     );
     await queryRunner.query(
       `ALTER TABLE "smart_bins" ADD CONSTRAINT "FK_fbfdaac3cca774fefd9bdee6645" FOREIGN KEY ("owner_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
@@ -74,7 +74,7 @@ export class InitialSchema1784189247479 implements MigrationInterface {
       `ALTER TABLE "smart_bins" ADD CONSTRAINT "FK_892cc358c4e5ce9679def30715a" FOREIGN KEY ("gateway_id") REFERENCES "gateways"("id") ON DELETE SET NULL ON UPDATE NO ACTION`,
     );
     await queryRunner.query(
-      `ALTER TABLE "bin_statuses" ADD CONSTRAINT "FK_8d424499eccd3922b13177bd4d8" FOREIGN KEY ("bin_id") REFERENCES "smart_bins"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
+      `ALTER TABLE "alerts" ADD CONSTRAINT "FK_7a26bcf12df10773cd0089f93ad" FOREIGN KEY ("bin_id") REFERENCES "smart_bins"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
     );
     await queryRunner.query(
       `ALTER TABLE "pages" ADD CONSTRAINT "FK_4cfa4caf7f1c553220d70987fb2" FOREIGN KEY ("author_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE NO ACTION`,
@@ -104,7 +104,7 @@ export class InitialSchema1784189247479 implements MigrationInterface {
       `ALTER TABLE "pages" DROP CONSTRAINT "FK_4cfa4caf7f1c553220d70987fb2"`,
     );
     await queryRunner.query(
-      `ALTER TABLE "bin_statuses" DROP CONSTRAINT "FK_8d424499eccd3922b13177bd4d8"`,
+      `ALTER TABLE "alerts" DROP CONSTRAINT "FK_7a26bcf12df10773cd0089f93ad"`,
     );
     await queryRunner.query(
       `ALTER TABLE "smart_bins" DROP CONSTRAINT "FK_892cc358c4e5ce9679def30715a"`,
@@ -116,10 +116,10 @@ export class InitialSchema1784189247479 implements MigrationInterface {
       `ALTER TABLE "smart_bins" DROP CONSTRAINT "FK_fbfdaac3cca774fefd9bdee6645"`,
     );
     await queryRunner.query(
-      `ALTER TABLE "alerts" DROP CONSTRAINT "FK_7a26bcf12df10773cd0089f93ad"`,
+      `ALTER TABLE "sensor_readings" DROP CONSTRAINT "FK_025db1d9d45805965b3d3087ccb"`,
     );
     await queryRunner.query(
-      `ALTER TABLE "sensor_readings" DROP CONSTRAINT "FK_025db1d9d45805965b3d3087ccb"`,
+      `ALTER TABLE "bin_statuses" DROP CONSTRAINT "FK_8d424499eccd3922b13177bd4d8"`,
     );
     await queryRunner.query(
       `ALTER TABLE "collection_logs" DROP CONSTRAINT "FK_472cb2b991fcaa7e2d802899cbc"`,
@@ -136,12 +136,12 @@ export class InitialSchema1784189247479 implements MigrationInterface {
     );
     await queryRunner.query(`DROP TABLE "pages"`);
     await queryRunner.query(`DROP TYPE "public"."pages_status_enum"`);
-    await queryRunner.query(`DROP TABLE "bin_statuses"`);
-    await queryRunner.query(`DROP TYPE "public"."bin_statuses_status_enum"`);
-    await queryRunner.query(`DROP TABLE "smart_bins"`);
     await queryRunner.query(`DROP TABLE "alerts"`);
     await queryRunner.query(`DROP TYPE "public"."alerts_type_enum"`);
+    await queryRunner.query(`DROP TABLE "smart_bins"`);
     await queryRunner.query(`DROP TABLE "sensor_readings"`);
+    await queryRunner.query(`DROP TABLE "bin_statuses"`);
+    await queryRunner.query(`DROP TYPE "public"."bin_statuses_status_enum"`);
     await queryRunner.query(`DROP TABLE "gateways"`);
     await queryRunner.query(`DROP TABLE "users"`);
     await queryRunner.query(`DROP TYPE "public"."users_role_enum"`);
