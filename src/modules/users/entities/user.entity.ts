@@ -9,6 +9,8 @@ import {
 import { SmartBin } from '../../bins/entities/bin.entity';
 import { Station } from '../../stations/entities/station.entity';
 import { CollectionLog } from '../../collection-history/entities/collection-history.entity';
+import { MaintenanceRequest } from '../../maintenance/entities/maintenance-request.entity';
+import { Page } from '../../cms/entities/page.entity';
 
 export enum UserRole {
   SUPER_ADMIN = 'super_admin',
@@ -19,35 +21,45 @@ export enum UserRole {
 @Entity('users')
 export class User {
   @PrimaryGeneratedColumn('uuid')
-  id: string;
+  id!: string;
 
   @Column({ length: 100 })
-  name: string;
+  name!: string;
 
   @Column({ length: 255, unique: true })
-  email: string;
+  email!: string;
 
   @Column({ name: 'password_hash' })
-  passwordHash: string;
+  passwordHash!: string;
 
   @Column({ type: 'enum', enum: UserRole, default: UserRole.OWNER })
-  role: UserRole;
+  role!: UserRole;
 
   @Column({ name: 'is_active', default: true })
-  isActive: boolean;
+  isActive!: boolean;
 
   @CreateDateColumn({ name: 'created_at' })
-  createdAt: Date;
+  createdAt!: Date;
 
   @UpdateDateColumn({ name: 'updated_at' })
-  updatedAt: Date;
+  updatedAt!: Date;
 
   @OneToMany(() => SmartBin, (bin) => bin.owner)
-  smartBins: SmartBin[];
+  smartBins!: SmartBin[];
 
   @OneToMany(() => Station, (station) => station.owner)
-  stations: Station[];
+  stations!: Station[];
 
   @OneToMany(() => CollectionLog, (log) => log.collector)
-  collectionLogs: CollectionLog[];
+  collectionLogs!: CollectionLog[];
+
+  // Add these 3 relationships inside the class
+  @OneToMany(() => MaintenanceRequest, (req) => req.reporter)
+  reportedMaintenanceRequests!: MaintenanceRequest[];
+
+  @OneToMany(() => MaintenanceRequest, (req) => req.assignedTo)
+  assignedMaintenanceRequests!: MaintenanceRequest[];
+
+  @OneToMany(() => Page, (page) => page.author)
+  authoredPages!: Page[];
 }

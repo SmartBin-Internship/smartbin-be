@@ -13,32 +13,31 @@ export enum BinStatusEnum {
   FULL = 'full',
   OFFLINE = 'offline',
 }
-
 @Entity('bin_statuses')
 export class BinStatus {
   @PrimaryGeneratedColumn('uuid')
-  id: string;
+  id!: string;
 
   @Column({ name: 'bin_id', unique: true })
-  binId: string;
+  binId!: string;
 
   @OneToOne(() => SmartBin, (bin) => bin.status, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'bin_id' })
-  bin: SmartBin;
+  bin!: SmartBin;
 
   @Column({ name: 'fill_level_pct', default: 0 })
-  fillLevelPct: number;
+  fillLevelPct!: number;
 
   @Column({ name: 'battery_pct', nullable: true })
-  batteryPct: number;
+  batteryPct!: number;
 
   @Column({
     type: 'enum',
     enum: BinStatusEnum,
     default: BinStatusEnum.AVAILABLE,
   })
-  status: BinStatusEnum;
+  status!: BinStatusEnum;
 
   @Column({ name: 'recorded_at', default: () => 'now()' })
-  recordedAt: Date;
+  recordedAt!: Date;
 }

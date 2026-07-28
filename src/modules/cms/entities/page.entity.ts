@@ -18,41 +18,41 @@ export enum PageStatus {
 @Entity('pages')
 export class Page {
   @PrimaryGeneratedColumn('uuid')
-  id: string;
+  id!: string;
 
   @Column({ length: 150 })
-  title: string;
+  title!: string;
 
   @Column({ length: 150, unique: true })
-  slug: string; // e.g. "about-us", "terms-and-conditions"
+  slug!: string; // e.g. "about-us", "terms-and-conditions"
 
   @Column({ type: 'text', nullable: true })
-  content: string; // Can store raw HTML, markdown, or JSON string for page builder
+  content!: string; // Can store raw HTML, markdown, or JSON string for page builder
 
   @Column({
     type: 'enum',
     enum: PageStatus,
     default: PageStatus.DRAFT,
   })
-  status: PageStatus;
+  status!: PageStatus;
 
   @Column({ name: 'author_id' })
-  authorId: string;
+  authorId!: string;
 
-  @ManyToOne(() => User, { onDelete: 'RESTRICT' })
+  @ManyToOne(() => User, (user) => user.authoredPages, { onDelete: 'RESTRICT' })
   @JoinColumn({ name: 'author_id' })
-  author: User;
+  author!: User;
 
   // SEO Fields (Optional but standard for CMS)
   @Column({ name: 'meta_title', length: 150, nullable: true })
-  metaTitle: string;
+  metaTitle!: string;
 
   @Column({ name: 'meta_description', length: 255, nullable: true })
-  metaDescription: string;
+  metaDescription!: string;
 
   @CreateDateColumn({ name: 'created_at' })
-  createdAt: Date;
+  createdAt!: Date;
 
   @UpdateDateColumn({ name: 'updated_at' })
-  updatedAt: Date;
+  updatedAt!: Date;
 }

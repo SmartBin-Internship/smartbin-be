@@ -11,26 +11,26 @@ import { SmartBin } from '../../bins/entities/bin.entity';
 @Entity('gateways')
 export class Gateway {
   @PrimaryGeneratedColumn('uuid')
-  id: string;
+  id!: string;
 
   @Column({ length: 100, unique: true })
-  eui: string;
+  eui!: string;
 
   @Column({ length: 150 })
-  name: string;
+  name!: string;
 
   @Column({ name: 'is_online', default: false })
-  isOnline: boolean;
+  isOnline!: boolean;
 
   @Column({ name: 'last_seen_at', nullable: true })
-  lastSeenAt: Date;
+  lastSeenAt!: Date;
 
   @CreateDateColumn({ name: 'created_at' })
-  createdAt: Date;
+  createdAt!: Date;
 
   @UpdateDateColumn({ name: 'updated_at' })
-  updatedAt: Date;
+  updatedAt!: Date;
 
   @OneToMany(() => SmartBin, (bin) => bin.gateway)
-  smartBins: SmartBin[];
+  smartBins!: SmartBin[];
 }

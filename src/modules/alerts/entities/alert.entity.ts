@@ -18,27 +18,27 @@ export enum AlertType {
 @Entity('alerts')
 export class Alert {
   @PrimaryGeneratedColumn('uuid')
-  id: string;
+  id!: string;
 
   @Column({ name: 'bin_id' })
-  binId: string;
+  binId!: string;
 
   @ManyToOne(() => SmartBin, (bin) => bin.alerts, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'bin_id' })
-  bin: SmartBin;
+  bin!: SmartBin;
 
   @Column({ type: 'enum', enum: AlertType })
-  type: AlertType;
+  type!: AlertType;
 
   @Column({ type: 'text' })
-  message: string;
+  message!: string;
 
   @Column({ name: 'is_resolved', default: false })
-  isResolved: boolean;
+  isResolved!: boolean;
 
   @Column({ name: 'triggered_at', default: () => 'now()' })
-  triggeredAt: Date;
+  triggeredAt!: Date;
 
   @Column({ name: 'resolved_at', nullable: true })
-  resolvedAt: Date;
+  resolvedAt!: Date;
 }

@@ -20,45 +20,48 @@ export enum MaintenanceStatus {
 @Entity('maintenance_requests')
 export class MaintenanceRequest {
   @PrimaryGeneratedColumn('uuid')
-  id: string;
+  id!: string;
 
   @Column({ name: 'bin_id' })
-  binId: string;
+  binId!: string;
 
-  @ManyToOne(() => SmartBin, { onDelete: 'CASCADE' })
+  // ✅ second argument tells TypeORM where the reverse OneToMany lives
+  @ManyToOne(() => SmartBin, (bin) => bin.maintenanceRequests, {
+    onDelete: 'CASCADE',
+  })
   @JoinColumn({ name: 'bin_id' })
-  bin: SmartBin;
+  bin!: SmartBin;
 
   @Column({ name: 'reporter_id' })
-  reporterId: string;
+  reporterId!: string;
 
   @ManyToOne(() => User, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'reporter_id' })
-  reporter: User;
+  reporter!: User;
 
   @Column({ name: 'assigned_to_id', nullable: true })
-  assignedToId: string;
+  assignedToId!: string;
 
   @ManyToOne(() => User, { onDelete: 'SET NULL', nullable: true })
   @JoinColumn({ name: 'assigned_to_id' })
-  assignedTo: User;
+  assignedTo!: User;
 
   @Column({ type: 'text' })
-  description: string;
+  description!: string;
 
   @Column({
     type: 'enum',
     enum: MaintenanceStatus,
     default: MaintenanceStatus.PENDING,
   })
-  status: MaintenanceStatus;
+  status!: MaintenanceStatus;
 
   @CreateDateColumn({ name: 'created_at' })
-  createdAt: Date;
+  createdAt!: Date;
 
   @UpdateDateColumn({ name: 'updated_at' })
-  updatedAt: Date;
+  updatedAt!: Date;
 
   @Column({ name: 'resolved_at', nullable: true })
-  resolvedAt: Date;
+  resolvedAt!: Date;
 }
