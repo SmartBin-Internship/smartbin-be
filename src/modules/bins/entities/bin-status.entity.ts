@@ -40,4 +40,12 @@ export class BinStatus {
 
   @Column({ name: 'recorded_at', default: () => 'now()' })
   recordedAt!: Date;
+
+  @Column({
+    name: 'last_collected_at',
+    type: 'timestamp',
+    nullable: true,
+    default: null,
+  })
+  lastCollectedAt!: Date | null;
 }

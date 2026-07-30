@@ -12,7 +12,8 @@ export enum AlertType {
   BIN_FULL = 'bin_full',
   BIN_OFFLINE = 'bin_offline',
   BATTERY_LOW = 'battery_low',
-  GATEWAY_OFFLINE = 'gateway_offline',
+  SENSOR_FAULT = 'sensor_fault',
+  DAMAGE_REPORTED = 'damage_reported',
 }
 
 @Entity('alerts')

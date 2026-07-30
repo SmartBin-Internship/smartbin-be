@@ -4,19 +4,16 @@ import {
   Column,
   CreateDateColumn,
   UpdateDateColumn,
+  DeleteDateColumn,
   ManyToOne,
   OneToOne,
   OneToMany,
   JoinColumn,
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
-import { Station } from '../../stations/entities/station.entity';
-import { Gateway } from '../../gateways/entities/gateway.entity';
 import { BinStatus } from '../entities/bin-status.entity';
 import { SensorReading } from '../../sensor-readings/entities/sensor-reading.entity';
 import { Alert } from '../../alerts/entities/alert.entity';
-import { CollectionLog } from '../../collection-history/entities/collection-history.entity';
-import { MaintenanceRequest } from '../../maintenance/entities/maintenance-request.entity';
 
 @Entity('smart_bins')
 export class SmartBin {
@@ -30,31 +27,14 @@ export class SmartBin {
   @JoinColumn({ name: 'owner_id' })
   owner!: User;
 
-  @Column({ name: 'station_id', nullable: true })
-  stationId!: string;
-
-  @ManyToOne(() => Station, (station) => station.smartBins, {
-    onDelete: 'SET NULL',
-    nullable: true,
-  })
-  @JoinColumn({ name: 'station_id' })
-  station!: Station;
-
-  @Column({ name: 'gateway_id', nullable: true })
-  gatewayId!: string;
-
-  @ManyToOne(() => Gateway, (gw) => gw.smartBins, {
-    onDelete: 'SET NULL',
-    nullable: true,
-  })
-  @JoinColumn({ name: 'gateway_id' })
-  gateway!: Gateway;
-
   @Column({ name: 'device_eui', length: 100, unique: true })
   deviceEui!: string;
 
   @Column({ length: 150 })
   name!: string;
+
+  @Column({ name: 'location_name', length: 255, nullable: true })
+  locationName!: string;
 
   @Column({ type: 'decimal', precision: 9, scale: 6, nullable: true })
   latitude!: number;
@@ -83,6 +63,9 @@ export class SmartBin {
   @UpdateDateColumn({ name: 'updated_at' })
   updatedAt!: Date;
 
+  @DeleteDateColumn({ name: 'deleted_at', nullable: true })
+  deletedAt!: Date;
+
   @OneToOne(() => BinStatus, (status) => status.bin)
   status!: BinStatus;
 
@@ -91,10 +74,4 @@ export class SmartBin {
 
   @OneToMany(() => Alert, (a) => a.bin)
   alerts!: Alert[];
-
-  @OneToMany(() => CollectionLog, (log) => log.bin)
-  collectionLogs!: CollectionLog[];
-
-  @OneToMany(() => MaintenanceRequest, (mr) => mr.bin)
-  maintenanceRequests!: MaintenanceRequest[];
 }
