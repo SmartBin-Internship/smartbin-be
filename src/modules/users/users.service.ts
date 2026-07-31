@@ -12,6 +12,7 @@ import { UpdateProfileDto } from './dto/update-profile.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import * as bcrypt from 'bcrypt';
 
+// ✅ UPDATED: Include new profile fields in safe response
 const SAFE_FIELDS: FindOptionsSelect<User> = {
   id: true,
   name: true,
@@ -20,6 +21,8 @@ const SAFE_FIELDS: FindOptionsSelect<User> = {
   isActive: true,
   createdAt: true,
   updatedAt: true,
+  avatar_url: true,
+  phone: true,
 };
 
 @Injectable()
@@ -113,6 +116,14 @@ export class UserService {
 
     if (updateProfileDto.name) {
       user.name = updateProfileDto.name.trim();
+    }
+
+    if (updateProfileDto.avatar_url !== undefined) {
+      user.avatar_url = updateProfileDto.avatar_url || null;
+    }
+
+    if (updateProfileDto.phone !== undefined) {
+      user.phone = updateProfileDto.phone || null;
     }
 
     await this.userRepository.save(user);

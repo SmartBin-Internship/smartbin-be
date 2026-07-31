@@ -7,6 +7,7 @@ import {
   OneToMany,
 } from 'typeorm';
 import { SmartBin } from '../../bins/entities/bin.entity';
+import { ApiHideProperty } from '@nestjs/swagger';
 
 export enum UserRole {
   SUPER_ADMIN = 'super_admin',
@@ -24,6 +25,8 @@ export class User {
   @Column({ length: 255, unique: true })
   email!: string;
 
+  /** Password hash (hidden from API docs) */
+  @ApiHideProperty()
   @Column({ name: 'password_hash' })
   passwordHash!: string;
 
@@ -33,12 +36,22 @@ export class User {
   @Column({ name: 'is_active', default: true })
   isActive!: boolean;
 
+  /** Avatar image URL (S3/Cloudinary)  */
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  avatar_url?: string | null;
+
+  /** Contact phone number (international format)  */
+  @Column({ type: 'varchar', length: 20, nullable: true })
+  phone?: string | null;
+
   @CreateDateColumn({ name: 'created_at' })
   createdAt!: Date;
 
   @UpdateDateColumn({ name: 'updated_at' })
   updatedAt!: Date;
 
+  /** Smart bins owned by this user (internal relation) */
+  @ApiHideProperty()
   @OneToMany(() => SmartBin, (bin) => bin.owner)
   smartBins!: SmartBin[];
 }
