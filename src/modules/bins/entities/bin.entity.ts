@@ -57,14 +57,14 @@ export class SmartBin {
   @Column({ name: 'critical_threshold', default: 90 })
   criticalThreshold!: number;
 
-  @CreateDateColumn({ name: 'created_at' })
+  @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;
 
   @UpdateDateColumn({ name: 'updated_at' })
   updatedAt!: Date;
 
   @DeleteDateColumn({ name: 'deleted_at', nullable: true })
-  deletedAt!: Date;
+  deletedAt!: Date | null;
 
   @OneToOne(() => BinStatus, (status) => status.bin)
   status!: BinStatus;

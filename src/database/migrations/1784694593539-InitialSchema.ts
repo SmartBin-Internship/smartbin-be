@@ -356,17 +356,16 @@ export class InitialSchema1784694593539 implements MigrationInterface {
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
-
     const dropConstraintIfCreated = async (
       tableName: string,
       constraintName: string,
     ) => {
       if (
-        (await this.wasCreatedByMigration(
+        await this.wasCreatedByMigration(
           queryRunner,
           'constraint',
           constraintName,
-        ))
+        )
       ) {
         await queryRunner.query(
           `ALTER TABLE IF EXISTS "${tableName}" DROP CONSTRAINT IF EXISTS "${constraintName}"`,
@@ -380,18 +379,14 @@ export class InitialSchema1784694593539 implements MigrationInterface {
     };
 
     const dropTableIfCreated = async (tableName: string) => {
-      if (
-        (await this.wasCreatedByMigration(queryRunner, 'table', tableName))
-      ) {
+      if (await this.wasCreatedByMigration(queryRunner, 'table', tableName)) {
         await queryRunner.query(`DROP TABLE IF EXISTS "${tableName}"`);
         await this.removeCreatedRecord(queryRunner, 'table', tableName);
       }
     };
 
     const dropTypeIfCreated = async (enumName: string) => {
-      if (
-        (await this.wasCreatedByMigration(queryRunner, 'type', enumName))
-      ) {
+      if (await this.wasCreatedByMigration(queryRunner, 'type', enumName)) {
         await queryRunner.query(`DROP TYPE IF EXISTS "public"."${enumName}"`);
         await this.removeCreatedRecord(queryRunner, 'type', enumName);
       }

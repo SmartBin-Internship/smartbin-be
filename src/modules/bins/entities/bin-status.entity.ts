@@ -31,6 +31,18 @@ export class BinStatus {
   @Column({ name: 'battery_pct', nullable: true })
   batteryPct!: number;
 
+  @Column({ name: 'rssi', type: 'integer', nullable: true })
+  rssi!: number | null;
+
+  @Column({
+    name: 'snr',
+    type: 'decimal',
+    precision: 5,
+    scale: 2,
+    nullable: true,
+  })
+  snr!: number | null;
+
   @Column({
     type: 'enum',
     enum: BinStatusEnum,
@@ -38,12 +50,17 @@ export class BinStatus {
   })
   status!: BinStatusEnum;
 
-  @Column({ name: 'recorded_at', default: () => 'now()' })
-  recordedAt!: Date;
+  @Column({
+    name: 'recorded_at',
+    type: 'timestamptz',
+    nullable: true,
+    default: null,
+  })
+  recordedAt!: Date | null;
 
   @Column({
     name: 'last_collected_at',
-    type: 'timestamp',
+    type: 'timestamptz',
     nullable: true,
     default: null,
   })

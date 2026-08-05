@@ -4,10 +4,12 @@ import {
   Column,
   ManyToOne,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { SmartBin } from '../../bins/entities/bin.entity';
 
 @Entity('sensor_readings')
+@Index('IDX_sensor_readings_bin_id_recorded_at', ['binId', 'recordedAt'])
 export class SensorReading {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
@@ -27,9 +29,22 @@ export class SensorReading {
   @Column({ name: 'battery_pct', nullable: true })
   batteryPct!: number;
 
+  @Column({ name: 'rssi', type: 'integer', nullable: true })
+  rssi!: number | null;
+
+  @Column({
+    name: 'snr',
+    type: 'decimal',
+    precision: 5,
+    scale: 2,
+    nullable: true,
+  })
+  snr!: number | null;
+
   @Column({ name: 'raw_payload', type: 'text', nullable: true })
   rawPayload!: string;
 
-  @Column({ name: 'recorded_at', default: () => 'now()' })
+  @Index('IDX_sensor_readings_recorded_at')
+  @Column({ name: 'recorded_at', type: 'timestamptz', default: () => 'now()' })
   recordedAt!: Date;
 }

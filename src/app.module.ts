@@ -4,16 +4,19 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AuthModule } from './modules/auth/auth.module';
+import { UsersModule } from './modules/users/users.module';
+import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { Alert } from './modules/alerts/entities/alert.entity';
 import { BinStatus } from './modules/bins/entities/bin-status.entity';
 import { SmartBin } from './modules/bins/entities/bin.entity';
 import { SensorReading } from './modules/sensor-readings/entities/sensor-reading.entity';
 import { User } from './modules/users/entities/user.entity';
-
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     AuthModule,
+    UsersModule,
+    DashboardModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({

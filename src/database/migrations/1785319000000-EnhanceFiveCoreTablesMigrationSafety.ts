@@ -1,8 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-export class EnhanceFiveCoreTablesMigrationSafety1785319000000
-  implements MigrationInterface
-{
+export class EnhanceFiveCoreTablesMigrationSafety1785319000000 implements MigrationInterface {
   name = 'EnhanceFiveCoreTablesMigrationSafety1785319000000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
