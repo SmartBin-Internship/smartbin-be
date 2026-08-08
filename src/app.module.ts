@@ -11,12 +11,14 @@ import { BinStatus } from './modules/bins/entities/bin-status.entity';
 import { SmartBin } from './modules/bins/entities/bin.entity';
 import { SensorReading } from './modules/sensor-readings/entities/sensor-reading.entity';
 import { User } from './modules/users/entities/user.entity';
+import { BinsModule } from './modules/bins/bins.module';
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     AuthModule,
     UsersModule,
     DashboardModule,
+    BinsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({

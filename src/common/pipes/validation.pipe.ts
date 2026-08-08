@@ -4,8 +4,8 @@ export class ValidationPipe extends NestValidationPipe {
   constructor() {
     super({
       transform: true,
-      whitelist: false,
-      forbidNonWhitelisted: false,
+      whitelist: true,
+      forbidNonWhitelisted: true,
       disableErrorMessages: process.env.NODE_ENV === 'production',
     });
   }
