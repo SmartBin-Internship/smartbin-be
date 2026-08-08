@@ -3,11 +3,12 @@ import {
   Controller,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { UserService } from './users.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
@@ -19,20 +20,18 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from './entities/user.entity';
 
 /**
- * Owner account management and profile operations
- *
- * All responses are wrapped by ResponseInterceptor as:
- * { success: boolean, statusCode: number, message: string, data: <T>, timestamp: string }
+ * General user profile & account management operations
  */
+@ApiTags('Users')
 @ApiBearerAuth('JWT-auth')
 @Controller('users')
 export class UsersController {
   constructor(private readonly usersService: UserService) {}
 
   /**
-   * Create new owner account (Super Admin only)
-   * Response envelope wraps CreateUserDto return value
+   * Create new user account (Super Admin only)
    */
+  @ApiOperation({ summary: 'Create a new user account (Super Admin only)' })
   @Post()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.SUPER_ADMIN)
@@ -41,9 +40,9 @@ export class UsersController {
   }
 
   /**
-   * Get authenticated owner profile including avatar_url and phone
-   * Response envelope wraps User entity (passwordHash/smartBins hidden)
+   * Get authenticated user profile
    */
+  @ApiOperation({ summary: 'Get current authenticated user profile' })
   @Get('profile')
   @UseGuards(JwtAuthGuard)
   async getProfile(@CurrentUser('userId') userId: string) {
@@ -51,9 +50,9 @@ export class UsersController {
   }
 
   /**
-   * Update owner profile fields (name, email, avatar_url, phone)
-   * Response envelope wraps updated User entity
+   * Update user profile fields
    */
+  @ApiOperation({ summary: 'Update profile information' })
   @Patch('profile')
   @UseGuards(JwtAuthGuard)
   async updateProfile(
@@ -64,9 +63,9 @@ export class UsersController {
   }
 
   /**
-   * Change account password with complexity validation
-   * Response envelope wraps { message: string } payload
+   * Change account password
    */
+  @ApiOperation({ summary: 'Change account password' })
   @Patch('change-password')
   @UseGuards(JwtAuthGuard)
   async changePassword(
@@ -78,8 +77,8 @@ export class UsersController {
 
   /**
    * List all users (Super Admin only)
-   * Response envelope wraps User[] array
    */
+  @ApiOperation({ summary: 'List all users (Super Admin only)' })
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.SUPER_ADMIN)
@@ -89,12 +88,12 @@ export class UsersController {
 
   /**
    * Get specific user by ID (Super Admin only)
-   * Response envelope wraps single User entity
    */
+  @ApiOperation({ summary: 'Get specific user details by ID (Super Admin only)' })
   @Get(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.SUPER_ADMIN)
-  async findOne(@Param('id') id: string) {
+  async findOne(@Param('id', ParseUUIDPipe) id: string) {
     return this.usersService.findOne(id);
   }
 }

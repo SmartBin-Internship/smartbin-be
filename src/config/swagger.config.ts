@@ -1,10 +1,10 @@
 import { DocumentBuilder } from '@nestjs/swagger';
 
 export const swaggerConfig = new DocumentBuilder()
-  .setTitle('SmartBin Owner Web API')
+  .setTitle('SmartBin Back-Office & Owner Web API')
   .setDescription(
-    'API documentation for SmartBin Owner Web Portal. ' +
-      'Supports IoT telemetry ingestion, real-time bin monitoring, and owner profile management.',
+    'API documentation for SmartBin Platform. ' +
+      'Supports Super Admin Owner Management, IoT telemetry ingestion, real-time bin monitoring, and profile management.',
   )
   .setVersion('1.0.0')
   .addBearerAuth(
@@ -17,11 +17,10 @@ export const swaggerConfig = new DocumentBuilder()
     },
     'JWT-auth',
   )
-  .addTag('Authentication', 'Owner login and session management')
-  .addTag(
-    'Users',
-    'Profile management (avatar_url, phone) and account settings',
-  )
+  .addTag('Authentication', 'Owner and Admin login and session management')
+  .addTag('Owner Management', 'Super Admin CRUD operations for Owner accounts and SmartBin assignments')
+  .addTag('Users', 'Profile management and account settings')
+  .addTag('Dashboard', 'KPI metrics, map telemetry, and analytics trends')
   .addTag('Bins', 'Smart bin monitoring and status tracking')
   .addTag('Alerts', 'System-generated notifications')
   .build();
