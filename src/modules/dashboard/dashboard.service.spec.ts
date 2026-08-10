@@ -230,7 +230,12 @@ describe('DashboardService', () => {
       ]);
 
       mockBinRepo.find.mockResolvedValue([
-        { id: '1', createdAt: new Date('2026-01-01T00:00:00Z'), deletedAt: null, status: {} },
+        {
+          id: '1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+          status: {},
+        },
       ]);
 
       const analytics = await service.getAnalytics();
@@ -287,7 +292,12 @@ describe('DashboardService', () => {
       // Bin has a status row but no recordedAt and no sensor readings —
       // should be excluded rather than using createdAt as activation time (Finding 2)
       mockBinRepo.find.mockResolvedValue([
-        { id: '1', createdAt: new Date('2026-01-01T00:00:00Z'), deletedAt: null, status: {} },
+        {
+          id: '1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+          status: {},
+        },
       ]);
 
       const analytics = await service.getAnalytics();
@@ -339,7 +349,12 @@ describe('DashboardService', () => {
       mockUserRepo.find.mockResolvedValue([]);
       // Bin has no status relation (unprovisioned)
       mockBinRepo.find.mockResolvedValue([
-        { id: '1', createdAt: new Date('2026-01-01T00:00:00Z'), deletedAt: null, status: null },
+        {
+          id: '1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+          status: null,
+        },
       ]);
 
       const analytics = await service.getAnalytics();
@@ -388,21 +403,17 @@ describe('DashboardService', () => {
 
     it('should include soft-deleted bins in historical growth months when they existed', async () => {
       const now = new Date();
-      const threeMonthsAgo = new Date(Date.UTC(
-        now.getUTCFullYear(),
-        now.getUTCMonth() - 3,
-        15,
-      ));
-      const oneMonthAgo = new Date(Date.UTC(
-        now.getUTCFullYear(),
-        now.getUTCMonth() - 1,
-        10,
-      ));
+      const threeMonthsAgo = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 3, 15),
+      );
+      const oneMonthAgo = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 10),
+      );
 
       mockSensorReadingQB.getRawMany
-        .mockResolvedValueOnce([])   // traffic
-        .mockResolvedValueOnce([])   // daily stats
-        .mockResolvedValueOnce([]);  // first readings
+        .mockResolvedValueOnce([]) // traffic
+        .mockResolvedValueOnce([]) // daily stats
+        .mockResolvedValueOnce([]); // first readings
 
       mockUserRepo.find.mockResolvedValue([]);
       // Bin was created 3 months ago and soft-deleted 1 month ago

@@ -89,7 +89,9 @@ export class UsersController {
   /**
    * Get specific user by ID (Super Admin only)
    */
-  @ApiOperation({ summary: 'Get specific user details by ID (Super Admin only)' })
+  @ApiOperation({
+    summary: 'Get specific user details by ID (Super Admin only)',
+  })
   @Get(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.SUPER_ADMIN)

@@ -8,8 +8,8 @@ import { OwnersController } from './owners.controller';
 
 @Module({
   imports: [TypeOrmModule.forFeature([User, SmartBin])],
-  controllers: [OwnersController,UsersController],
+  controllers: [OwnersController, UsersController],
   providers: [UserService],
   exports: [UserService],
 })
-export class UsersModule { }
+export class UsersModule {}

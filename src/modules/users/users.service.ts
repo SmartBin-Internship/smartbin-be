@@ -30,6 +30,27 @@ const SAFE_FIELDS: FindOptionsSelect<User> = {
   phone: true,
 };
 
+export interface OwnerDetailsResponse {
+  id: string;
+  name: string;
+  email: string;
+  phone?: string | null;
+  role: UserRole;
+  isActive: boolean;
+  avatar_url?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+  smartBinCount: number;
+  smartBins: Array<{
+    id: string;
+    name: string;
+    deviceEui: string;
+    locationName: string;
+    latitude?: number | null;
+    longitude?: number | null;
+  }>;
+}
+
 @Injectable()
 export class UserService {
   constructor(
@@ -86,9 +107,14 @@ export class UserService {
 
   async findByEmail(email: string): Promise<User | null> {
     return this.userRepository.findOne({
-      where: {
-        email: email.trim().toLowerCase(),
+      where: { email: email.trim().toLowerCase() },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
         isActive: true,
+        passwordHash: true,
       },
     });
   }
@@ -143,7 +169,11 @@ export class UserService {
     userId: string,
     dto: ChangePasswordDto,
   ): Promise<{ message: string }> {
-    const user = await this.userRepository.findOne({ where: { id: userId } });
+    const user = await this.userRepository
+      .createQueryBuilder('user')
+      .addSelect('user.passwordHash')
+      .where('user.id = :id', { id: userId })
+      .getOne();
 
     if (!user) {
       throw new NotFoundException('User profile not found');
@@ -183,7 +213,9 @@ export class UserService {
   async createOwner(dto: CreateOwnerDto): Promise<User> {
     const email = dto.email.trim().toLowerCase();
 
-    const existingUser = await this.userRepository.findOne({ where: { email } });
+    const existingUser = await this.userRepository.findOne({
+      where: { email },
+    });
     if (existingUser) {
       throw new ConflictException('Email is already registered');
     }
@@ -207,7 +239,10 @@ export class UserService {
   /**
    * List all Owners with assigned bin counts and details (Super Admin only)
    */
-  async findAllOwners(search?: string, isActive?: boolean): Promise<any[]> {
+  async findAllOwners(
+    search?: string,
+    isActive?: boolean,
+  ): Promise<OwnerDetailsResponse[]> {
     const query = this.userRepository
       .createQueryBuilder('user')
       .leftJoinAndSelect('user.smartBins', 'bin', 'bin.deletedAt IS NULL')
@@ -253,11 +288,14 @@ export class UserService {
   /**
    * Get specific Owner details including full assigned SmartBins list (Super Admin only)
    */
-  async findOwnerById(id: string): Promise<any> {
+  async findOwnerById(id: string): Promise<OwnerDetailsResponse> {
     const owner = await this.userRepository
       .createQueryBuilder('user')
       .leftJoinAndSelect('user.smartBins', 'bin', 'bin.deletedAt IS NULL')
-      .where('user.id = :id AND user.role = :role', { id, role: UserRole.OWNER })
+      .where('user.id = :id AND user.role = :role', {
+        id,
+        role: UserRole.OWNER,
+      })
       .getOne();
 
     if (!owner) {
@@ -406,32 +444,38 @@ export class UserService {
    * Unassigns all SmartBins linked to this owner before deletion.
    */
   async deleteOwner(id: string): Promise<{ message: string }> {
-    return this.userRepository.manager.transaction(async (transactionalEntityManager) => {
-    const owner = await this.userRepository.findOne({
-      where: { id, role: UserRole.OWNER },
-    });
+    return this.userRepository.manager.transaction(
+      async (transactionalEntityManager) => {
+        const owner = await this.userRepository.findOne({
+          where: { id, role: UserRole.OWNER },
+        });
 
-    if (!owner) {
-      throw new NotFoundException(`Owner with ID "${id}" not found`);
-    }
+        if (!owner) {
+          throw new NotFoundException(`Owner with ID "${id}" not found`);
+        }
 
-    // Check if owner has assigned bins
-    const assignedBinCount = await transactionalEntityManager.count(SmartBin, {
-        where: { ownerId: id },
-        withDeleted: true,
-    });
+        // Check if owner has assigned bins
+        const assignedBinCount = await transactionalEntityManager.count(
+          SmartBin,
+          {
+            where: { ownerId: id },
+            withDeleted: true,
+          },
+        );
 
-    if (assignedBinCount > 0) {
-      throw new BadRequestException(
-        `Cannot delete owner. Reassign or delete their ${assignedBinCount} assigned SmartBin(s) first.`
-      );
-    }
+        if (assignedBinCount > 0) {
+          throw new BadRequestException(
+            `Cannot delete owner. Reassign or delete their ${assignedBinCount} assigned SmartBin(s) first.`,
+          );
+        }
 
-    // Remove the owner record safely
-    await transactionalEntityManager.remove(owner);
+        // Remove the owner record safely
+        await transactionalEntityManager.remove(owner);
 
-    return { message: `Owner account "${owner.name}" deleted successfully` };
-    });
+        return {
+          message: `Owner account "${owner.name}" deleted successfully`,
+        };
+      },
+    );
   }
 }
-

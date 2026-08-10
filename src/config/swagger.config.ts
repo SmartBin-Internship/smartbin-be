@@ -18,7 +18,10 @@ export const swaggerConfig = new DocumentBuilder()
     'JWT-auth',
   )
   .addTag('Authentication', 'Owner and Admin login and session management')
-  .addTag('Owner Management', 'Super Admin CRUD operations for Owner accounts and SmartBin assignments')
+  .addTag(
+    'Owner Management',
+    'Super Admin CRUD operations for Owner accounts and SmartBin assignments',
+  )
   .addTag('Users', 'Profile management and account settings')
   .addTag('Dashboard', 'KPI metrics, map telemetry, and analytics trends')
   .addTag('Bins', 'Smart bin monitoring and status tracking')

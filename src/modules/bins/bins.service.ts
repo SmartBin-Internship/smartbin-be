@@ -81,6 +81,11 @@ export class BinsService {
         `Invalid ownerId: user "${dto.ownerId}" does not exist`,
       );
     }
+    if (owner.role !== UserRole.OWNER) {
+      throw new BadRequestException(
+        `Invalid ownerId: user "${dto.ownerId}" does not have the OWNER role`,
+      );
+    }
 
     await this.assertDeviceEuiAvailable(dto.deviceEui);
 

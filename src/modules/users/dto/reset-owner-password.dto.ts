@@ -3,7 +3,10 @@ import { ApiProperty } from '@nestjs/swagger';
 
 export class ResetOwnerPasswordDto {
   /** New password set by Super Admin @example NewSecret123! */
-  @ApiProperty({ description: 'New password set by Super Admin', example: 'NewSecret123!' })
+  @ApiProperty({
+    description: 'New password set by Super Admin',
+    example: 'NewSecret123!',
+  })
   @IsString()
   @IsNotEmpty({ message: 'New password is required' })
   @MinLength(8, { message: 'Password must be at least 8 characters long' })

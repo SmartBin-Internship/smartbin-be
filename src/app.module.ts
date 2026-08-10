@@ -12,6 +12,9 @@ import { SmartBin } from './modules/bins/entities/bin.entity';
 import { SensorReading } from './modules/sensor-readings/entities/sensor-reading.entity';
 import { User } from './modules/users/entities/user.entity';
 import { BinsModule } from './modules/bins/bins.module';
+import { CollectorsModule } from './modules/collectors/collectors.module';
+import { CollectionLog } from './modules/collectors/entities/collection_log.entity';
+
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
@@ -19,6 +22,7 @@ import { BinsModule } from './modules/bins/bins.module';
     UsersModule,
     DashboardModule,
     BinsModule,
+    CollectorsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
@@ -28,7 +32,14 @@ import { BinsModule } from './modules/bins/bins.module';
         username: config.get<string>('DB_USERNAME', 'postgres'),
         password: config.get<string>('DB_PASSWORD', 'postgres'),
         database: config.get<string>('DB_DATABASE', 'app'),
-        entities: [User, SmartBin, BinStatus, SensorReading, Alert],
+        entities: [
+          User,
+          SmartBin,
+          BinStatus,
+          SensorReading,
+          Alert,
+          CollectionLog,
+        ],
         autoLoadEntities: false,
         synchronize: config.get<string>('DB_SYNCHRONIZE', 'false') === 'true',
       }),

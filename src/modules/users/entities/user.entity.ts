@@ -12,6 +12,7 @@ import { ApiHideProperty } from '@nestjs/swagger';
 export enum UserRole {
   SUPER_ADMIN = 'super_admin',
   OWNER = 'owner',
+  COLLECTOR = 'collector',
 }
 
 @Entity('users')
@@ -27,7 +28,7 @@ export class User {
 
   /** Password hash (hidden from API docs) */
   @ApiHideProperty()
-  @Column({ name: 'password_hash' })
+  @Column({ name: 'password_hash', select: false })
   passwordHash!: string;
 
   @Column({ type: 'enum', enum: UserRole, default: UserRole.OWNER })

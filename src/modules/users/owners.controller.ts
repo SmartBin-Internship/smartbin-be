@@ -10,8 +10,13 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { UserService } from './users.service';
+import {
+  ApiBearerAuth,
+  ApiOperation,
+  ApiQuery,
+  ApiTags,
+} from '@nestjs/swagger';
+import { UserService, OwnerDetailsResponse } from './users.service';
 import { CreateOwnerDto } from './dto/create-owner.dto';
 import { UpdateOwnerDto } from './dto/update-owner.dto';
 import { ResetOwnerPasswordDto } from './dto/reset-owner-password.dto';
@@ -36,7 +41,9 @@ export class OwnersController {
   /**
    * Register new owner account (Super Admin only)
    */
-  @ApiOperation({ summary: '1. Register a new Owner account (Super Admin only)' })
+  @ApiOperation({
+    summary: '1. Register a new Owner account (Super Admin only)',
+  })
   @Post()
   async createOwner(@Body() createOwnerDto: CreateOwnerDto) {
     return this.usersService.createOwner(createOwnerDto);
@@ -45,14 +52,25 @@ export class OwnersController {
   /**
    * List all owners with assigned SmartBin stats (Super Admin only)
    */
-  @ApiOperation({ summary: '2. List all Owner accounts with filters (Super Admin only)' })
-  @ApiQuery({ name: 'search', required: false, description: 'Filter by name, email, or phone' })
-  @ApiQuery({ name: 'isActive', required: false, type: Boolean, description: 'Filter by active status' })
+  @ApiOperation({
+    summary: '2. List all Owner accounts with filters (Super Admin only)',
+  })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description: 'Filter by name, email, or phone',
+  })
+  @ApiQuery({
+    name: 'isActive',
+    required: false,
+    type: Boolean,
+    description: 'Filter by active status',
+  })
   @Get()
   async findAllOwners(
     @Query('search') search?: string,
     @Query('isActive') isActive?: string,
-  ) {
+  ): Promise<OwnerDetailsResponse[]> {
     const activeFilter =
       isActive !== undefined ? isActive === 'true' : undefined;
     return this.usersService.findAllOwners(search, activeFilter);
@@ -61,9 +79,14 @@ export class OwnersController {
   /**
    * Get specific Owner details by ID (Super Admin only)
    */
-  @ApiOperation({ summary: '3. Get single Owner details and assigned SmartBins (Super Admin only)' })
+  @ApiOperation({
+    summary:
+      '3. Get single Owner details and assigned SmartBins (Super Admin only)',
+  })
   @Get(':id')
-  async findOwnerById(@Param('id', ParseUUIDPipe) id: string) {
+  async findOwnerById(
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<OwnerDetailsResponse> {
     return this.usersService.findOwnerById(id);
   }
 
@@ -82,7 +105,9 @@ export class OwnersController {
   /**
    * Activate or deactivate Owner account (Super Admin only)
    */
-  @ApiOperation({ summary: '5. Activate or deactivate Owner account (Super Admin only)' })
+  @ApiOperation({
+    summary: '5. Activate or deactivate Owner account (Super Admin only)',
+  })
   @Patch(':id/status')
   async toggleOwnerStatus(
     @Param('id', ParseUUIDPipe) id: string,
@@ -106,7 +131,9 @@ export class OwnersController {
   /**
    * Assign SmartBins to Owner (Super Admin only)
    */
-  @ApiOperation({ summary: '7. Assign or reassign SmartBins to an Owner (Super Admin only)' })
+  @ApiOperation({
+    summary: '7. Assign or reassign SmartBins to an Owner (Super Admin only)',
+  })
   @Post(':id/bins')
   async assignBinsToOwner(
     @Param('id', ParseUUIDPipe) id: string,
