@@ -14,6 +14,8 @@ import { User } from './modules/users/entities/user.entity';
 import { BinsModule } from './modules/bins/bins.module';
 import { CollectorsModule } from './modules/collectors/collectors.module';
 import { CollectionLog } from './modules/collectors/entities/collection_log.entity';
+import { MaintenanceRequestsModule } from './modules/maintenance-requests/maintenance-requests.module';
+import { MaintenanceRequest } from './modules/maintenance-requests/entities/maintenance-request.entity';
 
 @Module({
   imports: [
@@ -23,6 +25,7 @@ import { CollectionLog } from './modules/collectors/entities/collection_log.enti
     DashboardModule,
     BinsModule,
     CollectorsModule,
+    MaintenanceRequestsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
@@ -39,6 +42,7 @@ import { CollectionLog } from './modules/collectors/entities/collection_log.enti
           SensorReading,
           Alert,
           CollectionLog,
+          MaintenanceRequest,
         ],
         autoLoadEntities: false,
         synchronize: config.get<string>('DB_SYNCHRONIZE', 'false') === 'true',

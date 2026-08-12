@@ -54,4 +54,14 @@ export class UpdateOwnerDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  /** Location or district of the owner @example Daun Penh */
+  @ApiPropertyOptional({
+    description: 'Location or district of the owner',
+    example: 'Daun Penh',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255, { message: 'Location cannot exceed 255 characters' })
+  location?: string | null;
 }

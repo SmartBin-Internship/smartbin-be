@@ -58,4 +58,14 @@ export class CreateOwnerDto {
   @IsOptional()
   @MaxLength(500, { message: 'Avatar URL cannot exceed 500 characters' })
   avatar_url?: string;
+
+  /** Location or district assigned to owner @example Daun Penh */
+  @ApiPropertyOptional({
+    description: 'Location or district assigned to owner',
+    example: 'Daun Penh',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255, { message: 'Location cannot exceed 255 characters' })
+  location?: string;
 }

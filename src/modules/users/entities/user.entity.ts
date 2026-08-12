@@ -45,6 +45,10 @@ export class User {
   @Column({ type: 'varchar', length: 20, nullable: true })
   phone?: string | null;
 
+  /** Assigned location or route */
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  location?: string | null;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;
 

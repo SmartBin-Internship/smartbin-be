@@ -2,6 +2,7 @@ import {
   IsEmail,
   IsEnum,
   IsNotEmpty,
+  IsOptional,
   IsString,
   MinLength,
   Matches,
@@ -29,4 +30,8 @@ export class CreateUserDto {
   /** User role (provisioned by Admin only) @example owner */
   @IsEnum(UserRole, { message: 'Invalid role' })
   role: UserRole;
+
+  @IsOptional()
+  @IsString()
+  location?: string;
 }

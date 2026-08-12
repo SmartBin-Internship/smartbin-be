@@ -28,6 +28,7 @@ const SAFE_FIELDS: FindOptionsSelect<User> = {
   updatedAt: true,
   avatar_url: true,
   phone: true,
+  location: true,
 };
 
 export interface OwnerDetailsResponse {
@@ -38,6 +39,7 @@ export interface OwnerDetailsResponse {
   role: UserRole;
   isActive: boolean;
   avatar_url?: string | null;
+  location?: string | null;
   createdAt: Date;
   updatedAt: Date;
   smartBinCount: number;
@@ -78,6 +80,7 @@ export class UserService {
       email,
       passwordHash: hashedPassword,
       role: createUserDto.role,
+      location: createUserDto.location || null,
     });
 
     const savedUser = await this.userRepository.save(user);
@@ -229,6 +232,7 @@ export class UserService {
       role: UserRole.OWNER,
       phone: dto.phone || null,
       avatar_url: dto.avatar_url || null,
+      location: dto.location || null,
       isActive: true,
     });
 
@@ -271,6 +275,7 @@ export class UserService {
       role: owner.role,
       isActive: owner.isActive,
       avatar_url: owner.avatar_url,
+      location: owner.location,
       createdAt: owner.createdAt,
       updatedAt: owner.updatedAt,
       smartBinCount: owner.smartBins ? owner.smartBins.length : 0,
@@ -310,6 +315,7 @@ export class UserService {
       role: owner.role,
       isActive: owner.isActive,
       avatar_url: owner.avatar_url,
+      location: owner.location,
       createdAt: owner.createdAt,
       updatedAt: owner.updatedAt,
       smartBinCount: owner.smartBins ? owner.smartBins.length : 0,
@@ -356,6 +362,7 @@ export class UserService {
     if (dto.name !== undefined) owner.name = dto.name.trim();
     if (dto.phone !== undefined) owner.phone = dto.phone || null;
     if (dto.avatar_url !== undefined) owner.avatar_url = dto.avatar_url || null;
+    if (dto.location !== undefined) owner.location = dto.location || null;
     if (dto.isActive !== undefined) owner.isActive = dto.isActive;
 
     await this.userRepository.save(owner);

@@ -55,6 +55,7 @@ export class CollectorsService {
       email: normalizedEmail,
       passwordHash,
       phone: dto.phone,
+      location: dto.location || null,
       role: UserRole.COLLECTOR,
       isActive: true,
     });
@@ -127,6 +128,7 @@ export class CollectorsService {
 
     if (dto.name !== undefined) collector.name = dto.name;
     if (dto.phone !== undefined) collector.phone = dto.phone;
+    if (dto.location !== undefined) collector.location = dto.location || null;
     if (dto.isActive !== undefined) collector.isActive = dto.isActive;
 
     return this.userRepository.save(collector);

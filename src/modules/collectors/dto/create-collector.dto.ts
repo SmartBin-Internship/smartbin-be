@@ -42,4 +42,10 @@ export class CreateCollectorDto {
   @IsString()
   @MaxLength(20)
   phone?: string;
+
+  @ApiProperty({ example: 'Route 01 - Daun Penh', required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  location?: string;
 }

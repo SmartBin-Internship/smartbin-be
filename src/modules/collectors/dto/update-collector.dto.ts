@@ -16,4 +16,8 @@ export class UpdateCollectorDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  @IsOptional()
+  @IsString()
+  location?: string;
 }
