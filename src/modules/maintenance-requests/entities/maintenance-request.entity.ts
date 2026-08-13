@@ -4,7 +4,10 @@ import {
   Column,
   CreateDateColumn,
   UpdateDateColumn,
+  ManyToOne,
+  JoinColumn,
 } from 'typeorm';
+import { SmartBin } from '../../bins/entities/bin.entity';
 
 export enum MaintenanceIssueType {
   BATTERY = 'battery',
@@ -27,6 +30,10 @@ export class MaintenanceRequest {
   @Column({ name: 'bin_id', type: 'uuid' })
   binId!: string;
 
+  @ManyToOne(() => SmartBin, { onDelete: 'CASCADE' })
+  @JoinColumn({ name: 'bin_id' })
+  bin!: SmartBin;
+
   @Column({ name: 'reported_by', type: 'uuid' })
   reportedBy!: string;
 
@@ -35,7 +42,7 @@ export class MaintenanceRequest {
     type: 'varchar',
     length: 50,
   })
-  issueType!: string;
+  issueType!: MaintenanceIssueType;
 
   @Column({ type: 'text', nullable: true })
   description?: string;
@@ -45,7 +52,7 @@ export class MaintenanceRequest {
     length: 50,
     default: MaintenanceStatus.PENDING,
   })
-  status!: string;
+  status!: MaintenanceStatus;
 
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;

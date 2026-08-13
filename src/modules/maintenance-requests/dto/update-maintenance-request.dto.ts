@@ -1,6 +1,9 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { IsEnum, IsOptional, IsString } from 'class-validator';
-import { MaintenanceIssueType, MaintenanceStatus } from '../entities/maintenance-request.entity';
+import {
+  MaintenanceIssueType,
+  MaintenanceStatus,
+} from '../entities/maintenance-request.entity';
 
 export class UpdateMaintenanceRequestDto {
   @ApiProperty({

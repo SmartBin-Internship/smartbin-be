@@ -1,8 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-export class CreateMaintenanceRequestsTable1785420000000
-  implements MigrationInterface
-{
+export class CreateMaintenanceRequestsTable1785420000000 implements MigrationInterface {
   name = 'CreateMaintenanceRequestsTable1785420000000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
