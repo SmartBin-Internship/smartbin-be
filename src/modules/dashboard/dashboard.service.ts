@@ -229,7 +229,13 @@ export class DashboardService {
   private deriveBinStatus(
     status: BinStatus,
     bin: SmartBin,
-  ): 'maintenance' | 'offline' | 'full' | 'warning' | 'available' | 'unprovisioned' {
+  ):
+    | 'maintenance'
+    | 'offline'
+    | 'full'
+    | 'warning'
+    | 'available'
+    | 'unprovisioned' {
     const warningThreshold = bin.warningThreshold ?? 80;
     const criticalThreshold = bin.criticalThreshold ?? 90;
 

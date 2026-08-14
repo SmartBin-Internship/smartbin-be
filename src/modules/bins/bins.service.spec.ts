@@ -1,7 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
-import { BadRequestException, NotFoundException, ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  NotFoundException,
+  ConflictException,
+} from '@nestjs/common';
 import { BinsService } from './bins.service';
 import { SmartBin } from './entities/bin.entity';
 import { BinStatus, BinStatusEnum } from './entities/bin-status.entity';
@@ -37,16 +41,22 @@ describe('BinsService', () => {
   };
 
   const mockDataSource = {
-    transaction: jest.fn().mockImplementation(async (cb) => {
+    // eslint-disable-next-line @typescript-eslint/require-await
+    transaction: jest.fn().mockImplementation(async (cb: any) => {
       const entityManager = {
-        create: jest.fn((entity, dto) => dto),
-        save: jest.fn(async (entity) => {
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-return
+        create: jest.fn((entity: any, dto: any) => dto),
+        // eslint-disable-next-line @typescript-eslint/require-await
+        save: jest.fn(async (entity: any) => {
           if ('deviceEui' in entity) {
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-return
             return { id: 'bin-uuid-1', ...entity };
           }
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-return
           return { id: 'status-uuid-1', ...entity };
         }),
       };
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call
       return cb(entityManager);
     }),
   };
@@ -93,7 +103,11 @@ describe('BinsService', () => {
         warningThreshold: 80,
         criticalThreshold: 90,
         status: { status: BinStatusEnum.AVAILABLE, fillLevelPct: 0 },
-        owner: { id: 'owner-uuid-1', name: 'Owner', email: 'owner@example.com' },
+        owner: {
+          id: 'owner-uuid-1',
+          name: 'Owner',
+          email: 'owner@example.com',
+        },
       });
 
       const result = await service.create(createDto);
@@ -304,9 +318,9 @@ describe('BinsService', () => {
         ownerId: 'owner-999',
       });
 
-      await expect(
-        service.findOneForUser('bin-1', ownerUser),
-      ).rejects.toThrow(NotFoundException);
+      await expect(service.findOneForUser('bin-1', ownerUser)).rejects.toThrow(
+        NotFoundException,
+      );
     });
 
     it('should return bin for OWNER user accessing their own bin', async () => {
@@ -333,8 +347,14 @@ describe('BinsService', () => {
       };
 
       mockBinRepo.findOne.mockResolvedValueOnce(existingBin); // findOne inside update
-      mockBinRepo.save.mockResolvedValueOnce({ ...existingBin, name: 'New Name' });
-      mockBinRepo.findOne.mockResolvedValueOnce({ ...existingBin, name: 'New Name' }); // findOneById return
+      mockBinRepo.save.mockResolvedValueOnce({
+        ...existingBin,
+        name: 'New Name',
+      });
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        ...existingBin,
+        name: 'New Name',
+      }); // findOneById return
 
       const result = await service.update('bin-1', { name: 'New Name' });
 
@@ -345,9 +365,9 @@ describe('BinsService', () => {
     it('should throw NotFoundException if bin to update is not found', async () => {
       mockBinRepo.findOne.mockResolvedValue(null);
 
-      await expect(service.update('invalid-id', { name: 'New' })).rejects.toThrow(
-        NotFoundException,
-      );
+      await expect(
+        service.update('invalid-id', { name: 'New' }),
+      ).rejects.toThrow(NotFoundException);
     });
 
     it('should throw BadRequestException if update violates threshold order', async () => {
@@ -376,11 +396,15 @@ describe('BinsService', () => {
         status: BinStatusEnum.AVAILABLE,
       });
 
-      const result = await service.updateStatus('bin-1', BinStatusEnum.MAINTENANCE);
+      const result = await service.updateStatus(
+        'bin-1',
+        BinStatusEnum.MAINTENANCE,
+      );
 
       expect(mockBinStatusRepo.save).toHaveBeenCalledWith(
         expect.objectContaining({
           status: BinStatusEnum.MAINTENANCE,
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
           recordedAt: expect.any(Date),
         }),
       );
@@ -393,7 +417,8 @@ describe('BinsService', () => {
         name: 'Test Bin',
       });
       mockBinStatusRepo.findOne.mockResolvedValue(null);
-      mockBinStatusRepo.create.mockImplementation((dto) => dto);
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-return
+      mockBinStatusRepo.create.mockImplementation((dto: any) => dto);
 
       await service.updateStatus('bin-1', BinStatusEnum.OFFLINE);
 
@@ -402,6 +427,7 @@ describe('BinsService', () => {
           binId: 'bin-1',
           fillLevelPct: 0,
           status: BinStatusEnum.OFFLINE,
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
           recordedAt: expect.any(Date),
         }),
       );

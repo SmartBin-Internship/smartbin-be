@@ -74,10 +74,7 @@ export class BinsController {
       'Filter by bin status (available, warning, full, offline, maintenance)',
   })
   @ApiResponse({ status: 200, description: 'List of smart bins' })
-  findAll(
-    @CurrentUser() user: RequestUser,
-    @Query() query: QueryBinsDto,
-  ) {
+  findAll(@CurrentUser() user: RequestUser, @Query() query: QueryBinsDto) {
     return this.binsService.findAllForUser(user, query);
   }
 
@@ -156,5 +153,3 @@ export class BinsController {
     return this.binsService.remove(id);
   }
 }
-
-

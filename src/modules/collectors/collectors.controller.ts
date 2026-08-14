@@ -83,7 +83,7 @@ export class CollectorsController {
   @ApiOperation({ summary: 'List collection logs with filters' })
   @Get('logs')
   @UseGuards(RolesGuard)
-  @Roles(UserRole.SUPER_ADMIN, UserRole.COLLECTOR)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.COLLECTOR, UserRole.OWNER)
   async findAllCollectionLogs(
     @CurrentUser('userId') userId: string,
     @CurrentUser('role') role: UserRole,
@@ -92,6 +92,10 @@ export class CollectorsController {
     if (role === UserRole.COLLECTOR) {
       queryDto.collectorId = userId;
     }
+    if (role === UserRole.OWNER) {
+      queryDto.ownerId = userId;
+    }
+
     return await this.collectorsService.findAllCollectionLogs(queryDto);
   }
 

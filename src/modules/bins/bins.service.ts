@@ -156,7 +156,9 @@ export class BinsService {
 
     // Role scope
     if (user.role !== UserRole.SUPER_ADMIN) {
-      query.andWhere('bin.ownerId = :userOwnerId', { userOwnerId: user.userId });
+      query.andWhere('bin.ownerId = :userOwnerId', {
+        userOwnerId: user.userId,
+      });
     } else if (filters?.ownerId) {
       query.andWhere('bin.ownerId = :filterOwnerId', {
         filterOwnerId: filters.ownerId,
@@ -191,7 +193,9 @@ export class BinsService {
       .leftJoinAndSelect('bin.status', 'status');
 
     if (user.role !== UserRole.SUPER_ADMIN) {
-      query.andWhere('bin.ownerId = :userOwnerId', { userOwnerId: user.userId });
+      query.andWhere('bin.ownerId = :userOwnerId', {
+        userOwnerId: user.userId,
+      });
     }
 
     const bins = await query.getMany();
@@ -274,7 +278,7 @@ export class BinsService {
   }
 
   async updateStatus(id: string, newStatus: BinStatusEnum): Promise<SmartBin> {
-    const bin = await this.findOneById(id);
+    await this.findOneById(id);
 
     let binStatus = await this.binStatusRepository.findOne({
       where: { binId: id },
@@ -318,4 +322,3 @@ export class BinsService {
     await this.binRepository.softDelete(id);
   }
 }
-
