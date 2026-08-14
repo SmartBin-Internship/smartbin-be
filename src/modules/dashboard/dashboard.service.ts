@@ -49,6 +49,7 @@ export class DashboardService {
     let warningCount = 0;
     let fullCount = 0;
     let offlineCount = 0;
+    let maintenanceCount = 0;
     let unprovisionedCount = 0;
 
     bins.forEach((bin) => {
@@ -61,7 +62,9 @@ export class DashboardService {
       const warningThreshold = bin.warningThreshold ?? 80;
       const criticalThreshold = bin.criticalThreshold ?? 90;
 
-      if (s.status === BinStatusEnum.OFFLINE) {
+      if (s.status === BinStatusEnum.MAINTENANCE) {
+        maintenanceCount++;
+      } else if (s.status === BinStatusEnum.OFFLINE) {
         offlineCount++;
       } else if (
         s.status === BinStatusEnum.FULL ||
@@ -205,6 +208,7 @@ export class DashboardService {
       totalBins,
       onlineCount,
       offlineCount,
+      maintenanceCount,
       unprovisionedCount,
       availableCount,
       warningCount,
@@ -225,10 +229,11 @@ export class DashboardService {
   private deriveBinStatus(
     status: BinStatus,
     bin: SmartBin,
-  ): 'offline' | 'full' | 'warning' | 'available' | 'unprovisioned' {
+  ): 'maintenance' | 'offline' | 'full' | 'warning' | 'available' | 'unprovisioned' {
     const warningThreshold = bin.warningThreshold ?? 80;
     const criticalThreshold = bin.criticalThreshold ?? 90;
 
+    if (status.status === BinStatusEnum.MAINTENANCE) return 'maintenance';
     if (status.status === BinStatusEnum.OFFLINE) return 'offline';
     if (
       status.status === BinStatusEnum.FULL ||

@@ -12,6 +12,7 @@ export enum BinStatusEnum {
   WARNING = 'warning',
   FULL = 'full',
   OFFLINE = 'offline',
+  MAINTENANCE = 'maintenance',
 }
 @Entity('bin_statuses')
 export class BinStatus {

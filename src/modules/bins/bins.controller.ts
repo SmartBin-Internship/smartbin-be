@@ -6,6 +6,7 @@ import {
   Delete,
   Body,
   Param,
+  Query,
   ParseUUIDPipe,
   UseGuards,
   HttpCode,
@@ -16,10 +17,15 @@ import {
   ApiBearerAuth,
   ApiOperation,
   ApiResponse,
+  ApiQuery,
 } from '@nestjs/swagger';
-import { BinsService } from './bins.service';
+import { BinsService, RequestUser } from './bins.service';
 import { CreateBinDto } from './dto/create-bin.dto';
 import { UpdateBinDto } from './dto/update-bin.dto';
+import { UpdateBinStatusDto } from './dto/update-bin-status.dto';
+import { AssignOwnerBinDto } from './dto/assign-owner-bin.dto';
+import { QueryBinsDto } from './dto/query-bins.dto';
+import { BinStatusEnum } from './entities/bin-status.entity';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -33,17 +39,46 @@ import { UserRole } from '../users/entities/user.entity';
 export class BinsController {
   constructor(private readonly binsService: BinsService) {}
 
+  @Get('stats')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @ApiOperation({
+    summary:
+      'Get smart bin summary statistics (Total, Available, Warning, Full, Offline, Maintenance)',
+  })
+  @ApiResponse({ status: 200, description: 'Summary statistics of smart bins' })
+  getStats(@CurrentUser() user: RequestUser) {
+    return this.binsService.getStatsForUser(user);
+  }
+
   @Get()
   @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
   @ApiOperation({
     summary:
-      'List smart bins (Super Admin sees all, Owner sees only their own)',
+      'List smart bins with optional search, ownerId, and status filters',
+  })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description: 'Filter by bin name, location, or device EUI',
+  })
+  @ApiQuery({
+    name: 'ownerId',
+    required: false,
+    description: 'Filter by owner ID (Super Admin only)',
+  })
+  @ApiQuery({
+    name: 'status',
+    required: false,
+    enum: BinStatusEnum,
+    description:
+      'Filter by bin status (available, warning, full, offline, maintenance)',
   })
   @ApiResponse({ status: 200, description: 'List of smart bins' })
   findAll(
-    @CurrentUser() user: { userId: string; email: string; role: UserRole },
+    @CurrentUser() user: RequestUser,
+    @Query() query: QueryBinsDto,
   ) {
-    return this.binsService.findAllForUser(user);
+    return this.binsService.findAllForUser(user, query);
   }
 
   @Get(':id')
@@ -56,7 +91,7 @@ export class BinsController {
   })
   findOne(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: { userId: string; email: string; role: UserRole },
+    @CurrentUser() user: RequestUser,
   ) {
     return this.binsService.findOneForUser(id, user);
   }
@@ -82,6 +117,35 @@ export class BinsController {
     return this.binsService.update(id, dto);
   }
 
+  @Patch(':id/status')
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary:
+      'Enable, disable (offline), or set maintenance mode on a smart bin (Super Admin only)',
+  })
+  @ApiResponse({ status: 200, description: 'Bin status updated successfully' })
+  @ApiResponse({ status: 404, description: 'Bin not found' })
+  updateStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateBinStatusDto,
+  ) {
+    return this.binsService.updateStatus(id, dto.status);
+  }
+
+  @Post(':id/assign')
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Assign or reassign a smart bin to an Owner (Super Admin only)',
+  })
+  @ApiResponse({ status: 200, description: 'Bin reassigned successfully' })
+  @ApiResponse({ status: 404, description: 'Bin or Owner not found' })
+  assignOwner(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AssignOwnerBinDto,
+  ) {
+    return this.binsService.assignOwner(id, dto.ownerId);
+  }
+
   @Delete(':id')
   @Roles(UserRole.SUPER_ADMIN)
   @HttpCode(HttpStatus.NO_CONTENT)
@@ -92,3 +156,5 @@ export class BinsController {
     return this.binsService.remove(id);
   }
 }
+
+

@@ -196,7 +196,10 @@ export class CollectorsService {
         binStatus.fillLevelPct = 0;
         binStatus.lastCollectedAt = new Date();
 
-        if (binStatus.status !== BinStatusEnum.OFFLINE) {
+        if (
+          binStatus.status !== BinStatusEnum.OFFLINE &&
+          binStatus.status !== BinStatusEnum.MAINTENANCE
+        ) {
           binStatus.status = BinStatusEnum.AVAILABLE;
         }
 
