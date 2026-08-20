@@ -14,6 +14,7 @@ import { User } from '../../users/entities/user.entity';
 import { BinStatus } from '../entities/bin-status.entity';
 import { SensorReading } from '../../sensor-readings/entities/sensor-reading.entity';
 import { Alert } from '../../alerts/entities/alert.entity';
+import { Gateway } from '../../gateways/entities/gateway.entity';
 
 @Entity('smart_bins')
 export class SmartBin {
@@ -26,6 +27,16 @@ export class SmartBin {
   @ManyToOne(() => User, (user) => user.smartBins, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'owner_id' })
   owner!: User;
+
+  @Column({ name: 'gateway_id', type: 'uuid', nullable: true })
+  gatewayId?: string | null;
+
+  @ManyToOne(() => Gateway, (gateway) => gateway.bins, {
+    onDelete: 'SET NULL',
+    nullable: true,
+  })
+  @JoinColumn({ name: 'gateway_id' })
+  gateway?: Gateway | null;
 
   @Column({ name: 'device_eui', length: 100, unique: true })
   deviceEui!: string;

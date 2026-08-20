@@ -19,7 +19,7 @@ import { JwtStrategy } from './strategies/jwt.strategy';
         signOptions: {
           expiresIn: configService.get<string>(
             'JWT_EXPIRES_IN',
-            '1h',
+            '2h',
           ) as SignOptions['expiresIn'],
         },
       }),

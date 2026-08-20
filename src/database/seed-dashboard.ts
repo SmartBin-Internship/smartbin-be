@@ -7,6 +7,7 @@ import {
   BinStatusEnum,
 } from '../modules/bins/entities/bin-status.entity';
 import { Alert, AlertType } from '../modules/alerts/entities/alert.entity';
+import { Gateway } from '../modules/gateways/entities/gateway.entity';
 import * as bcrypt from 'bcrypt';
 
 async function seed() {
@@ -15,6 +16,7 @@ async function seed() {
   console.log('Database connected.');
 
   const userRepo = AppDataSource.getRepository(User);
+  const gatewayRepo = AppDataSource.getRepository(Gateway);
   const binRepo = AppDataSource.getRepository(SmartBin);
   const statusRepo = AppDataSource.getRepository(BinStatus);
   const alertRepo = AppDataSource.getRepository(Alert);
@@ -58,10 +60,68 @@ async function seed() {
     console.log(`Created default Owner user (${ownerEmail})`);
   }
 
-  // 2. Define Sample Phnom Penh SmartBins
+  // 2. Define Sample Gateways
+  const sampleGateways = [
+    {
+      eui: 'AA555A0000000001',
+      name: 'Gateway #01 - Daun Penh Station',
+      description: 'Main central Daun Penh district LoRaWAN gateway station',
+      locationName: 'Daun Penh · Sector 7 Tower',
+      latitude: 11.5682,
+      longitude: 104.922,
+      isOnline: true,
+      lastSeenAt: new Date(),
+    },
+    {
+      eui: 'AA555A0000000002',
+      name: 'Gateway #02 - Chamkar Mon Station',
+      description: 'Chamkar Mon district LoRaWAN gateway station',
+      locationName: 'Chamkar Mon · Central Hub',
+      latitude: 11.545,
+      longitude: 104.92,
+      isOnline: true,
+      lastSeenAt: new Date(),
+    },
+    {
+      eui: 'AA555A0000000003',
+      name: 'Gateway #03 - Chbar Ampov Station',
+      description: 'Chbar Ampov riverside station',
+      locationName: 'Chbar Ampov · Station 3',
+      latitude: 11.53,
+      longitude: 104.945,
+      isOnline: false,
+      lastSeenAt: null,
+    },
+  ];
+
+  const savedGateways: Record<string, Gateway> = {};
+  for (const gwData of sampleGateways) {
+    let gw = await gatewayRepo.findOne({
+      where: { eui: gwData.eui },
+      withDeleted: true,
+    });
+
+    if (!gw) {
+      gw = gatewayRepo.create(gwData);
+      await gatewayRepo.save(gw);
+      console.log(`📡 Created Gateway: ${gw.name} (${gw.eui})`);
+    } else {
+      if (gw.deletedAt) {
+        await gatewayRepo.restore(gw.id);
+        gw.deletedAt = null;
+      }
+      Object.assign(gw, gwData);
+      await gatewayRepo.save(gw);
+      console.log(`🔄 Updated Gateway: ${gw.name} (${gw.eui})`);
+    }
+    savedGateways[gw.eui] = gw;
+  }
+
+  // 3. Define Sample Phnom Penh SmartBins
   const sampleBins = [
     {
       deviceEui: 'EUI-PP-001001',
+      gatewayEui: 'AA555A0000000001',
       name: 'Bin #001 - Central Market',
       locationName: 'Central Market · Sector 7-C',
       latitude: 11.5696,
@@ -72,6 +132,7 @@ async function seed() {
     },
     {
       deviceEui: 'EUI-PP-001002',
+      gatewayEui: 'AA555A0000000001',
       name: 'Bin #002 - Royal Palace',
       locationName: 'Riverside Walk · Sector 1-A',
       latitude: 11.5638,
@@ -86,6 +147,7 @@ async function seed() {
     },
     {
       deviceEui: 'EUI-PP-001003',
+      gatewayEui: 'AA555A0000000002',
       name: 'Bin #003 - Independence Monument',
       locationName: 'Norodom Blvd · Sector 4-B',
       latitude: 11.5534,
@@ -100,6 +162,7 @@ async function seed() {
     },
     {
       deviceEui: 'EUI-PP-001004',
+      gatewayEui: 'AA555A0000000002',
       name: 'Bin #004 - Tuol Sleng',
       locationName: 'Street 113 · Sector 3-C',
       latitude: 11.545,
@@ -125,6 +188,10 @@ async function seed() {
   ];
 
   for (const item of sampleBins) {
+    const assignedGateway = item.gatewayEui
+      ? savedGateways[item.gatewayEui]
+      : null;
+
     let bin = await binRepo.findOne({
       where: { deviceEui: item.deviceEui },
       withDeleted: true,
@@ -133,6 +200,7 @@ async function seed() {
     if (!bin) {
       bin = binRepo.create({
         ownerId: owner.id,
+        gatewayId: assignedGateway?.id || null,
         deviceEui: item.deviceEui,
         name: item.name,
         locationName: item.locationName,
@@ -149,6 +217,7 @@ async function seed() {
         bin.deletedAt = null;
       }
       bin.ownerId = owner.id;
+      bin.gatewayId = assignedGateway?.id || null;
       bin.name = item.name;
       bin.locationName = item.locationName;
       bin.latitude = item.latitude;

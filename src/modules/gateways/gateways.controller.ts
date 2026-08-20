@@ -1,0 +1,267 @@
+import {
+  Controller,
+  Get,
+  Post,
+  Patch,
+  Delete,
+  Body,
+  Param,
+  Query,
+  ParseUUIDPipe,
+  UseGuards,
+  HttpCode,
+  HttpStatus,
+  BadRequestException,
+} from '@nestjs/common';
+import {
+  ApiTags,
+  ApiBearerAuth,
+  ApiOperation,
+  ApiResponse,
+  ApiQuery,
+  ApiParam,
+  ApiSecurity,
+  ApiHeader,
+} from '@nestjs/swagger';
+import { GatewaysService, RequestUser } from './gateways.service';
+import { CreateGatewayDto } from './dto/create-gateway.dto';
+import { UpdateGatewayDto } from './dto/update-gateway.dto';
+import { QueryGatewaysDto } from './dto/query-gateways.dto';
+import { AssignBinsToGatewayDto } from './dto/assign-bins.dto';
+import { GatewayHeartbeatDto } from './dto/gateway-heartbeat.dto';
+import { UpdateGatewayStatusDto } from './dto/update-gateway-status.dto';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { ApiKeyGuard } from '../../common/guards/api-key.guard';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { Public } from '../../common/decorators/public.decorator';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { UserRole } from '../users/entities/user.entity';
+
+@ApiTags('Gateways')
+@ApiBearerAuth('JWT-auth') // means that the client must provide a JWT token in the Authorization header, e.g., Authorization: Bearer <token>
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Controller('gateways')
+export class GatewaysController {
+  constructor(private readonly gatewaysService: GatewaysService) {}
+
+  @Post()
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Register a new Gateway (Super Admin only)' })
+  @ApiResponse({ status: 201, description: 'Gateway registered successfully' })
+  @ApiResponse({
+    status: 409,
+    description: 'A gateway with this EUI already exists',
+  })
+  create(@Body() dto: CreateGatewayDto) {
+    return this.gatewaysService.create(dto);
+  }
+
+  @Get('stats')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @ApiOperation({
+    summary:
+      'Get gateway summary statistics (Total, Online, Offline, Total Connected Bins)',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Summary statistics of network gateways',
+  })
+  getStats(@CurrentUser() user: RequestUser) {
+    return this.gatewaysService.getStats(user);
+  }
+
+  @Get()
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @ApiOperation({
+    summary:
+      'List all gateways with optional search and online/offline status filter',
+  })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description: 'Search by gateway name, EUI, or location name',
+  })
+  @ApiQuery({
+    name: 'isOnline',
+    required: false,
+    type: Boolean,
+    description: 'Filter by online status (true/false)',
+  })
+  @ApiResponse({ status: 200, description: 'List of gateways' })
+  findAll(@CurrentUser() user: RequestUser, @Query() query: QueryGatewaysDto) {
+    return this.gatewaysService.findAll(query, user);
+  }
+
+  @Get(':id')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @ApiOperation({
+    summary: 'Get gateway details with connected SmartBins by Gateway ID',
+  })
+  @ApiParam({ name: 'id', description: 'Gateway UUID' })
+  @ApiResponse({
+    status: 200,
+    description: 'Gateway details with connected bins',
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'Gateway not found or no bins owned by this user',
+  })
+  findOne(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.gatewaysService.findOne(id, user);
+  }
+
+  @Patch(':id')
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Update gateway details (Super Admin only)' })
+  @ApiParam({ name: 'id', description: 'Gateway UUID' })
+  @ApiResponse({ status: 200, description: 'Gateway updated successfully' })
+  @ApiResponse({ status: 404, description: 'Gateway not found' })
+  @ApiResponse({
+    status: 409,
+    description: 'New EUI conflicts with another gateway',
+  })
+  update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateGatewayDto,
+  ) {
+    return this.gatewaysService.update(id, dto);
+  }
+
+  @Delete(':id')
+  @Roles(UserRole.SUPER_ADMIN)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({
+    summary:
+      'Soft-delete a gateway and unassign connected bins (Super Admin only)',
+  })
+  @ApiParam({ name: 'id', description: 'Gateway UUID' })
+  @ApiResponse({ status: 204, description: 'Gateway deleted successfully' })
+  @ApiResponse({ status: 404, description: 'Gateway not found' })
+  remove(@Param('id', ParseUUIDPipe) id: string) {
+    return this.gatewaysService.remove(id);
+  }
+
+  @Post(':id/bins')
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Assign one or more SmartBins to a Gateway (Super Admin only)',
+  })
+  @ApiParam({ name: 'id', description: 'Gateway UUID' })
+  @ApiResponse({
+    status: 200,
+    description: 'SmartBins successfully assigned to gateway',
+  })
+  @ApiResponse({ status: 404, description: 'Gateway or Bins not found' })
+  assignBins(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AssignBinsToGatewayDto,
+  ) {
+    return this.gatewaysService.assignBins(id, dto.binIds);
+  }
+
+  @Delete(':id/bins/:binId')
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Unassign a SmartBin from a Gateway (Super Admin only)',
+  })
+  @ApiParam({ name: 'id', description: 'Gateway UUID' })
+  @ApiParam({ name: 'binId', description: 'SmartBin UUID' })
+  @ApiResponse({
+    status: 200,
+    description: 'SmartBin successfully unassigned from gateway',
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Bin is not assigned to this gateway',
+  })
+  @ApiResponse({ status: 404, description: 'Gateway or Bin not found' })
+  unassignBin(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('binId', ParseUUIDPipe) binId: string,
+  ) {
+    return this.gatewaysService.unassignBin(id, binId);
+  }
+
+  @Post('heartbeat')
+  @Public()
+  @UseGuards(ApiKeyGuard)
+  @ApiOperation({
+    summary:
+      'Record heartbeat by gateway EUI or payload (Machine authentication via x-api-key)',
+  })
+  @ApiSecurity('Api-Key')
+  @ApiHeader({
+    name: 'x-api-key',
+    description: 'Machine API Key for IoT / Gateway authentication',
+    required: true,
+  })
+  @ApiResponse({ status: 200, description: 'Heartbeat recorded successfully' })
+  @ApiResponse({
+    status: 400,
+    description: 'Missing or invalid gateway EUI',
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Missing or invalid machine API key',
+  })
+  @ApiResponse({ status: 404, description: 'Gateway not found' })
+  heartbeatGeneral(@Body() dto: GatewayHeartbeatDto) {
+    if (!dto?.eui || !dto.eui.trim()) {
+      throw new BadRequestException('Gateway EUI is required');
+    }
+    return this.gatewaysService.recordHeartbeat(dto.eui.trim(), dto, 'eui');
+  }
+
+  @Post(':id/heartbeat')
+  @Public()
+  @UseGuards(ApiKeyGuard)
+  @ApiOperation({
+    summary:
+      'Record heartbeat signal for a Gateway by ID (Machine authentication via x-api-key)',
+  })
+  @ApiParam({ name: 'id', description: 'Gateway UUID' })
+  @ApiSecurity('Api-Key')
+  @ApiHeader({
+    name: 'x-api-key',
+    description: 'Machine API Key for IoT / Gateway authentication',
+    required: true,
+  })
+  @ApiResponse({ status: 200, description: 'Heartbeat recorded successfully' })
+  @ApiResponse({
+    status: 400,
+    description: 'Conflicting gateway EUI provided in payload',
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Missing or invalid machine API key',
+  })
+  @ApiResponse({ status: 404, description: 'Gateway not found' })
+  heartbeat(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto?: GatewayHeartbeatDto,
+  ) {
+    return this.gatewaysService.recordHeartbeat(id, dto, 'id');
+  }
+
+  @Patch(':id/status')
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary: 'Manually toggle gateway online/offline status (Super Admin only)',
+  })
+  @ApiParam({ name: 'id', description: 'Gateway UUID' })
+  @ApiResponse({
+    status: 200,
+    description: 'Gateway status updated successfully',
+  })
+  @ApiResponse({ status: 404, description: 'Gateway not found' })
+  updateStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateGatewayStatusDto,
+  ) {
+    return this.gatewaysService.updateStatus(id, dto.isOnline);
+  }
+}

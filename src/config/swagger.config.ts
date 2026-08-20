@@ -17,6 +17,16 @@ export const swaggerConfig = new DocumentBuilder()
     },
     'JWT-auth',
   )
+  .addApiKey(
+    {
+      type: 'apiKey',
+      name: 'x-api-key',
+      in: 'header',
+      description:
+        'Machine API Key for IoT workers and gateways (x-api-key header)',
+    },
+    'Api-Key',
+  )
   .addTag('Authentication', 'Owner and Admin login and session management')
   .addTag(
     'Owner Management',
@@ -25,5 +35,9 @@ export const swaggerConfig = new DocumentBuilder()
   .addTag('Users', 'Profile management and account settings')
   .addTag('Dashboard', 'KPI metrics, map telemetry, and analytics trends')
   .addTag('Bins', 'Smart bin monitoring and status tracking')
+  .addTag(
+    'Gateways',
+    'LoRaWAN and SmartBin Gateway management, assignments, and heartbeat monitoring',
+  )
   .addTag('Alerts', 'System-generated notifications')
   .build();

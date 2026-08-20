@@ -41,22 +41,19 @@ describe('BinsService', () => {
   };
 
   const mockDataSource = {
-    // eslint-disable-next-line @typescript-eslint/require-await
     transaction: jest.fn().mockImplementation(async (cb: any) => {
       const entityManager = {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-return
         create: jest.fn((entity: any, dto: any) => dto),
-        // eslint-disable-next-line @typescript-eslint/require-await
+
         save: jest.fn(async (entity: any) => {
           if ('deviceEui' in entity) {
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-return
             return { id: 'bin-uuid-1', ...entity };
           }
-          // eslint-disable-next-line @typescript-eslint/no-unsafe-return
+
           return { id: 'status-uuid-1', ...entity };
         }),
       };
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call
+
       return cb(entityManager);
     }),
   };
@@ -404,7 +401,7 @@ describe('BinsService', () => {
       expect(mockBinStatusRepo.save).toHaveBeenCalledWith(
         expect.objectContaining({
           status: BinStatusEnum.MAINTENANCE,
-          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+
           recordedAt: expect.any(Date),
         }),
       );
@@ -417,7 +414,7 @@ describe('BinsService', () => {
         name: 'Test Bin',
       });
       mockBinStatusRepo.findOne.mockResolvedValue(null);
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-return
+
       mockBinStatusRepo.create.mockImplementation((dto: any) => dto);
 
       await service.updateStatus('bin-1', BinStatusEnum.OFFLINE);
@@ -427,7 +424,7 @@ describe('BinsService', () => {
           binId: 'bin-1',
           fillLevelPct: 0,
           status: BinStatusEnum.OFFLINE,
-          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+
           recordedAt: expect.any(Date),
         }),
       );

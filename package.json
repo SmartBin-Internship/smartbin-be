@@ -9,6 +9,7 @@
     "build": "nest build",
     "typeorm": "typeorm-ts-node-commonjs -d src/data-source.ts",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
+    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
@@ -25,6 +26,10 @@
     "migration:revert": "npm run typeorm migration:revert --",
     "migration:show": "npm run typeorm migration:show --",
     "seed:dashboard": "npx ts-node -r tsconfig-paths/register src/database/seed-dashboard.ts"
+  },
+  "overrides": {
+    "fast-uri": "^3.1.5",
+    "js-yaml": "^4.3.1"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.1",
@@ -84,7 +89,16 @@
       "^.+\\.(t|j)s$": "ts-jest"
     },
     "collectCoverageFrom": [
-      "**/*.(t|j)s"
+      "**/*.(t|j)s",
+      "!main.ts",
+      "!data-source.ts",
+      "!**/*.module.ts",
+      "!**/*.dto.ts",
+      "!**/*.entity.ts",
+      "!**/*.interface.ts",
+      "!**/migrations/**",
+      "!**/database/**",
+      "!**/seeds/**"
     ],
     "coverageDirectory": "../coverage",
     "testEnvironment": "node"
