@@ -26,11 +26,13 @@ import { UpdateBinStatusDto } from './dto/update-bin-status.dto';
 import { AssignOwnerBinDto } from './dto/assign-owner-bin.dto';
 import { QueryBinsDto } from './dto/query-bins.dto';
 import { BinStatusEnum } from './entities/bin-status.entity';
+import { SmartBin } from './entities/bin.entity';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from '../users/entities/user.entity';
+import { SimulateSensorDto } from './dto/simulate-sensor.dto';
 
 @ApiTags('Bins')
 @ApiBearerAuth('JWT-auth')
@@ -91,6 +93,39 @@ export class BinsController {
     @CurrentUser() user: RequestUser,
   ) {
     return this.binsService.findOneForUser(id, user);
+  }
+
+  @Post('simulator/sensor-reading')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @ApiOperation({
+    summary:
+      'Simulate an incoming sensor reading for a bin (testing without hardware). Owners may only simulate readings for bins they own; the simulator cannot override an administratively-set MAINTENANCE or OFFLINE state.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Simulated reading applied, bin returned',
+  })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Bin is currently MAINTENANCE or OFFLINE and cannot be simulated',
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'Bin not found or not owned by this user',
+  })
+  async simulateSensorReading(
+    @Body() dto: SimulateSensorDto,
+    @CurrentUser() user: RequestUser,
+  ): Promise<SmartBin> {
+    return this.binsService.simulateSensorReading(
+      dto.binId,
+      user,
+      dto.fillLevelPct,
+      dto.batteryPct,
+      dto.rssi,
+      dto.snr,
+    );
   }
 
   @Post()

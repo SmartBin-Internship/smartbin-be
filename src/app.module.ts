@@ -18,6 +18,7 @@ import { MaintenanceRequestsModule } from './modules/maintenance-requests/mainte
 import { MaintenanceRequest } from './modules/maintenance-requests/entities/maintenance-request.entity';
 import { GatewaysModule } from './modules/gateways/gateways.module';
 import { Gateway } from './modules/gateways/entities/gateway.entity';
+import { AlertsModule } from './modules/alerts/alerts.module';
 
 @Module({
   imports: [
@@ -27,6 +28,7 @@ import { Gateway } from './modules/gateways/entities/gateway.entity';
     DashboardModule,
     BinsModule,
     CollectorsModule,
+    AlertsModule,
     MaintenanceRequestsModule,
     GatewaysModule,
     TypeOrmModule.forRootAsync({

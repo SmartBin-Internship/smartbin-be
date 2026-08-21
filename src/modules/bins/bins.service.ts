@@ -11,6 +11,8 @@ import { BinStatus, BinStatusEnum } from './entities/bin-status.entity';
 import { CreateBinDto } from './dto/create-bin.dto';
 import { UpdateBinDto } from './dto/update-bin.dto';
 import { User, UserRole } from '../users/entities/user.entity';
+import { SensorReading } from '../sensor-readings/entities/sensor-reading.entity';
+import { Alert, AlertType } from '../alerts/entities/alert.entity';
 
 export interface RequestUser {
   userId: string;
@@ -320,5 +322,168 @@ export class BinsService {
       throw new NotFoundException(`Bin with id "${id}" not found`);
     }
     await this.binRepository.softDelete(id);
+  }
+
+  /**
+   * Simulator: Inject fake sensor data + create alert if needed
+   * - Enforces the same ownership rule as findOneForUser: non-admins may
+   *   only simulate readings for bins they own
+   * - Refuses to run against a bin an admin has set to MAINTENANCE or
+   *   OFFLINE, so the simulator can't be used to silently reactivate it
+   * - Creates a sensor_reading
+   * - Updates bin_statuses
+   * - Creates alert (bin_warning / bin_full) when threshold is crossed
+   */
+  async simulateSensorReading(
+    binId: string,
+    user: RequestUser,
+    fillLevelPct: number,
+    batteryPct?: number,
+    rssi?: number,
+    snr?: number,
+  ): Promise<SmartBin> {
+    // 1. Validate bin exists
+    const bin = await this.binRepository.findOne({
+      where: { id: binId },
+      relations: { status: true },
+    });
+    if (!bin) {
+      throw new NotFoundException(`Bin with id "${binId}" not found`);
+    }
+
+    // 1a. Ownership check — mirrors findOneForUser. Non-admins can only
+    // simulate readings for bins they own. 404 (not 403) so ownership
+    // of an unowned bin ID can't be probed for.
+    if (user.role !== UserRole.SUPER_ADMIN && bin.ownerId !== user.userId) {
+      throw new NotFoundException(`Bin with id "${binId}" not found`);
+    }
+
+    // 1b. Administratively-set states are off-limits to the simulator.
+    // A super admin explicitly disabled or is servicing this bin — a
+    // simulated reading must not silently reactivate it.
+    const existingStatus = bin.status?.status;
+    if (
+      existingStatus === BinStatusEnum.OFFLINE ||
+      existingStatus === BinStatusEnum.MAINTENANCE
+    ) {
+      throw new BadRequestException(
+        `Cannot simulate a sensor reading while bin is ${existingStatus}. Use PATCH /bins/:id/status to change it first.`,
+      );
+    }
+
+    // 2. Clamp values
+    const fill = Math.max(0, Math.min(100, Math.round(fillLevelPct)));
+    const battery =
+      batteryPct != null
+        ? Math.max(0, Math.min(100, Math.round(batteryPct)))
+        : undefined;
+    const rssiValue = rssi ?? undefined;
+    const snrValue = snr ?? undefined;
+
+    // 3. Decide new status
+    let newStatus = BinStatusEnum.AVAILABLE;
+    if (fill >= bin.criticalThreshold) {
+      newStatus = BinStatusEnum.FULL;
+    } else if (fill >= bin.warningThreshold) {
+      newStatus = BinStatusEnum.WARNING;
+    }
+
+    const now = new Date();
+    const previousStatus = bin.status?.status;
+
+    // 4. Transaction
+    try {
+      await this.dataSource.transaction(async (manager) => {
+        // 4.1 Insert sensor_reading — use entity + camelCase property names,
+        // NOT the raw table name with snake_case keys. Using a raw string
+        // target causes TypeORM to silently drop unrecognized keys to
+        // DEFAULT, which crashes on the not-null bin_id column.
+        await manager.insert(SensorReading, {
+          binId: binId,
+          fillLevelPct: fill,
+          batteryPct: battery ?? undefined,
+          rssi: rssiValue ?? null,
+          snr: snrValue ?? null,
+          rawPayload: JSON.stringify({
+            source: 'simulator',
+            fillLevelPct: fill,
+            batteryPct: battery ?? null,
+            at: now.toISOString(),
+          }),
+          recordedAt: now,
+        });
+
+        // 4.2 Update or create bin_statuses
+        let binStatus = await manager.findOne(BinStatus, {
+          where: { binId },
+        });
+
+        if (!binStatus) {
+          binStatus = manager.create(BinStatus, {
+            binId,
+            fillLevelPct: fill,
+            status: newStatus,
+            recordedAt: now,
+            ...(battery !== undefined && { batteryPct: battery }),
+            ...(rssiValue !== undefined && { rssi: rssiValue }),
+            ...(snrValue !== undefined && { snr: snrValue }),
+          });
+        } else {
+          binStatus.fillLevelPct = fill;
+          binStatus.status = newStatus;
+          binStatus.recordedAt = now;
+          if (battery !== undefined) binStatus.batteryPct = battery;
+          if (rssiValue !== undefined) binStatus.rssi = rssiValue;
+          if (snrValue !== undefined) binStatus.snr = snrValue;
+        }
+
+        await manager.save(binStatus);
+
+        // 4.3 Create Alert if status changed to WARNING or FULL
+        if (
+          (newStatus === BinStatusEnum.WARNING ||
+            newStatus === BinStatusEnum.FULL) &&
+          newStatus !== previousStatus
+        ) {
+          const alertType =
+            newStatus === BinStatusEnum.FULL
+              ? AlertType.BIN_FULL
+              : AlertType.BIN_WARNING;
+          const message =
+            newStatus === BinStatusEnum.FULL
+              ? `Bin "${bin.name}" is FULL (${fill}%)`
+              : `Bin "${bin.name}" is in WARNING state (${fill}%)`;
+
+          // Check if there is already an unresolved alert of the same type.
+          // Using the Alert entity here too (not a raw table name) keeps
+          // property names typo-safe and consistent with the insert below.
+          const existingAlert = await manager
+            .createQueryBuilder(Alert, 'a')
+            .select('a.id')
+            .where('a.binId = :binId', { binId })
+            .andWhere('a.type = :type', { type: alertType })
+            .andWhere('a.isResolved = false')
+            .getOne();
+
+          if (!existingAlert) {
+            // Insert into alerts — same rule applies: entity class +
+            // camelCase property names, not raw table name + snake_case.
+            await manager.insert(Alert, {
+              binId: binId,
+              type: alertType,
+              message: message,
+              isResolved: false,
+              triggeredAt: now,
+              resolvedAt: undefined,
+            });
+          }
+        }
+      });
+    } catch (error) {
+      this.handleDbError(error);
+    }
+
+    // 5. Return updated bin
+    return this.findOneById(binId);
   }
 }
