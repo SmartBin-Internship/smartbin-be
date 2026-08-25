@@ -21,6 +21,14 @@ export class CreateBinDto {
   @IsUUID()
   ownerId!: string;
 
+  @ApiPropertyOptional({
+    description: 'Gateway UUID this bin connects through',
+    example: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  })
+  @IsOptional()
+  @IsUUID()
+  gatewayId?: string;
+
   @ApiProperty({
     description: 'Hardware LoRaWAN EUI used for payload routing',
     maxLength: 100,

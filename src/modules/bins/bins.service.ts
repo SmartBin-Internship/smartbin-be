@@ -12,7 +12,11 @@ import { CreateBinDto } from './dto/create-bin.dto';
 import { UpdateBinDto } from './dto/update-bin.dto';
 import { User, UserRole } from '../users/entities/user.entity';
 import { SensorReading } from '../sensor-readings/entities/sensor-reading.entity';
-import { Alert, AlertType } from '../alerts/entities/alert.entity';
+import {
+  Alert,
+  AlertType,
+  getDefaultSeverityForType,
+} from '../alerts/entities/alert.entity';
 
 export interface RequestUser {
   userId: string;
@@ -154,7 +158,8 @@ export class BinsService {
     const query = this.binRepository
       .createQueryBuilder('bin')
       .leftJoinAndSelect('bin.status', 'status')
-      .leftJoinAndSelect('bin.owner', 'owner');
+      .leftJoinAndSelect('bin.owner', 'owner')
+      .leftJoinAndSelect('bin.gateway', 'gateway');
 
     // Role scope
     if (user.role !== UserRole.SUPER_ADMIN) {
@@ -232,7 +237,7 @@ export class BinsService {
   private async findOneById(id: string): Promise<SmartBin> {
     const bin = await this.binRepository.findOne({
       where: { id },
-      relations: { status: true, owner: true },
+      relations: { status: true, owner: true, gateway: true },
     });
     if (!bin) {
       throw new NotFoundException(`Bin with id "${id}" not found`);
@@ -471,6 +476,7 @@ export class BinsService {
             await manager.insert(Alert, {
               binId: binId,
               type: alertType,
+              severity: getDefaultSeverityForType(alertType),
               message: message,
               isResolved: false,
               triggeredAt: now,

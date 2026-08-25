@@ -1,14 +1,61 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository, SelectQueryBuilder } from 'typeorm';
 import { Alert } from './entities/alert.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { UserRole } from '../users/entities/user.entity';
+import {
+  AlertCategoryFilter,
+  AlertSeverity,
+  AlertSortBy,
+  AlertStatusFilter,
+  AlertType,
+  QueryAlertsDto,
+  SortOrder,
+} from './dto/query-alerts.dto';
+import { CreateAlertDto } from './dto/create-alert.dto';
+import { ResolveAlertDto } from './dto/resolve-alert.dto';
+import { BulkResolveAlertsDto } from './dto/bulk-resolve-alerts.dto';
+import { ExportAlertsDto, ExportFormat } from './dto/export-alerts.dto';
+import { getDefaultSeverityForType } from '../../common/enums/alert-type.enum';
 
 export interface RequestUser {
   userId: string;
   email: string;
   role: UserRole;
+}
+
+export interface PaginatedAlertsResult {
+  data: Alert[];
+  meta: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  };
+}
+
+export interface AlertStatsResult {
+  totalAlerts: number;
+  unresolvedAlerts: number;
+  resolvedAlerts: number;
+  bySeverity: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+  };
+  byCategory: {
+    capacity: number;
+    connectivity: number;
+    hardware: number;
+    incident: number;
+  };
 }
 
 @Injectable()
@@ -22,44 +69,298 @@ export class AlertsService {
   ) {}
 
   /**
-   * Get all alerts for the logged-in owner
-   * (Super Admin can see all)
+   * Helper to build base query with common filters & relations
+   */
+  private buildFilteredQuery(
+    dto: {
+      status?: AlertStatusFilter;
+      type?: AlertType;
+      severity?: AlertSeverity;
+      category?: AlertCategoryFilter;
+      binId?: string;
+      search?: string;
+      startDate?: string;
+      endDate?: string;
+    },
+    user: RequestUser,
+  ): SelectQueryBuilder<Alert> {
+    const query = this.alertRepository
+      .createQueryBuilder('alert')
+      .leftJoinAndSelect('alert.bin', 'bin')
+      .leftJoinAndSelect('bin.status', 'binStatus');
+
+    // Scoping: Non-SuperAdmin only sees alerts of their own bins
+    if (user.role !== UserRole.SUPER_ADMIN) {
+      query.andWhere('bin.ownerId = :ownerId', { ownerId: user.userId });
+    }
+
+    // Status filter
+    if (dto.status === AlertStatusFilter.UNRESOLVED) {
+      query.andWhere('alert.isResolved = false');
+    } else if (dto.status === AlertStatusFilter.RESOLVED) {
+      query.andWhere('alert.isResolved = true');
+    }
+
+    // Direct Type filter
+    if (dto.type) {
+      query.andWhere('alert.type = :type', { type: dto.type });
+    }
+
+    // Direct Severity filter
+    if (dto.severity) {
+      query.andWhere('alert.severity = :severity', { severity: dto.severity });
+    }
+
+    // Category filter
+    if (dto.category && dto.category !== AlertCategoryFilter.ALL) {
+      switch (dto.category) {
+        case AlertCategoryFilter.CAPACITY:
+          query.andWhere('alert.type IN (:...capacityTypes)', {
+            capacityTypes: ['bin_warning', 'bin_full'],
+          });
+          break;
+        case AlertCategoryFilter.CONNECTIVITY:
+          query.andWhere('alert.type IN (:...connectivityTypes)', {
+            connectivityTypes: ['bin_offline', 'battery_low'],
+          });
+          break;
+        case AlertCategoryFilter.HARDWARE:
+          query.andWhere('alert.type = :hardwareType', {
+            hardwareType: 'sensor_fault',
+          });
+          break;
+        case AlertCategoryFilter.INCIDENT:
+          query.andWhere('alert.type = :incidentType', {
+            incidentType: 'damage_reported',
+          });
+          break;
+      }
+    }
+
+    // Bin ID filter
+    if (dto.binId) {
+      query.andWhere('alert.binId = :binId', { binId: dto.binId });
+    }
+
+    // Search filter across bin name, location name, or alert message
+    if (dto.search && dto.search.trim() !== '') {
+      const searchTerm = `%${dto.search.trim().toLowerCase()}%`;
+      query.andWhere(
+        '(LOWER(bin.name) LIKE :search OR LOWER(bin.locationName) LIKE :search OR LOWER(alert.message) LIKE :search)',
+        { search: searchTerm },
+      );
+    }
+
+    // Timeframe filters
+    if (dto.startDate) {
+      query.andWhere('alert.triggeredAt >= :startDate', {
+        startDate: new Date(dto.startDate),
+      });
+    }
+    if (dto.endDate) {
+      query.andWhere('alert.triggeredAt <= :endDate', {
+        endDate: new Date(dto.endDate),
+      });
+    }
+
+    return query;
+  }
+
+  /**
+   * Get paginated & filtered alerts
+   */
+  async findAll(
+    queryDto: QueryAlertsDto,
+    user: RequestUser,
+  ): Promise<PaginatedAlertsResult> {
+    const page = Math.max(1, queryDto.page ?? 1);
+    const limit = Math.min(100, Math.max(1, queryDto.limit ?? 20));
+    const skip = (page - 1) * limit;
+
+    const query = this.buildFilteredQuery(queryDto, user);
+
+    // Apply Sorting
+    const sortOrder = queryDto.sortOrder === SortOrder.ASC ? 'ASC' : 'DESC';
+
+    switch (queryDto.sortBy) {
+      case AlertSortBy.RESOLVED_AT:
+        query.orderBy('alert.resolvedAt', sortOrder, 'NULLS LAST');
+        break;
+      case AlertSortBy.SEVERITY:
+        query.orderBy('alert.severity', sortOrder);
+        break;
+      case AlertSortBy.TYPE:
+        query.orderBy('alert.type', sortOrder);
+        break;
+      case AlertSortBy.BIN_NAME:
+        query.orderBy('bin.name', sortOrder);
+        break;
+      case AlertSortBy.TRIGGERED_AT:
+      default:
+        query.orderBy('alert.triggeredAt', sortOrder);
+        break;
+    }
+
+    query.skip(skip).take(limit);
+
+    const [data, total] = await query.getManyAndCount();
+    const totalPages = Math.ceil(total / limit) || 1;
+
+    return {
+      data,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages,
+      },
+    };
+  }
+
+  /**
+   * Get all alerts for user (complete unpaginated list)
    */
   async findAllForUser(user: RequestUser): Promise<Alert[]> {
-    const query = this.alertRepository
-      .createQueryBuilder('alert')
-      .leftJoinAndSelect('alert.bin', 'bin')
-      .orderBy('alert.triggeredAt', 'DESC');
-
-    // Owner can only see alerts of their own bins
-    if (user.role !== UserRole.SUPER_ADMIN) {
-      query.andWhere('bin.ownerId = :ownerId', { ownerId: user.userId });
-    }
-
-    return query.getMany();
+    return this.buildFilteredQuery({ status: AlertStatusFilter.ALL }, user)
+      .orderBy('alert.triggeredAt', 'DESC')
+      .getMany();
   }
 
   /**
-   * Get only unresolved alerts for the owner
+   * Get all unresolved alerts for user (complete unpaginated list)
    */
   async findUnresolvedForUser(user: RequestUser): Promise<Alert[]> {
-    const query = this.alertRepository
-      .createQueryBuilder('alert')
-      .leftJoinAndSelect('alert.bin', 'bin')
-      .where('alert.isResolved = false')
-      .orderBy('alert.triggeredAt', 'DESC');
-
-    if (user.role !== UserRole.SUPER_ADMIN) {
-      query.andWhere('bin.ownerId = :ownerId', { ownerId: user.userId });
-    }
-
-    return query.getMany();
+    return this.buildFilteredQuery(
+      { status: AlertStatusFilter.UNRESOLVED },
+      user,
+    )
+      .orderBy('alert.triggeredAt', 'DESC')
+      .getMany();
   }
 
   /**
-   * Mark an alert as resolved
+   * Get alert metrics and overview statistics
    */
-  async resolve(alertId: string, user: RequestUser): Promise<Alert> {
+  async getStats(user: RequestUser): Promise<AlertStatsResult> {
+    const baseQuery = this.buildFilteredQuery({}, user);
+
+    const totalAlerts = await baseQuery.getCount();
+
+    // Query unresolved alerts
+    const unresolvedAlertsQuery = this.buildFilteredQuery(
+      { status: AlertStatusFilter.UNRESOLVED },
+      user,
+    );
+    const unresolvedAlerts = await unresolvedAlertsQuery.getCount();
+    const resolvedAlerts = totalAlerts - unresolvedAlerts;
+
+    // Severity breakdown among active unresolved alerts
+    const rawSeverity = await this.buildFilteredQuery(
+      { status: AlertStatusFilter.UNRESOLVED },
+      user,
+    )
+      .select('alert.severity', 'severity')
+      .addSelect('COUNT(alert.id)', 'count')
+      .groupBy('alert.severity')
+      .getRawMany<{ severity: string; count: string | number }>();
+
+    const severityMap: Record<string, number> = {
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+    };
+    rawSeverity.forEach((row) => {
+      if (row.severity) {
+        severityMap[row.severity] = Number(row.count || 0);
+      }
+    });
+
+    // Category breakdown among active unresolved alerts
+    const rawTypes = await this.buildFilteredQuery(
+      { status: AlertStatusFilter.UNRESOLVED },
+      user,
+    )
+      .select('alert.type', 'type')
+      .addSelect('COUNT(alert.id)', 'count')
+      .groupBy('alert.type')
+      .getRawMany<{ type: string; count: string | number }>();
+
+    const typeCountMap: Record<string, number> = {};
+    rawTypes.forEach((row) => {
+      if (row.type) {
+        typeCountMap[row.type] = Number(row.count || 0);
+      }
+    });
+
+    const capacity =
+      (typeCountMap['bin_warning'] || 0) + (typeCountMap['bin_full'] || 0);
+    const connectivity =
+      (typeCountMap['bin_offline'] || 0) + (typeCountMap['battery_low'] || 0);
+    const hardware = typeCountMap['sensor_fault'] || 0;
+    const incident = typeCountMap['damage_reported'] || 0;
+
+    return {
+      totalAlerts,
+      unresolvedAlerts,
+      resolvedAlerts,
+      bySeverity: {
+        critical: severityMap.critical || 0,
+        high: severityMap.high || 0,
+        medium: severityMap.medium || 0,
+        low: severityMap.low || 0,
+      },
+      byCategory: {
+        capacity,
+        connectivity,
+        hardware,
+        incident,
+      },
+    };
+  }
+
+  /**
+   * Manually create / report an alert or incident
+   */
+  async create(dto: CreateAlertDto, user: RequestUser): Promise<Alert> {
+    const bin = await this.binRepository.findOne({
+      where: { id: dto.binId },
+    });
+
+    if (!bin) {
+      throw new NotFoundException(`SmartBin with id "${dto.binId}" not found`);
+    }
+
+    if (user.role !== UserRole.SUPER_ADMIN && bin.ownerId !== user.userId) {
+      throw new ForbiddenException(
+        'You can only report alerts or incidents for bins you own',
+      );
+    }
+
+    const severity = dto.severity ?? getDefaultSeverityForType(dto.type);
+
+    const alert = this.alertRepository.create({
+      binId: dto.binId,
+      type: dto.type,
+      severity,
+      message: dto.message,
+      isResolved: false,
+      triggeredAt: new Date(),
+    });
+
+    const saved = await this.alertRepository.save(alert);
+    saved.bin = bin;
+    return saved;
+  }
+
+  /**
+   * Mark a single alert as resolved
+   */
+  async resolve(
+    alertId: string,
+    user: RequestUser,
+    dto?: ResolveAlertDto,
+  ): Promise<Alert> {
     const alert = await this.alertRepository.findOne({
       where: { id: alertId },
       relations: { bin: true },
@@ -79,7 +380,166 @@ export class AlertsService {
 
     alert.isResolved = true;
     alert.resolvedAt = new Date();
+    alert.resolvedBy = user.userId;
+    if (dto?.resolutionNotes !== undefined) {
+      alert.resolutionNotes = dto.resolutionNotes;
+    }
 
     return this.alertRepository.save(alert);
+  }
+
+  /**
+   * Bulk resolve alerts by IDs or by SmartBin ID
+   */
+  async bulkResolve(
+    dto: BulkResolveAlertsDto,
+    user: RequestUser,
+  ): Promise<{ resolvedCount: number; message: string }> {
+    if (!dto.alertIds?.length && !dto.binId) {
+      throw new BadRequestException(
+        'Please provide either alertIds array or a binId to bulk resolve alerts.',
+      );
+    }
+
+    const query = this.alertRepository
+      .createQueryBuilder('alert')
+      .leftJoinAndSelect('alert.bin', 'bin')
+      .where('alert.isResolved = false');
+
+    if (user.role !== UserRole.SUPER_ADMIN) {
+      query.andWhere('bin.ownerId = :ownerId', { ownerId: user.userId });
+    }
+
+    if (dto.binId) {
+      query.andWhere('alert.binId = :binId', { binId: dto.binId });
+    }
+
+    if (dto.alertIds?.length) {
+      query.andWhere('alert.id IN (:...alertIds)', {
+        alertIds: dto.alertIds,
+      });
+    }
+
+    const activeAlerts = await query.getMany();
+
+    if (activeAlerts.length === 0) {
+      return {
+        resolvedCount: 0,
+        message: 'No active unresolved alerts found matching the criteria.',
+      };
+    }
+
+    const now = new Date();
+    const alertIdsToUpdate = activeAlerts.map((a) => a.id);
+
+    // Atomic update requiring isResolved = false to prevent concurrent overwrites
+    const updateResult = await this.alertRepository.update(
+      {
+        id: In(alertIdsToUpdate),
+        isResolved: false,
+      },
+      {
+        isResolved: true,
+        resolvedAt: now,
+        resolvedBy: user.userId,
+        resolutionNotes: dto.resolutionNotes || null,
+      },
+    );
+
+    const resolvedCount = updateResult.affected ?? 0;
+
+    return {
+      resolvedCount,
+      message: `Successfully resolved ${resolvedCount} alert(s).`,
+    };
+  }
+
+  /**
+   * Export alert logs as CSV string or JSON
+   */
+  async exportAlerts(
+    dto: ExportAlertsDto,
+    user: RequestUser,
+  ): Promise<{
+    format: ExportFormat;
+    data: string | Alert[];
+    filename: string;
+    contentType: string;
+    totalCount: number;
+  }> {
+    const query = this.buildFilteredQuery(dto, user);
+    query.orderBy('alert.triggeredAt', 'DESC');
+
+    if (dto.offset !== undefined && dto.offset > 0) {
+      query.skip(dto.offset);
+    }
+    if (dto.limit !== undefined && dto.limit > 0) {
+      query.take(dto.limit);
+    }
+
+    const alerts = await query.getMany();
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+
+    if (dto.format === ExportFormat.JSON) {
+      return {
+        format: ExportFormat.JSON,
+        data: alerts,
+        filename: `alerts-export-${timestamp}.json`,
+        contentType: 'application/json',
+        totalCount: alerts.length,
+      };
+    }
+
+    // CSV format generation
+    const headers = [
+      'Alert ID',
+      'Bin ID',
+      'Bin Name',
+      'Location',
+      'Type',
+      'Severity',
+      'Message',
+      'Status',
+      'Triggered At',
+      'Resolved At',
+      'Resolved By',
+      'Resolution Notes',
+    ];
+
+    const escapeCsv = (
+      str: string | number | boolean | null | undefined,
+    ): string => {
+      if (str === null || str === undefined) return '""';
+      const val = String(str).replace(/"/g, '""');
+      return `"${val}"`;
+    };
+
+    const rows = alerts.map((a) => [
+      escapeCsv(a.id),
+      escapeCsv(a.binId),
+      escapeCsv(a.bin ? a.bin.name : ''),
+      escapeCsv(a.bin ? a.bin.locationName || '' : ''),
+      escapeCsv(a.type),
+      escapeCsv(a.severity),
+      escapeCsv(a.message),
+      escapeCsv(a.isResolved ? 'Resolved' : 'Unresolved'),
+      escapeCsv(a.triggeredAt ? new Date(a.triggeredAt).toISOString() : ''),
+      escapeCsv(a.resolvedAt ? new Date(a.resolvedAt).toISOString() : ''),
+      escapeCsv(a.resolvedBy || ''),
+      escapeCsv(a.resolutionNotes || ''),
+    ]);
+
+    const csvContent = [
+      headers.join(','),
+      ...rows.map((row) => row.join(',')),
+    ].join('\n');
+
+    return {
+      format: ExportFormat.CSV,
+      data: csvContent,
+      filename: `alerts-export-${timestamp}.csv`,
+      contentType: 'text/csv',
+      totalCount: alerts.length,
+    };
   }
 }

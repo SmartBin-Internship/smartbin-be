@@ -4,19 +4,21 @@ import {
   Column,
   ManyToOne,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { SmartBin } from '../../bins/entities/bin.entity';
+import {
+  AlertType,
+  AlertSeverity,
+  getDefaultSeverityForType,
+} from '../../../common/enums/alert-type.enum';
 
-export enum AlertType {
-  BIN_WARNING = 'bin_warning',
-  BIN_FULL = 'bin_full',
-  BIN_OFFLINE = 'bin_offline',
-  BATTERY_LOW = 'battery_low',
-  SENSOR_FAULT = 'sensor_fault',
-  DAMAGE_REPORTED = 'damage_reported',
-}
+export { AlertType, AlertSeverity, getDefaultSeverityForType };
 
 @Entity('alerts')
+@Index('IDX_alerts_bin_id', ['binId'])
+@Index('IDX_alerts_is_resolved', ['isResolved'])
+@Index('IDX_alerts_triggered_at', ['triggeredAt'])
 export class Alert {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
@@ -31,15 +33,28 @@ export class Alert {
   @Column({ type: 'enum', enum: AlertType })
   type!: AlertType;
 
+  @Column({
+    type: 'enum',
+    enum: AlertSeverity,
+    default: AlertSeverity.MEDIUM,
+  })
+  severity!: AlertSeverity;
+
   @Column({ type: 'text' })
   message!: string;
 
   @Column({ name: 'is_resolved', default: false })
   isResolved!: boolean;
 
-  @Column({ name: 'triggered_at', default: () => 'now()' })
+  @Column({ name: 'triggered_at', type: 'timestamptz', default: () => 'now()' })
   triggeredAt!: Date;
 
-  @Column({ name: 'resolved_at', nullable: true })
-  resolvedAt!: Date;
+  @Column({ name: 'resolved_at', type: 'timestamptz', nullable: true })
+  resolvedAt!: Date | null;
+
+  @Column({ name: 'resolution_notes', type: 'text', nullable: true })
+  resolutionNotes?: string | null;
+
+  @Column({ name: 'resolved_by', type: 'uuid', nullable: true })
+  resolvedBy?: string | null;
 }

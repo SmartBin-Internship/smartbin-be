@@ -6,7 +6,11 @@ import {
   BinStatus,
   BinStatusEnum,
 } from '../modules/bins/entities/bin-status.entity';
-import { Alert, AlertType } from '../modules/alerts/entities/alert.entity';
+import {
+  Alert,
+  AlertType,
+  getDefaultSeverityForType,
+} from '../modules/alerts/entities/alert.entity';
 import { Gateway } from '../modules/gateways/entities/gateway.entity';
 import * as bcrypt from 'bcrypt';
 
@@ -252,6 +256,7 @@ async function seed() {
         const newAlert = alertRepo.create({
           binId: bin.id,
           type: item.alert.type,
+          severity: getDefaultSeverityForType(item.alert.type),
           message: item.alert.message,
           isResolved: false,
         });
