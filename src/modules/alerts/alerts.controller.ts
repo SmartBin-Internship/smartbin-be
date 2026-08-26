@@ -35,10 +35,6 @@ import { ExportAlertsDto, ExportFormat } from './dto/export-alerts.dto';
 export class AlertsController {
   constructor(private readonly alertsService: AlertsService) {}
 
-  /**
-   * GET /alerts
-   * Get paginated alerts with flexible filtering and sorting
-   */
   @Get()
   @ApiOperation({
     summary: 'Query alerts',
@@ -50,10 +46,6 @@ export class AlertsController {
     return this.alertsService.findAll(query, user);
   }
 
-  /**
-   * GET /alerts/unresolved
-   * Fast access for only active (unresolved) alerts
-   */
   @Get('unresolved')
   @ApiOperation({
     summary: 'Get active alerts',
@@ -65,10 +57,6 @@ export class AlertsController {
     return this.alertsService.findUnresolvedForUser(user);
   }
 
-  /**
-   * GET /alerts/stats
-   * Get statistical breakdown and severity counts
-   */
   @Get('stats')
   @ApiOperation({
     summary: 'Get alerts statistics',
@@ -80,10 +68,6 @@ export class AlertsController {
     return this.alertsService.getStats(user);
   }
 
-  /**
-   * GET /alerts/export
-   * Download / export alerts log in CSV or JSON format
-   */
   @Get('export')
   @ApiOperation({
     summary: 'Export alerts log data',
@@ -111,10 +95,6 @@ export class AlertsController {
     return res.send(exported.data);
   }
 
-  /**
-   * POST /alerts
-   * Manually create / report an incident or alert
-   */
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
@@ -127,10 +107,6 @@ export class AlertsController {
     return this.alertsService.create(dto, user);
   }
 
-  /**
-   * PATCH /alerts/bulk-resolve
-   * Clear / resolve multiple incidents at once
-   */
   @Patch('bulk-resolve')
   @ApiOperation({
     summary: 'Bulk resolve alerts',
@@ -144,10 +120,6 @@ export class AlertsController {
     return this.alertsService.bulkResolve(dto, user);
   }
 
-  /**
-   * PATCH /alerts/:id/resolve
-   * Mark a single alert as resolved
-   */
   @Patch(':id/resolve')
   @ApiOperation({
     summary: 'Resolve an individual alert',

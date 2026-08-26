@@ -13,6 +13,7 @@ import {
   getDefaultSeverityForType,
 } from '../../../common/enums/alert-type.enum';
 
+// Re-export so old imports still work
 export { AlertType, AlertSeverity, getDefaultSeverityForType };
 
 @Entity('alerts')

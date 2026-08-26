@@ -5,6 +5,7 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { DataSource } from 'typeorm';
 import { MaintenanceRequestsService } from './maintenance-requests.service';
 import {
   MaintenanceRequest,
@@ -38,9 +39,27 @@ describe('MaintenanceRequestsService', () => {
     findOne: jest.fn(),
   };
 
+  const mockTxQueryBuilder = {
+    setLock: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    getOne: jest.fn(),
+  };
+
+  const mockManager = {
+    create: jest.fn((_entity: any, data: any) => data),
+    save: jest.fn((data: any) => Promise.resolve({ id: 'mock-id', ...data })),
+    findOne: jest.fn(),
+    createQueryBuilder: jest.fn().mockReturnValue(mockTxQueryBuilder),
+  };
+
+  const mockDataSource = {
+    transaction: jest.fn(async (cb: any) => cb(mockManager)),
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
     mockMaintenanceRepo.createQueryBuilder.mockReturnValue(mockQueryBuilder);
+    mockManager.createQueryBuilder.mockReturnValue(mockTxQueryBuilder);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -52,6 +71,10 @@ describe('MaintenanceRequestsService', () => {
         {
           provide: getRepositoryToken(SmartBin),
           useValue: mockBinRepo,
+        },
+        {
+          provide: DataSource,
+          useValue: mockDataSource,
         },
       ],
     }).compile();
@@ -76,20 +99,19 @@ describe('MaintenanceRequestsService', () => {
       mockBinRepo.findOne.mockResolvedValue({
         id: 'bin-1',
         ownerId: 'owner-1',
-      });
-      mockMaintenanceRepo.create.mockReturnValue({
-        id: 'req-1',
-        ...dto,
-        reportedBy: 'owner-1',
-      });
-      mockMaintenanceRepo.save.mockResolvedValue({
-        id: 'req-1',
-        ...dto,
-        reportedBy: 'owner-1',
+        name: 'Test Bin',
       });
 
+      mockManager.save.mockImplementation((data: any) =>
+        Promise.resolve({ id: 'req-1', ...data }),
+      );
+
       const res = await service.create('owner-1', dto);
+
       expect(res).toHaveProperty('id', 'req-1');
+      expect(mockDataSource.transaction).toHaveBeenCalled();
+      expect(mockManager.create).toHaveBeenCalled();
+      expect(mockManager.save).toHaveBeenCalled();
     });
 
     it('should throw NotFoundException if bin not found', async () => {
@@ -179,31 +201,70 @@ describe('MaintenanceRequestsService', () => {
 
   describe('update', () => {
     it('should throw NotFoundException if request not found', async () => {
-      mockMaintenanceRepo.findOne.mockResolvedValue(null);
+      mockTxQueryBuilder.getOne.mockResolvedValue(null);
+
       await expect(service.update('req-1', {})).rejects.toThrow(
         NotFoundException,
       );
     });
 
     it('should update request successfully when status transition is valid', async () => {
-      const existing = { id: 'req-1', status: MaintenanceStatus.PENDING };
-      mockMaintenanceRepo.findOne.mockResolvedValue(existing);
-      mockMaintenanceRepo.save.mockImplementation((entity) =>
+      const existing = {
+        id: 'req-1',
+        status: MaintenanceStatus.PENDING,
+        binId: 'bin-1',
+      };
+
+      mockTxQueryBuilder.getOne.mockResolvedValue(existing);
+      mockManager.findOne.mockResolvedValue({
+        id: 'bin-1',
+        name: 'Test Bin',
+      });
+      mockManager.save.mockImplementation((entity: any) =>
         Promise.resolve(entity),
       );
 
       const res = await service.update('req-1', {
         status: MaintenanceStatus.IN_PROGRESS,
       });
+
       expect(res.status).toBe(MaintenanceStatus.IN_PROGRESS);
+      expect(mockDataSource.transaction).toHaveBeenCalled();
+      expect(mockManager.createQueryBuilder).toHaveBeenCalled();
+      expect(mockTxQueryBuilder.setLock).toHaveBeenCalledWith(
+        'pessimistic_write',
+      );
     });
 
     it('should throw BadRequestException on invalid status transition', async () => {
-      const existing = { id: 'req-1', status: MaintenanceStatus.PENDING };
-      mockMaintenanceRepo.findOne.mockResolvedValue(existing);
+      const existing = {
+        id: 'req-1',
+        status: MaintenanceStatus.PENDING,
+        binId: 'bin-1',
+      };
+
+      mockTxQueryBuilder.getOne.mockResolvedValue(existing);
 
       await expect(
         service.update('req-1', { status: MaintenanceStatus.COMPLETED }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should throw BadRequestException if bin is deleted', async () => {
+      const existing = {
+        id: 'req-1',
+        status: MaintenanceStatus.PENDING,
+        binId: 'bin-1',
+      };
+
+      mockTxQueryBuilder.getOne.mockResolvedValue(existing);
+      mockManager.findOne.mockResolvedValue(null); // bin deleted
+      mockManager.save.mockImplementation((entity: any) =>
+        Promise.resolve(entity),
+      );
+
+      await expect(
+        service.update('req-1', { status: MaintenanceStatus.IN_PROGRESS }),
       ).rejects.toThrow(BadRequestException);
     });
   });

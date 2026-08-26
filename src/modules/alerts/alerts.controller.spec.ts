@@ -4,6 +4,7 @@ import { AlertsService, RequestUser } from './alerts.service';
 import { UserRole } from '../users/entities/user.entity';
 import { AlertSeverity, AlertType } from './entities/alert.entity';
 import { ExportFormat } from './dto/export-alerts.dto';
+import { CreateAlertDto } from './dto/create-alert.dto';
 
 describe('AlertsController', () => {
   let controller: AlertsController;
@@ -128,7 +129,7 @@ describe('AlertsController', () => {
   });
 
   it('should call create on POST /alerts', async () => {
-    const dto = {
+    const dto: CreateAlertDto = {
       binId: 'bin-uuid',
       type: AlertType.DAMAGE_REPORTED,
       severity: AlertSeverity.CRITICAL,

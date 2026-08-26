@@ -11,10 +11,8 @@ import { SmartBin } from '../bins/entities/bin.entity';
 import { UserRole } from '../users/entities/user.entity';
 import {
   AlertCategoryFilter,
-  AlertSeverity,
   AlertSortBy,
   AlertStatusFilter,
-  AlertType,
   QueryAlertsDto,
   SortOrder,
 } from './dto/query-alerts.dto';
@@ -22,7 +20,11 @@ import { CreateAlertDto } from './dto/create-alert.dto';
 import { ResolveAlertDto } from './dto/resolve-alert.dto';
 import { BulkResolveAlertsDto } from './dto/bulk-resolve-alerts.dto';
 import { ExportAlertsDto, ExportFormat } from './dto/export-alerts.dto';
-import { getDefaultSeverityForType } from '../../common/enums/alert-type.enum';
+import {
+  AlertType,
+  AlertSeverity,
+  getDefaultSeverityForType,
+} from '../../common/enums/alert-type.enum';
 
 export interface RequestUser {
   userId: string;
@@ -69,6 +71,29 @@ export class AlertsService {
   ) {}
 
   /**
+   * Create a new alert (used by other modules: bins simulator, maintenance)
+   */
+  async createAlert(params: {
+    binId: string;
+    type: AlertType;
+    message: string;
+    severity?: AlertSeverity;
+  }): Promise<Alert> {
+    const severity = params.severity ?? getDefaultSeverityForType(params.type);
+
+    const alert = this.alertRepository.create({
+      binId: params.binId,
+      type: params.type,
+      severity,
+      message: params.message,
+      isResolved: false,
+      triggeredAt: new Date(),
+    });
+
+    return this.alertRepository.save(alert);
+  }
+
+  /**
    * Helper to build base query with common filters & relations
    */
   private buildFilteredQuery(
@@ -89,60 +114,62 @@ export class AlertsService {
       .leftJoinAndSelect('alert.bin', 'bin')
       .leftJoinAndSelect('bin.status', 'binStatus');
 
-    // Scoping: Non-SuperAdmin only sees alerts of their own bins
+    // Owner only sees their bins + exclude admin-only alerts
     if (user.role !== UserRole.SUPER_ADMIN) {
-      query.andWhere('bin.ownerId = :ownerId', { ownerId: user.userId });
+      query
+        .andWhere('bin.ownerId = :ownerId', { ownerId: user.userId })
+        .andWhere('alert.type != :adminOnlyType', {
+          adminOnlyType: AlertType.MAINTENANCE_REQUESTED,
+        });
     }
 
-    // Status filter
     if (dto.status === AlertStatusFilter.UNRESOLVED) {
       query.andWhere('alert.isResolved = false');
     } else if (dto.status === AlertStatusFilter.RESOLVED) {
       query.andWhere('alert.isResolved = true');
     }
 
-    // Direct Type filter
     if (dto.type) {
       query.andWhere('alert.type = :type', { type: dto.type });
     }
 
-    // Direct Severity filter
     if (dto.severity) {
       query.andWhere('alert.severity = :severity', { severity: dto.severity });
     }
 
-    // Category filter
     if (dto.category && dto.category !== AlertCategoryFilter.ALL) {
       switch (dto.category) {
         case AlertCategoryFilter.CAPACITY:
           query.andWhere('alert.type IN (:...capacityTypes)', {
-            capacityTypes: ['bin_warning', 'bin_full'],
+            capacityTypes: [AlertType.BIN_WARNING, AlertType.BIN_FULL],
           });
           break;
         case AlertCategoryFilter.CONNECTIVITY:
           query.andWhere('alert.type IN (:...connectivityTypes)', {
-            connectivityTypes: ['bin_offline', 'battery_low'],
+            connectivityTypes: [AlertType.BIN_OFFLINE, AlertType.BATTERY_LOW],
           });
           break;
         case AlertCategoryFilter.HARDWARE:
           query.andWhere('alert.type = :hardwareType', {
-            hardwareType: 'sensor_fault',
+            hardwareType: AlertType.SENSOR_FAULT,
           });
           break;
         case AlertCategoryFilter.INCIDENT:
-          query.andWhere('alert.type = :incidentType', {
-            incidentType: 'damage_reported',
+          query.andWhere('alert.type IN (:...incidentTypes)', {
+            incidentTypes: [
+              AlertType.DAMAGE_REPORTED,
+              AlertType.MAINTENANCE_REQUESTED,
+              AlertType.MAINTENANCE_UPDATED,
+            ],
           });
           break;
       }
     }
 
-    // Bin ID filter
     if (dto.binId) {
       query.andWhere('alert.binId = :binId', { binId: dto.binId });
     }
 
-    // Search filter across bin name, location name, or alert message
     if (dto.search && dto.search.trim() !== '') {
       const searchTerm = `%${dto.search.trim().toLowerCase()}%`;
       query.andWhere(
@@ -151,7 +178,6 @@ export class AlertsService {
       );
     }
 
-    // Timeframe filters
     if (dto.startDate) {
       query.andWhere('alert.triggeredAt >= :startDate', {
         startDate: new Date(dto.startDate),
@@ -166,9 +192,6 @@ export class AlertsService {
     return query;
   }
 
-  /**
-   * Get paginated & filtered alerts
-   */
   async findAll(
     queryDto: QueryAlertsDto,
     user: RequestUser,
@@ -179,7 +202,6 @@ export class AlertsService {
 
     const query = this.buildFilteredQuery(queryDto, user);
 
-    // Apply Sorting
     const sortOrder = queryDto.sortOrder === SortOrder.ASC ? 'ASC' : 'DESC';
 
     switch (queryDto.sortBy) {
@@ -217,18 +239,12 @@ export class AlertsService {
     };
   }
 
-  /**
-   * Get all alerts for user (complete unpaginated list)
-   */
   async findAllForUser(user: RequestUser): Promise<Alert[]> {
     return this.buildFilteredQuery({ status: AlertStatusFilter.ALL }, user)
       .orderBy('alert.triggeredAt', 'DESC')
       .getMany();
   }
 
-  /**
-   * Get all unresolved alerts for user (complete unpaginated list)
-   */
   async findUnresolvedForUser(user: RequestUser): Promise<Alert[]> {
     return this.buildFilteredQuery(
       { status: AlertStatusFilter.UNRESOLVED },
@@ -238,23 +254,17 @@ export class AlertsService {
       .getMany();
   }
 
-  /**
-   * Get alert metrics and overview statistics
-   */
   async getStats(user: RequestUser): Promise<AlertStatsResult> {
     const baseQuery = this.buildFilteredQuery({}, user);
-
     const totalAlerts = await baseQuery.getCount();
 
-    // Query unresolved alerts
-    const unresolvedAlertsQuery = this.buildFilteredQuery(
+    const unresolvedAlerts = await this.buildFilteredQuery(
       { status: AlertStatusFilter.UNRESOLVED },
       user,
-    );
-    const unresolvedAlerts = await unresolvedAlertsQuery.getCount();
+    ).getCount();
+
     const resolvedAlerts = totalAlerts - unresolvedAlerts;
 
-    // Severity breakdown among active unresolved alerts
     const rawSeverity = await this.buildFilteredQuery(
       { status: AlertStatusFilter.UNRESOLVED },
       user,
@@ -276,7 +286,6 @@ export class AlertsService {
       }
     });
 
-    // Category breakdown among active unresolved alerts
     const rawTypes = await this.buildFilteredQuery(
       { status: AlertStatusFilter.UNRESOLVED },
       user,
@@ -294,11 +303,16 @@ export class AlertsService {
     });
 
     const capacity =
-      (typeCountMap['bin_warning'] || 0) + (typeCountMap['bin_full'] || 0);
+      (typeCountMap[AlertType.BIN_WARNING] || 0) +
+      (typeCountMap[AlertType.BIN_FULL] || 0);
     const connectivity =
-      (typeCountMap['bin_offline'] || 0) + (typeCountMap['battery_low'] || 0);
-    const hardware = typeCountMap['sensor_fault'] || 0;
-    const incident = typeCountMap['damage_reported'] || 0;
+      (typeCountMap[AlertType.BIN_OFFLINE] || 0) +
+      (typeCountMap[AlertType.BATTERY_LOW] || 0);
+    const hardware = typeCountMap[AlertType.SENSOR_FAULT] || 0;
+    const incident =
+      (typeCountMap[AlertType.DAMAGE_REPORTED] || 0) +
+      (typeCountMap[AlertType.MAINTENANCE_REQUESTED] || 0) +
+      (typeCountMap[AlertType.MAINTENANCE_UPDATED] || 0);
 
     return {
       totalAlerts,
@@ -320,7 +334,7 @@ export class AlertsService {
   }
 
   /**
-   * Manually create / report an alert or incident
+   * Public API: manually create / report an alert
    */
   async create(dto: CreateAlertDto, user: RequestUser): Promise<Alert> {
     const bin = await this.binRepository.findOne({
@@ -353,9 +367,6 @@ export class AlertsService {
     return saved;
   }
 
-  /**
-   * Mark a single alert as resolved
-   */
   async resolve(
     alertId: string,
     user: RequestUser,
@@ -370,7 +381,25 @@ export class AlertsService {
       throw new NotFoundException(`Alert with id "${alertId}" not found`);
     }
 
-    // Owner can only resolve their own alerts
+    // Owner cannot resolve admin-only alerts
+    if (
+      user.role !== UserRole.SUPER_ADMIN &&
+      alert.type === AlertType.MAINTENANCE_REQUESTED
+    ) {
+      throw new NotFoundException(`Alert with id "${alertId}" not found`);
+    }
+
+    // Admin cannot resolve owner-directed maintenance updates
+    if (
+      user.role === UserRole.SUPER_ADMIN &&
+      alert.type === AlertType.MAINTENANCE_UPDATED
+    ) {
+      throw new ForbiddenException(
+        'This alert is intended for the bin owner and cannot be resolved by an administrator.',
+      );
+    }
+
+    // Owner can only resolve alerts of their own bins
     if (
       user.role !== UserRole.SUPER_ADMIN &&
       alert.bin.ownerId !== user.userId
@@ -388,9 +417,6 @@ export class AlertsService {
     return this.alertRepository.save(alert);
   }
 
-  /**
-   * Bulk resolve alerts by IDs or by SmartBin ID
-   */
   async bulkResolve(
     dto: BulkResolveAlertsDto,
     user: RequestUser,
@@ -407,7 +433,17 @@ export class AlertsService {
       .where('alert.isResolved = false');
 
     if (user.role !== UserRole.SUPER_ADMIN) {
-      query.andWhere('bin.ownerId = :ownerId', { ownerId: user.userId });
+      // Owner: only own bins, exclude admin-only alerts
+      query
+        .andWhere('bin.ownerId = :ownerId', { ownerId: user.userId })
+        .andWhere('alert.type != :adminOnlyType', {
+          adminOnlyType: AlertType.MAINTENANCE_REQUESTED,
+        });
+    } else {
+      // Admin: exclude owner-directed maintenance updates
+      query.andWhere('alert.type != :ownerOnlyType', {
+        ownerOnlyType: AlertType.MAINTENANCE_UPDATED,
+      });
     }
 
     if (dto.binId) {
@@ -432,7 +468,6 @@ export class AlertsService {
     const now = new Date();
     const alertIdsToUpdate = activeAlerts.map((a) => a.id);
 
-    // Atomic update requiring isResolved = false to prevent concurrent overwrites
     const updateResult = await this.alertRepository.update(
       {
         id: In(alertIdsToUpdate),
@@ -454,9 +489,6 @@ export class AlertsService {
     };
   }
 
-  /**
-   * Export alert logs as CSV string or JSON
-   */
   async exportAlerts(
     dto: ExportAlertsDto,
     user: RequestUser,
@@ -490,7 +522,6 @@ export class AlertsService {
       };
     }
 
-    // CSV format generation
     const headers = [
       'Alert ID',
       'Bin ID',

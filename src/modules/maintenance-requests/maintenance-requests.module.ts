@@ -1,12 +1,16 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { MaintenanceRequestsController } from './maintenance-requests.controller';
-import { MaintenanceRequestsService } from './maintenance-requests.service';
 import { MaintenanceRequest } from './entities/maintenance-request.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
+import { MaintenanceRequestsService } from './maintenance-requests.service';
+import { MaintenanceRequestsController } from './maintenance-requests.controller';
+import { AlertsModule } from '../alerts/alerts.module';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([MaintenanceRequest, SmartBin])],
+  imports: [
+    TypeOrmModule.forFeature([MaintenanceRequest, SmartBin]),
+    AlertsModule,
+  ],
   controllers: [MaintenanceRequestsController],
   providers: [MaintenanceRequestsService],
   exports: [MaintenanceRequestsService],
