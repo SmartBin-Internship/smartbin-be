@@ -1,6 +1,6 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
 
 export class ResolveAlertDto {
   @ApiPropertyOptional({
@@ -14,4 +14,12 @@ export class ResolveAlertDto {
   @IsString()
   @MaxLength(1000)
   resolutionNotes?: string;
+
+  @ApiPropertyOptional({
+    description: 'Explicit resolution flag',
+    example: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  isResolved?: boolean;
 }

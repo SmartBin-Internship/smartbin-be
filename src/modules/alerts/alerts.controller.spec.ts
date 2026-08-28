@@ -17,6 +17,8 @@ describe('AlertsController', () => {
     create: jest.fn(),
     resolve: jest.fn(),
     bulkResolve: jest.fn(),
+    acknowledge: jest.fn(),
+    batchAcknowledge: jest.fn(),
     exportAlerts: jest.fn(),
   };
 
@@ -166,5 +168,40 @@ describe('AlertsController', () => {
     expect(service.resolve).toHaveBeenCalledWith('alert-1', mockUser, {
       resolutionNotes: 'done',
     });
+  });
+
+  it('should call acknowledge on POST /alerts/:id/ack', async () => {
+    mockAlertsService.acknowledge.mockResolvedValue({
+      id: 'alert-1',
+      isResolved: false,
+    });
+
+    const res = await controller.acknowledge('alert-1', mockUser, {
+      note: 'Investigating',
+    });
+    expect(res).toEqual({ id: 'alert-1', isResolved: false });
+    expect(service.acknowledge).toHaveBeenCalledWith('alert-1', mockUser, {
+      note: 'Investigating',
+    });
+  });
+
+  it('should call batchAcknowledge on POST /alerts/batch-ack', async () => {
+    mockAlertsService.batchAcknowledge.mockResolvedValue({
+      count: 2,
+      message: 'Successfully acknowledged 2 alert(s).',
+    });
+
+    const res = await controller.batchAcknowledge(
+      { ids: ['alert-1', 'alert-2'] },
+      mockUser,
+    );
+    expect(res).toEqual({
+      count: 2,
+      message: 'Successfully acknowledged 2 alert(s).',
+    });
+    expect(service.batchAcknowledge).toHaveBeenCalledWith(
+      { ids: ['alert-1', 'alert-2'] },
+      mockUser,
+    );
   });
 });

@@ -26,6 +26,8 @@ import { QueryAlertsDto } from './dto/query-alerts.dto';
 import { CreateAlertDto } from './dto/create-alert.dto';
 import { ResolveAlertDto } from './dto/resolve-alert.dto';
 import { BulkResolveAlertsDto } from './dto/bulk-resolve-alerts.dto';
+import { AcknowledgeAlertDto } from './dto/acknowledge-alert.dto';
+import { BatchAcknowledgeAlertsDto } from './dto/batch-acknowledge-alerts.dto';
 import { ExportAlertsDto, ExportFormat } from './dto/export-alerts.dto';
 
 @ApiTags('Alerts')
@@ -105,6 +107,33 @@ export class AlertsController {
   @ApiResponse({ status: 201, description: 'Alert successfully created' })
   create(@Body() dto: CreateAlertDto, @CurrentUser() user: RequestUser) {
     return this.alertsService.create(dto, user);
+  }
+
+  @Post('batch-ack')
+  @ApiOperation({
+    summary: 'Batch acknowledge alerts',
+    description: 'Acknowledge multiple alerts at once by IDs.',
+  })
+  @ApiResponse({ status: 200, description: 'Batch acknowledgment result' })
+  batchAcknowledge(
+    @Body() dto: BatchAcknowledgeAlertsDto,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.alertsService.batchAcknowledge(dto, user);
+  }
+
+  @Post(':id/ack')
+  @ApiOperation({
+    summary: 'Acknowledge an individual alert',
+    description: 'Mark a specific alert as acknowledged by the operator.',
+  })
+  @ApiResponse({ status: 200, description: 'Alert successfully acknowledged' })
+  acknowledge(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: RequestUser,
+    @Body() dto?: AcknowledgeAlertDto,
+  ) {
+    return this.alertsService.acknowledge(id, user, dto);
   }
 
   @Patch('bulk-resolve')

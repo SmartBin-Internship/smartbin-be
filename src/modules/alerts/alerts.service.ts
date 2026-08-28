@@ -19,6 +19,8 @@ import {
 import { CreateAlertDto } from './dto/create-alert.dto';
 import { ResolveAlertDto } from './dto/resolve-alert.dto';
 import { BulkResolveAlertsDto } from './dto/bulk-resolve-alerts.dto';
+import { AcknowledgeAlertDto } from './dto/acknowledge-alert.dto';
+import { BatchAcknowledgeAlertsDto } from './dto/batch-acknowledge-alerts.dto';
 import { ExportAlertsDto, ExportFormat } from './dto/export-alerts.dto';
 import {
   AlertType,
@@ -87,6 +89,7 @@ export class AlertsService {
       severity,
       message: params.message,
       isResolved: false,
+      isAcknowledged: false,
       triggeredAt: new Date(),
     });
 
@@ -359,6 +362,7 @@ export class AlertsService {
       severity,
       message: dto.message,
       isResolved: false,
+      isAcknowledged: false,
       triggeredAt: new Date(),
     });
 
@@ -407,14 +411,128 @@ export class AlertsService {
       throw new NotFoundException(`Alert with id "${alertId}" not found`);
     }
 
-    alert.isResolved = true;
-    alert.resolvedAt = new Date();
-    alert.resolvedBy = user.userId;
+    const updateData: Partial<Alert> = {
+      isResolved: true,
+      resolvedAt: new Date(),
+      resolvedBy: user.userId,
+    };
     if (dto?.resolutionNotes !== undefined) {
-      alert.resolutionNotes = dto.resolutionNotes;
+      updateData.resolutionNotes = dto.resolutionNotes;
     }
 
-    return this.alertRepository.save(alert);
+    await this.alertRepository.update({ id: alertId }, updateData);
+
+    const updated = await this.alertRepository.findOne({
+      where: { id: alertId },
+      relations: { bin: true },
+    });
+
+    return updated!;
+  }
+
+  async acknowledge(
+    alertId: string,
+    user: RequestUser,
+    dto?: AcknowledgeAlertDto,
+  ): Promise<Alert> {
+    const alert = await this.alertRepository.findOne({
+      where: { id: alertId },
+      relations: { bin: true },
+    });
+
+    if (!alert) {
+      throw new NotFoundException(`Alert with id "${alertId}" not found`);
+    }
+
+    if (
+      user.role !== UserRole.SUPER_ADMIN &&
+      (alert.bin?.ownerId !== user.userId ||
+        alert.type === AlertType.MAINTENANCE_REQUESTED)
+    ) {
+      throw new NotFoundException(`Alert with id "${alertId}" not found`);
+    }
+
+    if (
+      user.role === UserRole.SUPER_ADMIN &&
+      alert.type === AlertType.MAINTENANCE_UPDATED
+    ) {
+      throw new ForbiddenException(
+        'This alert is intended for the bin owner and cannot be acknowledged by an administrator.',
+      );
+    }
+
+    const result = await this.alertRepository.update(
+      { id: alertId, isAcknowledged: false },
+      {
+        isAcknowledged: true,
+        acknowledgedAt: new Date(),
+        acknowledgedBy: user.userId,
+        acknowledgementNote: dto?.note ?? null,
+      },
+    );
+
+    if (result.affected === 0) {
+      throw new BadRequestException('Alert is already acknowledged.');
+    }
+
+    return this.alertRepository.findOneOrFail({
+      where: { id: alertId },
+      relations: { bin: true },
+    });
+  }
+
+  async batchAcknowledge(
+    dto: BatchAcknowledgeAlertsDto,
+    user: RequestUser,
+  ): Promise<{ count: number; message: string }> {
+    if (!dto.ids?.length) {
+      return {
+        count: 0,
+        message: 'Successfully acknowledged 0 alert(s).',
+      };
+    }
+
+    const query = this.alertRepository
+      .createQueryBuilder('alert')
+      .leftJoinAndSelect('alert.bin', 'bin')
+      .where('alert.id IN (:...ids)', { ids: dto.ids })
+      .andWhere('alert.isAcknowledged = false');
+
+    if (user.role !== UserRole.SUPER_ADMIN) {
+      query
+        .andWhere('bin.ownerId = :ownerId', { ownerId: user.userId })
+        .andWhere('alert.type != :adminOnlyType', {
+          adminOnlyType: AlertType.MAINTENANCE_REQUESTED,
+        });
+    } else {
+      query.andWhere('alert.type != :ownerOnlyType', {
+        ownerOnlyType: AlertType.MAINTENANCE_UPDATED,
+      });
+    }
+
+    const alerts = await query.getMany();
+
+    if (alerts.length === 0) {
+      return {
+        count: 0,
+        message: 'Successfully acknowledged 0 alert(s).',
+      };
+    }
+
+    const result = await this.alertRepository.update(
+      { id: In(alerts.map((a) => a.id)), isAcknowledged: false },
+      {
+        isAcknowledged: true,
+        acknowledgedAt: new Date(),
+        acknowledgedBy: user.userId,
+      },
+    );
+
+    const count = result.affected ?? 0;
+    return {
+      count,
+      message: `Successfully acknowledged ${count} alert(s).`,
+    };
   }
 
   async bulkResolve(

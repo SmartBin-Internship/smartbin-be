@@ -38,10 +38,12 @@ describe('AlertsService', () => {
 
   const mockAlertRepo: any = {
     findOne: jest.fn(),
+    findOneOrFail: jest.fn(),
     find: jest.fn(),
     create: jest.fn(),
     save: jest.fn(),
     update: jest.fn(),
+    remove: jest.fn(),
     createQueryBuilder: jest.fn().mockReturnValue(mockQueryBuilder),
   };
 
@@ -273,22 +275,43 @@ describe('AlertsService', () => {
   });
 
   describe('resolve', () => {
-    it('should mark an alert resolved', async () => {
+    it('should mark an alert resolved via targeted update without overwriting full entity', async () => {
       const mockAlert = {
         id: 'alert-1',
         bin: { ownerId: 'owner-uuid' },
         isResolved: false,
+        isAcknowledged: true,
       };
-      mockAlertRepo.findOne.mockResolvedValue(mockAlert);
-      mockAlertRepo.save.mockImplementation((a) => Promise.resolve(a));
+      const resolvedAlert = {
+        ...mockAlert,
+        isResolved: true,
+        resolvedAt: new Date(),
+        resolvedBy: mockOwnerUser.userId,
+        resolutionNotes: 'Fixed by team',
+      };
+      mockAlertRepo.findOne
+        .mockResolvedValueOnce(mockAlert)
+        .mockResolvedValueOnce(resolvedAlert);
+      mockAlertRepo.update.mockResolvedValue({ affected: 1 });
 
       const result = await service.resolve('alert-1', mockOwnerUser, {
         resolutionNotes: 'Fixed by team',
       });
 
       expect(result.isResolved).toBe(true);
+      expect(result.isAcknowledged).toBe(true);
       expect(result.resolvedBy).toBe(mockOwnerUser.userId);
       expect(result.resolutionNotes).toBe('Fixed by team');
+      expect(mockAlertRepo.update).toHaveBeenCalledWith(
+        { id: 'alert-1' },
+        expect.objectContaining({
+          isResolved: true,
+          resolvedAt: expect.any(Date),
+          resolvedBy: mockOwnerUser.userId,
+          resolutionNotes: 'Fixed by team',
+        }),
+      );
+      expect(mockAlertRepo.save).not.toHaveBeenCalled();
     });
 
     it('should throw NotFoundException if alert does not exist or user does not own it', async () => {
@@ -297,6 +320,152 @@ describe('AlertsService', () => {
       await expect(service.resolve('alert-1', mockOwnerUser)).rejects.toThrow(
         NotFoundException,
       );
+    });
+  });
+
+  describe('acknowledge', () => {
+    it('should acknowledge an alert when user has access and persist acknowledgment via targeted update', async () => {
+      const mockAlert = {
+        id: 'alert-1',
+        type: AlertType.BIN_FULL,
+        bin: { ownerId: 'owner-uuid' },
+        isResolved: true,
+        isAcknowledged: false,
+      };
+      const acknowledgedAlert = {
+        ...mockAlert,
+        isAcknowledged: true,
+        acknowledgedAt: new Date(),
+        acknowledgedBy: mockOwnerUser.userId,
+        acknowledgementNote: 'Noted',
+      };
+      mockAlertRepo.findOne.mockResolvedValueOnce(mockAlert);
+      mockAlertRepo.findOneOrFail.mockResolvedValueOnce(acknowledgedAlert);
+      mockAlertRepo.update.mockResolvedValue({ affected: 1 });
+
+      const result = await service.acknowledge('alert-1', mockOwnerUser, {
+        note: 'Noted',
+      });
+
+      expect(result.isAcknowledged).toBe(true);
+      expect(result.isResolved).toBe(true);
+      expect(result.acknowledgedBy).toBe(mockOwnerUser.userId);
+      expect(result.acknowledgementNote).toBe('Noted');
+      expect(result.acknowledgedAt).toBeInstanceOf(Date);
+      expect(mockAlertRepo.update).toHaveBeenCalledWith(
+        { id: 'alert-1', isAcknowledged: false },
+        expect.objectContaining({
+          isAcknowledged: true,
+          acknowledgedAt: expect.any(Date),
+          acknowledgedBy: 'owner-uuid',
+          acknowledgementNote: 'Noted',
+        }),
+      );
+      expect(mockAlertRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('should throw BadRequestException if alert is already acknowledged', async () => {
+      const mockAlert = {
+        id: 'alert-1',
+        type: AlertType.BIN_FULL,
+        bin: { ownerId: 'owner-uuid' },
+        isResolved: true,
+        isAcknowledged: true,
+      };
+      mockAlertRepo.findOne.mockResolvedValueOnce(mockAlert);
+      mockAlertRepo.update.mockResolvedValue({ affected: 0 });
+
+      await expect(
+        service.acknowledge('alert-1', mockOwnerUser),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should throw NotFoundException if alert not found', async () => {
+      mockAlertRepo.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.acknowledge('non-existent', mockSuperAdminUser),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('should throw ForbiddenException if Super Admin attempts to acknowledge MAINTENANCE_UPDATED alert', async () => {
+      const mockAlert = {
+        id: 'alert-maint-updated',
+        type: AlertType.MAINTENANCE_UPDATED,
+        bin: { ownerId: 'owner-uuid' },
+      };
+      mockAlertRepo.findOne.mockResolvedValue(mockAlert);
+
+      await expect(
+        service.acknowledge('alert-maint-updated', mockSuperAdminUser),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw NotFoundException if Owner attempts to acknowledge MAINTENANCE_REQUESTED alert', async () => {
+      const mockAlert = {
+        id: 'alert-maint-req',
+        type: AlertType.MAINTENANCE_REQUESTED,
+        bin: { ownerId: 'owner-uuid' },
+      };
+      mockAlertRepo.findOne.mockResolvedValue(mockAlert);
+
+      await expect(
+        service.acknowledge('alert-maint-req', mockOwnerUser),
+      ).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('batchAcknowledge', () => {
+    it('should batch acknowledge alerts and persist updates', async () => {
+      const mockAlerts = [{ id: 'alert-1' }, { id: 'alert-2' }];
+      mockQueryBuilder.getMany.mockResolvedValue(mockAlerts);
+      mockAlertRepo.update.mockResolvedValue({ affected: 2 });
+
+      const res = await service.batchAcknowledge(
+        { ids: ['alert-1', 'alert-2'] },
+        mockSuperAdminUser,
+      );
+
+      expect(res.count).toBe(2);
+      expect(res.message).toBe('Successfully acknowledged 2 alert(s).');
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'alert.isAcknowledged = false',
+      );
+      expect(mockAlertRepo.update).toHaveBeenCalledWith(
+        { id: expect.anything(), isAcknowledged: false },
+        expect.objectContaining({
+          isAcknowledged: true,
+          acknowledgedAt: expect.any(Date),
+          acknowledgedBy: mockSuperAdminUser.userId,
+        }),
+      );
+    });
+
+    it('should return count 0 when no alerts found', async () => {
+      mockQueryBuilder.getMany.mockResolvedValue([]);
+
+      const res = await service.batchAcknowledge(
+        { ids: ['alert-unknown'] },
+        mockOwnerUser,
+      );
+
+      expect(res.count).toBe(0);
+      expect(res.message).toBe('Successfully acknowledged 0 alert(s).');
+      expect(mockAlertRepo.update).not.toHaveBeenCalled();
+    });
+
+    it('should accurately return affected count when concurrent requests acknowledge items', async () => {
+      const mockAlerts = [{ id: 'alert-1' }, { id: 'alert-2' }];
+      mockQueryBuilder.getMany.mockResolvedValue(mockAlerts);
+      mockAlertRepo.update.mockResolvedValue({ affected: 1 });
+
+      const res = await service.batchAcknowledge(
+        { ids: ['alert-1', 'alert-2'] },
+        mockSuperAdminUser,
+      );
+
+      expect(res.count).toBe(1);
+      expect(res.message).toBe('Successfully acknowledged 1 alert(s).');
     });
   });
 

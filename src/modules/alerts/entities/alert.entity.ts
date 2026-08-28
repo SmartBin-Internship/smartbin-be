@@ -47,8 +47,20 @@ export class Alert {
   @Column({ name: 'is_resolved', default: false })
   isResolved!: boolean;
 
+  @Column({ name: 'is_acknowledged', default: false })
+  isAcknowledged!: boolean;
+
   @Column({ name: 'triggered_at', type: 'timestamptz', default: () => 'now()' })
   triggeredAt!: Date;
+
+  @Column({ name: 'acknowledged_at', type: 'timestamptz', nullable: true })
+  acknowledgedAt!: Date | null;
+
+  @Column({ name: 'acknowledged_by', type: 'uuid', nullable: true })
+  acknowledgedBy?: string | null;
+
+  @Column({ name: 'acknowledgement_note', type: 'text', nullable: true })
+  acknowledgementNote?: string | null;
 
   @Column({ name: 'resolved_at', type: 'timestamptz', nullable: true })
   resolvedAt!: Date | null;
