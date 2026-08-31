@@ -19,6 +19,7 @@ import { MaintenanceRequest } from './modules/maintenance-requests/entities/main
 import { GatewaysModule } from './modules/gateways/gateways.module';
 import { Gateway } from './modules/gateways/entities/gateway.entity';
 import { AlertsModule } from './modules/alerts/alerts.module';
+import { AnalyticsModule } from './modules/analytics/analytics.module';
 
 @Module({
   imports: [
@@ -31,6 +32,7 @@ import { AlertsModule } from './modules/alerts/alerts.module';
     AlertsModule,
     MaintenanceRequestsModule,
     GatewaysModule,
+    AnalyticsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
