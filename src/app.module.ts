@@ -20,6 +20,10 @@ import { GatewaysModule } from './modules/gateways/gateways.module';
 import { Gateway } from './modules/gateways/entities/gateway.entity';
 import { AlertsModule } from './modules/alerts/alerts.module';
 import { AnalyticsModule } from './modules/analytics/analytics.module';
+import { CmsModule } from './modules/cms/cms.module';
+import { CmsContent } from './modules/cms/entities/cms-content.entity';
+import { CmsFaq } from './modules/cms/entities/cms-faq.entity';
+import { CmsProduct } from './modules/cms/entities/cms-product.entity';
 
 @Module({
   imports: [
@@ -33,6 +37,7 @@ import { AnalyticsModule } from './modules/analytics/analytics.module';
     MaintenanceRequestsModule,
     GatewaysModule,
     AnalyticsModule,
+    CmsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
@@ -51,6 +56,9 @@ import { AnalyticsModule } from './modules/analytics/analytics.module';
           CollectionLog,
           MaintenanceRequest,
           Gateway,
+          CmsContent,
+          CmsFaq,
+          CmsProduct,
         ],
         autoLoadEntities: false,
         synchronize: config.get<string>('DB_SYNCHRONIZE', 'false') === 'true',
