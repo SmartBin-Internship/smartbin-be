@@ -60,7 +60,7 @@ export class MaintenanceRequestsService {
       });
       const saved = await manager.save(request);
 
-      // Owner creates request → alert for Admin
+      // Owner creates request → alert for Admin (linked to THIS request)
       const alert = manager.create(Alert, {
         binId: bin.id,
         type: AlertType.MAINTENANCE_REQUESTED,
@@ -69,7 +69,9 @@ export class MaintenanceRequestsService {
           dto.description ? `: ${dto.description}` : ''
         }`,
         isResolved: false,
+        isAcknowledged: false,
         triggeredAt: new Date(),
+        maintenanceRequestId: saved.id, // required for Option B
       });
       await manager.save(alert);
 
@@ -190,7 +192,6 @@ export class MaintenanceRequestsService {
         (dto.status === MaintenanceStatus.IN_PROGRESS ||
           dto.status === MaintenanceStatus.COMPLETED)
       ) {
-        // Load bin separately (must not be soft-deleted)
         const bin = await manager.findOne(SmartBin, {
           where: { id: request.binId },
         });
@@ -213,7 +214,9 @@ export class MaintenanceRequestsService {
           severity: getDefaultSeverityForType(AlertType.MAINTENANCE_UPDATED),
           message: `Your maintenance request for bin "${binName}" is now ${statusLabel}`,
           isResolved: false,
+          isAcknowledged: false,
           triggeredAt: new Date(),
+          maintenanceRequestId: request.id,
         });
         await manager.save(alert);
       }

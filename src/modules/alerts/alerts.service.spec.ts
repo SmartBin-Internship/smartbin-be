@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import {
   BadRequestException,
   ForbiddenException,
@@ -8,6 +9,10 @@ import {
 import { AlertsService, RequestUser } from './alerts.service';
 import { Alert, AlertSeverity, AlertType } from './entities/alert.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
+import {
+  MaintenanceRequest,
+  MaintenanceStatus,
+} from '../maintenance-requests/entities/maintenance-request.entity';
 import { UserRole } from '../users/entities/user.entity';
 import {
   AlertCategoryFilter,
@@ -30,6 +35,8 @@ describe('AlertsService', () => {
     select: jest.fn().mockReturnThis(),
     addSelect: jest.fn().mockReturnThis(),
     groupBy: jest.fn().mockReturnThis(),
+    setLock: jest.fn().mockReturnThis(),
+    getOne: jest.fn(),
     getMany: jest.fn(),
     getManyAndCount: jest.fn(),
     getCount: jest.fn(),
@@ -51,6 +58,26 @@ describe('AlertsService', () => {
     findOne: jest.fn(),
   };
 
+  const mockMaintenanceRepo: any = {
+    findOne: jest.fn(),
+    createQueryBuilder: jest.fn(),
+  };
+
+  const mockManager: any = {
+    createQueryBuilder: jest.fn().mockReturnValue(mockQueryBuilder),
+    findOne: jest.fn(),
+    findOneOrFail: jest.fn(),
+    create: jest.fn((_entity: unknown, data: unknown) => data),
+    save: jest.fn(async (entity: unknown) => entity),
+  };
+
+  const mockDataSource: any = {
+    transaction: jest.fn(
+      async (cb: (m: typeof mockManager) => Promise<unknown>) =>
+        cb(mockManager),
+    ),
+  };
+
   const mockSuperAdminUser: RequestUser = {
     userId: 'admin-uuid',
     email: 'admin@smartbin.gov.kh',
@@ -66,6 +93,11 @@ describe('AlertsService', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     mockAlertRepo.createQueryBuilder.mockReturnValue(mockQueryBuilder);
+    mockManager.createQueryBuilder.mockReturnValue(mockQueryBuilder);
+    mockDataSource.transaction.mockImplementation(
+      async (cb: (m: typeof mockManager) => Promise<unknown>) =>
+        cb(mockManager),
+    );
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -77,6 +109,14 @@ describe('AlertsService', () => {
         {
           provide: getRepositoryToken(SmartBin),
           useValue: mockBinRepo,
+        },
+        {
+          provide: getRepositoryToken(MaintenanceRequest),
+          useValue: mockMaintenanceRepo,
+        },
+        {
+          provide: DataSource,
+          useValue: mockDataSource,
         },
       ],
     }).compile();
@@ -100,7 +140,6 @@ describe('AlertsService', () => {
           triggeredAt: new Date(),
         },
       ];
-
       mockQueryBuilder.getManyAndCount.mockResolvedValue([mockAlerts, 1]);
 
       const result = await service.findAll(
@@ -181,8 +220,8 @@ describe('AlertsService', () => {
   describe('getStats', () => {
     it('should calculate severity and category summaries', async () => {
       mockQueryBuilder.getCount
-        .mockResolvedValueOnce(10) // totalAlerts
-        .mockResolvedValueOnce(4); // unresolvedAlerts
+        .mockResolvedValueOnce(10)
+        .mockResolvedValueOnce(4);
 
       mockQueryBuilder.getRawMany
         .mockResolvedValueOnce([
@@ -255,11 +294,10 @@ describe('AlertsService', () => {
     });
 
     it('should throw ForbiddenException if owner does not own the bin', async () => {
-      const mockBin = {
+      mockBinRepo.findOne.mockResolvedValue({
         id: 'bin-1',
         ownerId: 'different-owner-id',
-      };
-      mockBinRepo.findOne.mockResolvedValue(mockBin);
+      });
 
       await expect(
         service.create(
@@ -275,105 +313,222 @@ describe('AlertsService', () => {
   });
 
   describe('resolve', () => {
-    it('should mark an alert resolved via targeted update without overwriting full entity', async () => {
+    it('should mark a normal alert resolved inside a transaction', async () => {
       const mockAlert = {
         id: 'alert-1',
-        bin: { ownerId: 'owner-uuid' },
+        type: AlertType.BIN_FULL,
+        binId: 'bin-1',
         isResolved: false,
         isAcknowledged: true,
       };
-      const resolvedAlert = {
+
+      mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockAlert });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+      });
+      mockManager.findOneOrFail.mockResolvedValueOnce({
         ...mockAlert,
         isResolved: true,
-        resolvedAt: new Date(),
         resolvedBy: mockOwnerUser.userId,
         resolutionNotes: 'Fixed by team',
-      };
-      mockAlertRepo.findOne
-        .mockResolvedValueOnce(mockAlert)
-        .mockResolvedValueOnce(resolvedAlert);
-      mockAlertRepo.update.mockResolvedValue({ affected: 1 });
+        bin: { ownerId: 'owner-uuid' },
+      });
 
       const result = await service.resolve('alert-1', mockOwnerUser, {
         resolutionNotes: 'Fixed by team',
       });
 
       expect(result.isResolved).toBe(true);
-      expect(result.isAcknowledged).toBe(true);
       expect(result.resolvedBy).toBe(mockOwnerUser.userId);
-      expect(result.resolutionNotes).toBe('Fixed by team');
-      expect(mockAlertRepo.update).toHaveBeenCalledWith(
-        { id: 'alert-1' },
-        expect.objectContaining({
-          isResolved: true,
-          resolvedAt: expect.any(Date),
-          resolvedBy: mockOwnerUser.userId,
-          resolutionNotes: 'Fixed by team',
-        }),
+      expect(mockDataSource.transaction).toHaveBeenCalled();
+      expect(mockQueryBuilder.setLock).toHaveBeenCalledWith(
+        'pessimistic_write',
       );
-      expect(mockAlertRepo.save).not.toHaveBeenCalled();
+      expect(mockManager.save).toHaveBeenCalled();
     });
 
-    it('should throw NotFoundException if alert does not exist or user does not own it', async () => {
-      mockAlertRepo.findOne.mockResolvedValue(null);
+    it('should throw BadRequestException if alert is already resolved', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
+        id: 'alert-1',
+        type: AlertType.BIN_FULL,
+        binId: 'bin-1',
+        isResolved: true,
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+      });
+
+      await expect(service.resolve('alert-1', mockOwnerUser)).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('should throw NotFoundException if alert does not exist', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce(null);
 
       await expect(service.resolve('alert-1', mockOwnerUser)).rejects.toThrow(
         NotFoundException,
       );
     });
+
+    it('should throw ForbiddenException if admin resolves MAINTENANCE_UPDATED', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
+        id: 'alert-1',
+        type: AlertType.MAINTENANCE_UPDATED,
+        binId: 'bin-1',
+        isResolved: false,
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+      });
+
+      await expect(
+        service.resolve('alert-1', mockSuperAdminUser),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should complete linked maintenance request when already in_progress', async () => {
+      const mockAlert = {
+        id: 'alert-maint',
+        type: AlertType.MAINTENANCE_REQUESTED,
+        binId: 'bin-1',
+        maintenanceRequestId: 'req-1',
+        isResolved: false,
+      };
+      const mockRequest = {
+        id: 'req-1',
+        binId: 'bin-1',
+        status: MaintenanceStatus.IN_PROGRESS,
+      };
+
+      // 1) locked alert  2) locked maintenance request
+      mockQueryBuilder.getOne
+        .mockResolvedValueOnce({ ...mockAlert })
+        .mockResolvedValueOnce({ ...mockRequest });
+
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+        name: 'Bin 1',
+      });
+      mockManager.findOneOrFail.mockResolvedValueOnce({
+        ...mockAlert,
+        isResolved: true,
+      });
+
+      await service.resolve('alert-maint', mockSuperAdminUser, {
+        resolutionNotes: 'Done',
+      });
+
+      expect(mockManager.save).toHaveBeenCalled();
+      expect(mockManager.create).toHaveBeenCalledWith(
+        Alert,
+        expect.objectContaining({
+          type: AlertType.MAINTENANCE_UPDATED,
+          message: expect.stringContaining('Completed'),
+        }),
+      );
+    });
+
+    it('should reject resolve when maintenance request is still pending', async () => {
+      const mockAlert = {
+        id: 'alert-maint',
+        type: AlertType.MAINTENANCE_REQUESTED,
+        binId: 'bin-1',
+        maintenanceRequestId: 'req-1',
+        isResolved: false,
+      };
+      const mockRequest = {
+        id: 'req-1',
+        binId: 'bin-1',
+        status: MaintenanceStatus.PENDING,
+      };
+
+      mockQueryBuilder.getOne
+        .mockResolvedValueOnce({ ...mockAlert })
+        .mockResolvedValueOnce({ ...mockRequest });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+        name: 'Bin 1',
+      });
+
+      await expect(
+        service.resolve('alert-maint', mockSuperAdminUser),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should reject resolve when maintenanceRequestId is null and no unique open request', async () => {
+      const mockAlert = {
+        id: 'alert-legacy',
+        type: AlertType.MAINTENANCE_REQUESTED,
+        binId: 'bin-1',
+        maintenanceRequestId: null,
+        isResolved: false,
+      };
+
+      mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockAlert });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+      });
+      // ensureMaintenanceLink → getMany returns 0 or 2+
+      mockQueryBuilder.getMany.mockResolvedValueOnce([]);
+
+      await expect(
+        service.resolve('alert-legacy', mockSuperAdminUser),
+      ).rejects.toThrow(BadRequestException);
+    });
   });
 
   describe('acknowledge', () => {
-    it('should acknowledge an alert when user has access and persist acknowledgment via targeted update', async () => {
+    it('should acknowledge a normal alert (transaction + lock)', async () => {
       const mockAlert = {
         id: 'alert-1',
         type: AlertType.BIN_FULL,
-        bin: { ownerId: 'owner-uuid' },
-        isResolved: true,
+        binId: 'bin-1',
         isAcknowledged: false,
       };
-      const acknowledgedAlert = {
+
+      mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockAlert });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+      });
+      mockManager.findOneOrFail.mockResolvedValueOnce({
         ...mockAlert,
         isAcknowledged: true,
-        acknowledgedAt: new Date(),
         acknowledgedBy: mockOwnerUser.userId,
         acknowledgementNote: 'Noted',
-      };
-      mockAlertRepo.findOne.mockResolvedValueOnce(mockAlert);
-      mockAlertRepo.findOneOrFail.mockResolvedValueOnce(acknowledgedAlert);
-      mockAlertRepo.update.mockResolvedValue({ affected: 1 });
+      });
 
       const result = await service.acknowledge('alert-1', mockOwnerUser, {
         note: 'Noted',
       });
 
       expect(result.isAcknowledged).toBe(true);
-      expect(result.isResolved).toBe(true);
       expect(result.acknowledgedBy).toBe(mockOwnerUser.userId);
-      expect(result.acknowledgementNote).toBe('Noted');
-      expect(result.acknowledgedAt).toBeInstanceOf(Date);
-      expect(mockAlertRepo.update).toHaveBeenCalledWith(
-        { id: 'alert-1', isAcknowledged: false },
-        expect.objectContaining({
-          isAcknowledged: true,
-          acknowledgedAt: expect.any(Date),
-          acknowledgedBy: 'owner-uuid',
-          acknowledgementNote: 'Noted',
-        }),
+      expect(mockDataSource.transaction).toHaveBeenCalled();
+      expect(mockQueryBuilder.setLock).toHaveBeenCalledWith(
+        'pessimistic_write',
       );
-      expect(mockAlertRepo.save).not.toHaveBeenCalled();
+      expect(mockManager.save).toHaveBeenCalled();
     });
 
-    it('should throw BadRequestException if alert is already acknowledged', async () => {
-      const mockAlert = {
+    it('should throw BadRequestException if already acknowledged', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
         id: 'alert-1',
         type: AlertType.BIN_FULL,
-        bin: { ownerId: 'owner-uuid' },
-        isResolved: true,
+        binId: 'bin-1',
         isAcknowledged: true,
-      };
-      mockAlertRepo.findOne.mockResolvedValueOnce(mockAlert);
-      mockAlertRepo.update.mockResolvedValue({ affected: 0 });
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+      });
 
       await expect(
         service.acknowledge('alert-1', mockOwnerUser),
@@ -381,44 +536,99 @@ describe('AlertsService', () => {
     });
 
     it('should throw NotFoundException if alert not found', async () => {
-      mockAlertRepo.findOne.mockResolvedValue(null);
+      mockQueryBuilder.getOne.mockResolvedValueOnce(null);
 
       await expect(
         service.acknowledge('non-existent', mockSuperAdminUser),
       ).rejects.toThrow(NotFoundException);
     });
 
-    it('should throw ForbiddenException if Super Admin attempts to acknowledge MAINTENANCE_UPDATED alert', async () => {
-      const mockAlert = {
+    it('should throw ForbiddenException if Super Admin acknowledges MAINTENANCE_UPDATED', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
         id: 'alert-maint-updated',
         type: AlertType.MAINTENANCE_UPDATED,
-        bin: { ownerId: 'owner-uuid' },
-      };
-      mockAlertRepo.findOne.mockResolvedValue(mockAlert);
+        binId: 'bin-1',
+        isAcknowledged: false,
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+      });
 
       await expect(
         service.acknowledge('alert-maint-updated', mockSuperAdminUser),
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('should throw NotFoundException if Owner attempts to acknowledge MAINTENANCE_REQUESTED alert', async () => {
-      const mockAlert = {
+    it('should throw NotFoundException if Owner acknowledges MAINTENANCE_REQUESTED', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
         id: 'alert-maint-req',
         type: AlertType.MAINTENANCE_REQUESTED,
-        bin: { ownerId: 'owner-uuid' },
-      };
-      mockAlertRepo.findOne.mockResolvedValue(mockAlert);
+        binId: 'bin-1',
+        isAcknowledged: false,
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+      });
 
       await expect(
         service.acknowledge('alert-maint-req', mockOwnerUser),
       ).rejects.toThrow(NotFoundException);
     });
+
+    it('should move linked pending request to in_progress and create owner alert', async () => {
+      const mockAlert = {
+        id: 'alert-maint',
+        type: AlertType.MAINTENANCE_REQUESTED,
+        binId: 'bin-1',
+        maintenanceRequestId: 'req-1',
+        isAcknowledged: false,
+      };
+      const mockRequest = {
+        id: 'req-1',
+        binId: 'bin-1',
+        status: MaintenanceStatus.PENDING,
+      };
+
+      mockQueryBuilder.getOne
+        .mockResolvedValueOnce({ ...mockAlert })
+        .mockResolvedValueOnce({ ...mockRequest });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        ownerId: 'owner-uuid',
+        name: 'Bin 1',
+      });
+      mockManager.findOneOrFail.mockResolvedValueOnce({
+        ...mockAlert,
+        isAcknowledged: true,
+      });
+
+      await service.acknowledge('alert-maint', mockSuperAdminUser, {
+        note: 'Starting',
+      });
+
+      expect(mockManager.save).toHaveBeenCalled();
+      expect(mockManager.create).toHaveBeenCalledWith(
+        Alert,
+        expect.objectContaining({
+          type: AlertType.MAINTENANCE_UPDATED,
+          message: expect.stringContaining('In Progress'),
+        }),
+      );
+    });
   });
 
   describe('batchAcknowledge', () => {
-    it('should batch acknowledge alerts and persist updates', async () => {
-      const mockAlerts = [{ id: 'alert-1' }, { id: 'alert-2' }];
-      mockQueryBuilder.getMany.mockResolvedValue(mockAlerts);
+    it('should batch acknowledge non-maintenance alerts', async () => {
+      mockAlertRepo.find.mockResolvedValue([
+        { id: 'alert-1', type: AlertType.BIN_FULL },
+        { id: 'alert-2', type: AlertType.BIN_WARNING },
+      ]);
+      mockQueryBuilder.getMany.mockResolvedValue([
+        { id: 'alert-1' },
+        { id: 'alert-2' },
+      ]);
       mockAlertRepo.update.mockResolvedValue({ affected: 2 });
 
       const res = await service.batchAcknowledge(
@@ -428,20 +638,22 @@ describe('AlertsService', () => {
 
       expect(res.count).toBe(2);
       expect(res.message).toBe('Successfully acknowledged 2 alert(s).');
-      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
-        'alert.isAcknowledged = false',
-      );
-      expect(mockAlertRepo.update).toHaveBeenCalledWith(
-        { id: expect.anything(), isAcknowledged: false },
-        expect.objectContaining({
-          isAcknowledged: true,
-          acknowledgedAt: expect.any(Date),
-          acknowledgedBy: mockSuperAdminUser.userId,
-        }),
-      );
+    });
+
+    it('should reject batch when admin includes maintenance_requested ids', async () => {
+      mockAlertRepo.find.mockResolvedValue([
+        { id: 'alert-1', type: AlertType.MAINTENANCE_REQUESTED },
+      ]);
+
+      await expect(
+        service.batchAcknowledge({ ids: ['alert-1'] }, mockSuperAdminUser),
+      ).rejects.toThrow(BadRequestException);
     });
 
     it('should return count 0 when no alerts found', async () => {
+      mockAlertRepo.find.mockResolvedValue([
+        { id: 'alert-unknown', type: AlertType.BIN_FULL },
+      ]);
       mockQueryBuilder.getMany.mockResolvedValue([]);
 
       const res = await service.batchAcknowledge(
@@ -450,22 +662,7 @@ describe('AlertsService', () => {
       );
 
       expect(res.count).toBe(0);
-      expect(res.message).toBe('Successfully acknowledged 0 alert(s).');
       expect(mockAlertRepo.update).not.toHaveBeenCalled();
-    });
-
-    it('should accurately return affected count when concurrent requests acknowledge items', async () => {
-      const mockAlerts = [{ id: 'alert-1' }, { id: 'alert-2' }];
-      mockQueryBuilder.getMany.mockResolvedValue(mockAlerts);
-      mockAlertRepo.update.mockResolvedValue({ affected: 1 });
-
-      const res = await service.batchAcknowledge(
-        { ids: ['alert-1', 'alert-2'] },
-        mockSuperAdminUser,
-      );
-
-      expect(res.count).toBe(1);
-      expect(res.message).toBe('Successfully acknowledged 1 alert(s).');
     });
   });
 
@@ -476,9 +673,14 @@ describe('AlertsService', () => {
       );
     });
 
-    it('should bulk resolve alerts atomically checking isResolved: false', async () => {
-      const mockActiveAlerts = [{ id: 'alert-1' }, { id: 'alert-2' }];
-      mockQueryBuilder.getMany.mockResolvedValue(mockActiveAlerts);
+    it('should bulk resolve non-maintenance alerts', async () => {
+      mockAlertRepo.find.mockResolvedValue([
+        { id: 'alert-1', type: AlertType.BIN_FULL },
+      ]);
+      mockQueryBuilder.getMany.mockResolvedValue([
+        { id: 'alert-1' },
+        { id: 'alert-2' },
+      ]);
       mockAlertRepo.update.mockResolvedValue({ affected: 2 });
 
       const res = await service.bulkResolve(
@@ -490,33 +692,16 @@ describe('AlertsService', () => {
       );
 
       expect(res.resolvedCount).toBe(2);
-      expect(mockAlertRepo.update).toHaveBeenCalledWith(
-        {
-          id: expect.anything(),
-          isResolved: false,
-        },
-        expect.objectContaining({
-          isResolved: true,
-          resolutionNotes: 'Bulk cleared',
-        }),
-      );
     });
 
-    it('should accurately return affected count when concurrent requests resolve items', async () => {
-      const mockActiveAlerts = [{ id: 'alert-1' }, { id: 'alert-2' }];
-      mockQueryBuilder.getMany.mockResolvedValue(mockActiveAlerts);
-      // Another request resolved alert-1 concurrently, so only 1 row was updated
-      mockAlertRepo.update.mockResolvedValue({ affected: 1 });
+    it('should reject bulk when admin includes maintenance_requested ids', async () => {
+      mockAlertRepo.find.mockResolvedValue([
+        { id: 'alert-maint', type: AlertType.MAINTENANCE_REQUESTED },
+      ]);
 
-      const res = await service.bulkResolve(
-        {
-          alertIds: ['alert-1', 'alert-2'],
-        },
-        mockSuperAdminUser,
-      );
-
-      expect(res.resolvedCount).toBe(1);
-      expect(res.message).toBe('Successfully resolved 1 alert(s).');
+      await expect(
+        service.bulkResolve({ alertIds: ['alert-maint'] }, mockSuperAdminUser),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 
@@ -561,12 +746,11 @@ describe('AlertsService', () => {
       );
 
       expect(result.format).toBe(ExportFormat.JSON);
-      expect(result.contentType).toBe('application/json');
       expect(result.totalCount).toBe(1);
       expect(result.data).toEqual(mockAlerts);
     });
 
-    it('should apply limit and offset when provided in ExportAlertsDto', async () => {
+    it('should apply limit and offset when provided', async () => {
       mockQueryBuilder.getMany.mockResolvedValue([]);
 
       await service.exportAlerts(

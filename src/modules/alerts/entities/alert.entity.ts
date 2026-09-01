@@ -70,4 +70,7 @@ export class Alert {
 
   @Column({ name: 'resolved_by', type: 'uuid', nullable: true })
   resolvedBy?: string | null;
+
+  @Column({ name: 'maintenance_request_id', type: 'uuid', nullable: true })
+  maintenanceRequestId?: string | null;
 }
