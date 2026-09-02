@@ -5,10 +5,20 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository, SelectQueryBuilder } from 'typeorm';
+import {
+  DataSource,
+  EntityManager,
+  In,
+  Repository,
+  SelectQueryBuilder,
+} from 'typeorm';
 import { Alert } from './entities/alert.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { UserRole } from '../users/entities/user.entity';
+import {
+  MaintenanceRequest,
+  MaintenanceStatus,
+} from '../maintenance-requests/entities/maintenance-request.entity';
 import {
   AlertCategoryFilter,
   AlertSortBy,
@@ -70,16 +80,22 @@ export class AlertsService {
 
     @InjectRepository(SmartBin)
     private readonly binRepository: Repository<SmartBin>,
+
+    @InjectRepository(MaintenanceRequest)
+    private readonly maintenanceRepo: Repository<MaintenanceRequest>,
+
+    private readonly dataSource: DataSource,
   ) {}
 
   /**
-   * Create a new alert (used by other modules: bins simulator, maintenance)
+   * Used by other modules (bins simulator, maintenance create, etc.)
    */
   async createAlert(params: {
     binId: string;
     type: AlertType;
     message: string;
     severity?: AlertSeverity;
+    maintenanceRequestId?: string | null;
   }): Promise<Alert> {
     const severity = params.severity ?? getDefaultSeverityForType(params.type);
 
@@ -91,14 +107,117 @@ export class AlertsService {
       isResolved: false,
       isAcknowledged: false,
       triggeredAt: new Date(),
+      maintenanceRequestId: params.maintenanceRequestId ?? null,
     });
 
     return this.alertRepository.save(alert);
   }
 
   /**
-   * Helper to build base query with common filters & relations
+   * Resolve NULL links safely.
+   * If exactly one open request exists for the bin, attach it.
+   * Otherwise throw — do not leave request pending while resolving the alert.
    */
+  private async ensureMaintenanceLink(
+    alert: Alert,
+    manager: EntityManager,
+  ): Promise<string> {
+    if (alert.maintenanceRequestId) {
+      return alert.maintenanceRequestId;
+    }
+
+    const openRequests = await manager
+      .createQueryBuilder(MaintenanceRequest, 'request')
+      .where('request.binId = :binId', { binId: alert.binId })
+      .andWhere('request.status IN (:...open)', {
+        open: [MaintenanceStatus.PENDING, MaintenanceStatus.IN_PROGRESS],
+      })
+      .orderBy('request.createdAt', 'DESC')
+      .getMany();
+
+    if (openRequests.length === 1) {
+      alert.maintenanceRequestId = openRequests[0].id;
+      await manager.save(alert);
+      return openRequests[0].id;
+    }
+
+    throw new BadRequestException(
+      'This maintenance alert is not linked to a maintenance request. ' +
+        'Create a new request or backfill maintenance_request_id before acknowledge/resolve.',
+    );
+  }
+
+  /**
+   * Option B helper
+   * - Acknowledge → pending must become in_progress (+ owner alert)
+   * - Resolve → must already be in_progress → completed (+ owner alert)
+   *   (no silent pending → completed double-step)
+   */
+  private async syncMaintenanceFromAlert(
+    alert: Alert,
+    nextStatus: MaintenanceStatus,
+    manager: EntityManager,
+  ): Promise<void> {
+    if (alert.type !== AlertType.MAINTENANCE_REQUESTED) return;
+
+    const requestId = await this.ensureMaintenanceLink(alert, manager);
+
+    const request = await manager
+      .createQueryBuilder(MaintenanceRequest, 'request')
+      .setLock('pessimistic_write')
+      .where('request.id = :id', { id: requestId })
+      .getOne();
+
+    if (!request) {
+      throw new BadRequestException(
+        `Linked maintenance request "${requestId}" was not found.`,
+      );
+    }
+
+    if (nextStatus === MaintenanceStatus.IN_PROGRESS) {
+      if (request.status !== MaintenanceStatus.PENDING) {
+        return; // already moved — idempotent
+      }
+    }
+
+    if (nextStatus === MaintenanceStatus.COMPLETED) {
+      if (request.status === MaintenanceStatus.PENDING) {
+        throw new BadRequestException(
+          'Acknowledge the maintenance alert first (request must be in_progress before resolve).',
+        );
+      }
+      if (request.status !== MaintenanceStatus.IN_PROGRESS) {
+        return;
+      }
+    }
+
+    if (request.status === nextStatus) return;
+
+    request.status = nextStatus;
+    await manager.save(request);
+
+    const bin =
+      alert.bin ??
+      (await manager.findOne(SmartBin, { where: { id: alert.binId } }));
+    const binName = bin?.name || alert.binId;
+    const statusLabel =
+      nextStatus === MaintenanceStatus.IN_PROGRESS
+        ? 'In Progress'
+        : 'Completed';
+
+    const ownerAlert = manager.create(Alert, {
+      binId: alert.binId,
+      type: AlertType.MAINTENANCE_UPDATED,
+      severity: getDefaultSeverityForType(AlertType.MAINTENANCE_UPDATED),
+      message: `Your maintenance request for bin "${binName}" is now ${statusLabel}`,
+      isResolved: false,
+      isAcknowledged: false,
+      triggeredAt: new Date(),
+      maintenanceRequestId: request.id,
+    });
+    await manager.save(ownerAlert);
+  }
+
   private buildFilteredQuery(
     dto: {
       status?: AlertStatusFilter;
@@ -117,7 +236,6 @@ export class AlertsService {
       .leftJoinAndSelect('alert.bin', 'bin')
       .leftJoinAndSelect('bin.status', 'binStatus');
 
-    // Owner only sees their bins + exclude admin-only alerts
     if (user.role !== UserRole.SUPER_ADMIN) {
       query
         .andWhere('bin.ownerId = :ownerId', { ownerId: user.userId })
@@ -204,7 +322,6 @@ export class AlertsService {
     const skip = (page - 1) * limit;
 
     const query = this.buildFilteredQuery(queryDto, user);
-
     const sortOrder = queryDto.sortOrder === SortOrder.ASC ? 'ASC' : 'DESC';
 
     switch (queryDto.sortBy) {
@@ -233,12 +350,7 @@ export class AlertsService {
 
     return {
       data,
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages,
-      },
+      meta: { total, page, limit, totalPages },
     };
   }
 
@@ -258,8 +370,7 @@ export class AlertsService {
   }
 
   async getStats(user: RequestUser): Promise<AlertStatsResult> {
-    const baseQuery = this.buildFilteredQuery({}, user);
-    const totalAlerts = await baseQuery.getCount();
+    const totalAlerts = await this.buildFilteredQuery({}, user).getCount();
 
     const unresolvedAlerts = await this.buildFilteredQuery(
       { status: AlertStatusFilter.UNRESOLVED },
@@ -336,9 +447,6 @@ export class AlertsService {
     };
   }
 
-  /**
-   * Public API: manually create / report an alert
-   */
   async create(dto: CreateAlertDto, user: RequestUser): Promise<Alert> {
     const bin = await this.binRepository.findOne({
       where: { id: dto.binId },
@@ -371,116 +479,189 @@ export class AlertsService {
     return saved;
   }
 
+  /**
+   * PATCH /alerts/:id/resolve
+   * - Auth checks run before the already-resolved check
+   * - Maintenance resolve requires in_progress
+   * - Bin lookup uses withDeleted so a soft-deleted (or missing) bin is
+   *   rejected instead of silently skipped and acted on anyway.
+   */
   async resolve(
     alertId: string,
     user: RequestUser,
     dto?: ResolveAlertDto,
   ): Promise<Alert> {
-    const alert = await this.alertRepository.findOne({
-      where: { id: alertId },
-      relations: { bin: true },
+    return this.dataSource.transaction(async (manager) => {
+      const alert = await manager
+        .createQueryBuilder(Alert, 'alert')
+        .setLock('pessimistic_write')
+        .where('alert.id = :id', { id: alertId })
+        .getOne();
+
+      if (!alert) {
+        throw new NotFoundException(`Alert with id "${alertId}" not found`);
+      }
+
+      // Distinguish "bin missing entirely" (data integrity problem) from
+      // "bin exists but soft-deleted" (valid state, but alert actions must
+      // not proceed) — reject both instead of silently continuing with
+      // alert.bin left undefined.
+      const bin = await manager.findOne(SmartBin, {
+        where: { id: alert.binId },
+        withDeleted: true,
+      });
+
+      if (!bin) {
+        throw new NotFoundException(`Alert with id "${alertId}" not found`);
+      }
+
+      if (bin.deletedAt) {
+        throw new BadRequestException(
+          'This bin has been deleted. Alert actions are no longer available for it.',
+        );
+      }
+
+      alert.bin = bin;
+
+      // Auth checks
+      if (
+        user.role !== UserRole.SUPER_ADMIN &&
+        alert.type === AlertType.MAINTENANCE_REQUESTED
+      ) {
+        throw new NotFoundException(`Alert with id "${alertId}" not found`);
+      }
+
+      if (
+        user.role === UserRole.SUPER_ADMIN &&
+        alert.type === AlertType.MAINTENANCE_UPDATED
+      ) {
+        throw new ForbiddenException(
+          'This alert is intended for the bin owner and cannot be resolved by an administrator.',
+        );
+      }
+
+      if (
+        user.role !== UserRole.SUPER_ADMIN &&
+        alert.bin?.ownerId !== user.userId
+      ) {
+        throw new NotFoundException(`Alert with id "${alertId}" not found`);
+      }
+
+      if (alert.isResolved) {
+        throw new BadRequestException('Alert is already resolved.');
+      }
+
+      alert.isResolved = true;
+      alert.resolvedAt = new Date();
+      alert.resolvedBy = user.userId;
+      if (dto?.resolutionNotes !== undefined) {
+        alert.resolutionNotes = dto.resolutionNotes;
+      }
+      await manager.save(alert);
+
+      if (
+        user.role === UserRole.SUPER_ADMIN &&
+        alert.type === AlertType.MAINTENANCE_REQUESTED
+      ) {
+        await this.syncMaintenanceFromAlert(
+          alert,
+          MaintenanceStatus.COMPLETED,
+          manager,
+        );
+      }
+
+      return manager.findOneOrFail(Alert, {
+        where: { id: alertId },
+        relations: { bin: true },
+      });
     });
-
-    if (!alert) {
-      throw new NotFoundException(`Alert with id "${alertId}" not found`);
-    }
-
-    // Owner cannot resolve admin-only alerts
-    if (
-      user.role !== UserRole.SUPER_ADMIN &&
-      alert.type === AlertType.MAINTENANCE_REQUESTED
-    ) {
-      throw new NotFoundException(`Alert with id "${alertId}" not found`);
-    }
-
-    // Admin cannot resolve owner-directed maintenance updates
-    if (
-      user.role === UserRole.SUPER_ADMIN &&
-      alert.type === AlertType.MAINTENANCE_UPDATED
-    ) {
-      throw new ForbiddenException(
-        'This alert is intended for the bin owner and cannot be resolved by an administrator.',
-      );
-    }
-
-    // Owner can only resolve alerts of their own bins
-    if (
-      user.role !== UserRole.SUPER_ADMIN &&
-      alert.bin.ownerId !== user.userId
-    ) {
-      throw new NotFoundException(`Alert with id "${alertId}" not found`);
-    }
-
-    const updateData: Partial<Alert> = {
-      isResolved: true,
-      resolvedAt: new Date(),
-      resolvedBy: user.userId,
-    };
-    if (dto?.resolutionNotes !== undefined) {
-      updateData.resolutionNotes = dto.resolutionNotes;
-    }
-
-    await this.alertRepository.update({ id: alertId }, updateData);
-
-    const updated = await this.alertRepository.findOne({
-      where: { id: alertId },
-      relations: { bin: true },
-    });
-
-    return updated!;
   }
 
+  /**
+   * POST /alerts/:id/ack
+   * Same withDeleted + reject-on-deleted-bin fix as resolve().
+   */
   async acknowledge(
     alertId: string,
     user: RequestUser,
     dto?: AcknowledgeAlertDto,
   ): Promise<Alert> {
-    const alert = await this.alertRepository.findOne({
-      where: { id: alertId },
-      relations: { bin: true },
-    });
+    return this.dataSource.transaction(async (manager) => {
+      const alert = await manager
+        .createQueryBuilder(Alert, 'alert')
+        .setLock('pessimistic_write')
+        .where('alert.id = :id', { id: alertId })
+        .getOne();
 
-    if (!alert) {
-      throw new NotFoundException(`Alert with id "${alertId}" not found`);
-    }
+      if (!alert) {
+        throw new NotFoundException(`Alert with id "${alertId}" not found`);
+      }
 
-    if (
-      user.role !== UserRole.SUPER_ADMIN &&
-      (alert.bin?.ownerId !== user.userId ||
-        alert.type === AlertType.MAINTENANCE_REQUESTED)
-    ) {
-      throw new NotFoundException(`Alert with id "${alertId}" not found`);
-    }
+      const bin = await manager.findOne(SmartBin, {
+        where: { id: alert.binId },
+        withDeleted: true,
+      });
 
-    if (
-      user.role === UserRole.SUPER_ADMIN &&
-      alert.type === AlertType.MAINTENANCE_UPDATED
-    ) {
-      throw new ForbiddenException(
-        'This alert is intended for the bin owner and cannot be acknowledged by an administrator.',
-      );
-    }
+      if (!bin) {
+        throw new NotFoundException(`Alert with id "${alertId}" not found`);
+      }
 
-    const result = await this.alertRepository.update(
-      { id: alertId, isAcknowledged: false },
-      {
-        isAcknowledged: true,
-        acknowledgedAt: new Date(),
-        acknowledgedBy: user.userId,
-        acknowledgementNote: dto?.note ?? null,
-      },
-    );
+      if (bin.deletedAt) {
+        throw new BadRequestException(
+          'This bin has been deleted. Alert actions are no longer available for it.',
+        );
+      }
 
-    if (result.affected === 0) {
-      throw new BadRequestException('Alert is already acknowledged.');
-    }
+      alert.bin = bin;
 
-    return this.alertRepository.findOneOrFail({
-      where: { id: alertId },
-      relations: { bin: true },
+      if (
+        user.role !== UserRole.SUPER_ADMIN &&
+        (alert.bin?.ownerId !== user.userId ||
+          alert.type === AlertType.MAINTENANCE_REQUESTED)
+      ) {
+        throw new NotFoundException(`Alert with id "${alertId}" not found`);
+      }
+
+      if (
+        user.role === UserRole.SUPER_ADMIN &&
+        alert.type === AlertType.MAINTENANCE_UPDATED
+      ) {
+        throw new ForbiddenException(
+          'This alert is intended for the bin owner and cannot be acknowledged by an administrator.',
+        );
+      }
+
+      if (alert.isAcknowledged) {
+        throw new BadRequestException('Alert is already acknowledged.');
+      }
+
+      alert.isAcknowledged = true;
+      alert.acknowledgedAt = new Date();
+      alert.acknowledgedBy = user.userId;
+      alert.acknowledgementNote = dto?.note ?? null;
+      await manager.save(alert);
+
+      if (
+        user.role === UserRole.SUPER_ADMIN &&
+        alert.type === AlertType.MAINTENANCE_REQUESTED
+      ) {
+        await this.syncMaintenanceFromAlert(
+          alert,
+          MaintenanceStatus.IN_PROGRESS,
+          manager,
+        );
+      }
+
+      return manager.findOneOrFail(Alert, {
+        where: { id: alertId },
+        relations: { bin: true },
+      });
     });
   }
 
+  /**
+   * Reject bulk acknowledge if any id is maintenance_requested (no silent skip)
+   */
   async batchAcknowledge(
     dto: BatchAcknowledgeAlertsDto,
     user: RequestUser,
@@ -490,6 +671,21 @@ export class AlertsService {
         count: 0,
         message: 'Successfully acknowledged 0 alert(s).',
       };
+    }
+
+    const selected = await this.alertRepository.find({
+      where: { id: In(dto.ids) },
+      select: { id: true, type: true },
+    });
+
+    const maintenanceIds = selected
+      .filter((a) => a.type === AlertType.MAINTENANCE_REQUESTED)
+      .map((a) => a.id);
+
+    if (maintenanceIds.length > 0 && user.role === UserRole.SUPER_ADMIN) {
+      throw new BadRequestException(
+        `Maintenance-request alerts must be acknowledged one-by-one via POST /alerts/:id/ack so the linked request moves to in_progress. Unsupported ids: ${maintenanceIds.join(', ')}`,
+      );
     }
 
     const query = this.alertRepository
@@ -545,22 +741,39 @@ export class AlertsService {
       );
     }
 
+    if (dto.alertIds?.length && user.role === UserRole.SUPER_ADMIN) {
+      const selected = await this.alertRepository.find({
+        where: { id: In(dto.alertIds) },
+        select: { id: true, type: true },
+      });
+      const maintenanceIds = selected
+        .filter((a) => a.type === AlertType.MAINTENANCE_REQUESTED)
+        .map((a) => a.id);
+
+      if (maintenanceIds.length > 0) {
+        throw new BadRequestException(
+          `Maintenance-request alerts must be resolved one-by-one via PATCH /alerts/:id/resolve after acknowledge. Unsupported ids: ${maintenanceIds.join(', ')}`,
+        );
+      }
+    }
+
     const query = this.alertRepository
       .createQueryBuilder('alert')
       .leftJoinAndSelect('alert.bin', 'bin')
       .where('alert.isResolved = false');
 
     if (user.role !== UserRole.SUPER_ADMIN) {
-      // Owner: only own bins, exclude admin-only alerts
       query
         .andWhere('bin.ownerId = :ownerId', { ownerId: user.userId })
         .andWhere('alert.type != :adminOnlyType', {
           adminOnlyType: AlertType.MAINTENANCE_REQUESTED,
         });
     } else {
-      // Admin: exclude owner-directed maintenance updates
       query.andWhere('alert.type != :ownerOnlyType', {
         ownerOnlyType: AlertType.MAINTENANCE_UPDATED,
+      });
+      query.andWhere('alert.type != :maintType', {
+        maintType: AlertType.MAINTENANCE_REQUESTED,
       });
     }
 
