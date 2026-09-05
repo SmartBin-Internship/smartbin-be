@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, In, Repository } from 'typeorm';
 import {
   MaintenanceRequest,
   MaintenanceStatus,
@@ -26,6 +26,11 @@ const ALLOWED_TRANSITIONS: Record<MaintenanceStatus, MaintenanceStatus[]> = {
   [MaintenanceStatus.COMPLETED]: [],
 };
 
+export type MaintenanceRequestWithNotes = MaintenanceRequest & {
+  resolutionNotes?: string | null;
+  resolvedAt?: string | null;
+};
+
 @Injectable()
 export class MaintenanceRequestsService {
   constructor(
@@ -35,8 +40,47 @@ export class MaintenanceRequestsService {
     @InjectRepository(SmartBin)
     private readonly binRepo: Repository<SmartBin>,
 
+    @InjectRepository(Alert)
+    private readonly alertRepo: Repository<Alert>,
+
     private readonly dataSource: DataSource,
   ) {}
+
+  /**
+   * Owner cannot read maintenance_requested alerts.
+   * Attach resolutionNotes from the linked alert onto the response.
+   */
+  private async attachAdminNotes(
+    requests: MaintenanceRequest[],
+  ): Promise<MaintenanceRequestWithNotes[]> {
+    if (!requests.length) return [];
+
+    const ids = requests.map((r) => r.id);
+    const alerts = await this.alertRepo.find({
+      where: {
+        maintenanceRequestId: In(ids),
+        type: AlertType.MAINTENANCE_REQUESTED,
+      },
+    });
+
+    const byRequestId = new Map<string, Alert>();
+    for (const alert of alerts) {
+      if (alert.maintenanceRequestId) {
+        byRequestId.set(alert.maintenanceRequestId, alert);
+      }
+    }
+
+    return requests.map((r) => {
+      const linked = byRequestId.get(r.id);
+      return {
+        ...r,
+        resolutionNotes: linked?.resolutionNotes ?? null,
+        resolvedAt: linked?.resolvedAt
+          ? new Date(linked.resolvedAt).toISOString()
+          : null,
+      };
+    });
+  }
 
   async create(
     reportedBy: string,
@@ -60,7 +104,6 @@ export class MaintenanceRequestsService {
       });
       const saved = await manager.save(request);
 
-      // Owner creates request → alert for Admin (linked to THIS request)
       const alert = manager.create(Alert, {
         binId: bin.id,
         type: AlertType.MAINTENANCE_REQUESTED,
@@ -71,7 +114,7 @@ export class MaintenanceRequestsService {
         isResolved: false,
         isAcknowledged: false,
         triggeredAt: new Date(),
-        maintenanceRequestId: saved.id, // required for Option B
+        maintenanceRequestId: saved.id,
       });
       await manager.save(alert);
 
@@ -82,7 +125,7 @@ export class MaintenanceRequestsService {
   async findAll(
     query: QueryMaintenanceRequestDto,
     currentUser: { userId: string; role: string },
-  ): Promise<MaintenanceRequest[]> {
+  ): Promise<MaintenanceRequestWithNotes[]> {
     if (!['owner', 'super_admin'].includes(currentUser.role)) {
       throw new ForbiddenException(
         'You do not have access to maintenance requests',
@@ -112,13 +155,14 @@ export class MaintenanceRequestsService {
       qb.andWhere('request.status = :status', { status: query.status });
 
     qb.orderBy('request.createdAt', 'DESC');
-    return qb.getMany();
+    const rows = await qb.getMany();
+    return this.attachAdminNotes(rows);
   }
 
   async findOne(
     id: string,
     currentUser: { userId: string; role: string },
-  ): Promise<MaintenanceRequest> {
+  ): Promise<MaintenanceRequestWithNotes> {
     if (!['owner', 'super_admin'].includes(currentUser.role)) {
       throw new ForbiddenException(
         'You do not have access to maintenance requests',
@@ -151,7 +195,8 @@ export class MaintenanceRequestsService {
       );
     }
 
-    return request;
+    const [enriched] = await this.attachAdminNotes([request]);
+    return enriched;
   }
 
   async update(
@@ -159,7 +204,6 @@ export class MaintenanceRequestsService {
     dto: UpdateMaintenanceRequestDto,
   ): Promise<MaintenanceRequest> {
     return this.dataSource.transaction(async (manager) => {
-      // Lock only the maintenance_requests row (no relation join)
       const request = await manager
         .createQueryBuilder(MaintenanceRequest, 'request')
         .setLock('pessimistic_write')
@@ -172,7 +216,6 @@ export class MaintenanceRequestsService {
 
       const previousStatus = request.status;
 
-      // enforce pending → in_progress → completed only
       if (dto.status && dto.status !== request.status) {
         const allowedNext = ALLOWED_TRANSITIONS[request.status];
         if (!allowedNext.includes(dto.status)) {
@@ -185,7 +228,6 @@ export class MaintenanceRequestsService {
       Object.assign(request, dto);
       const saved = await manager.save(request);
 
-      // Admin updates status → alert for Owner
       if (
         dto.status &&
         dto.status !== previousStatus &&
