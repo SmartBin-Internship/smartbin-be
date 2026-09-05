@@ -57,4 +57,14 @@ export class CreateCollectionLogDto {
   @IsOptional()
   @IsString()
   notes?: string;
+
+  @ApiProperty({
+    description:
+      'Collector user ID (required when logged by an administrator on behalf of a collector)',
+    required: false,
+    example: 'd3b07384-d113-4676-905e-a6ddf6048d07',
+  })
+  @IsOptional()
+  @IsUUID('4', { message: 'collectorId must be a valid UUID' })
+  collectorId?: string;
 }

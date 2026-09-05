@@ -90,6 +90,13 @@ describe('AlertsService', () => {
     role: UserRole.OWNER,
   };
 
+  const mockSubAdminUser: RequestUser = {
+    userId: 'subadmin-uuid',
+    email: 'subadmin@smartbin.gov.kh',
+    role: UserRole.SUB_ADMIN,
+    district: 'Daun Penh',
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
     mockAlertRepo.createQueryBuilder.mockReturnValue(mockQueryBuilder);
@@ -185,6 +192,21 @@ describe('AlertsService', () => {
       expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
         expect.stringContaining('LOWER(bin.name) LIKE :search'),
         { search: '%central%' },
+      );
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'alert.type != :adminOnlyType',
+        { adminOnlyType: AlertType.MAINTENANCE_REQUESTED },
+      );
+    });
+
+    it('should exclude MAINTENANCE_UPDATED alerts for admin and sub-admin queries', async () => {
+      mockQueryBuilder.getManyAndCount.mockResolvedValue([[], 0]);
+
+      await service.findAll({}, mockSuperAdminUser);
+
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'alert.type != :ownerOnlyType',
+        { ownerOnlyType: AlertType.MAINTENANCE_UPDATED },
       );
     });
   });
@@ -760,6 +782,120 @@ describe('AlertsService', () => {
 
       expect(mockQueryBuilder.take).toHaveBeenCalledWith(100);
       expect(mockQueryBuilder.skip).toHaveBeenCalledWith(50);
+    });
+  });
+
+  describe('Sub-Administrator District Jurisdiction', () => {
+    it('should filter alerts by district for SUB_ADMIN user in findAll', async () => {
+      mockQueryBuilder.getManyAndCount.mockResolvedValue([[], 0]);
+
+      await service.findAll({}, mockSubAdminUser);
+
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
+        { subAdminDist: ['daun penh'] },
+      );
+    });
+
+    it('should throw ForbiddenException if SUB_ADMIN resolves an alert for bin with substring matching district', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
+        id: 'alert-substring',
+        type: AlertType.BIN_FULL,
+        binId: 'bin-stueng-mean-chey',
+        isResolved: false,
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-stueng-mean-chey',
+        district: 'Stueng Mean Chey',
+        locationName: 'Stueng Mean Chey Market',
+      });
+
+      const meanCheySubAdmin = {
+        userId: 'sub-mean-chey',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Mean Chey',
+      };
+
+      await expect(
+        service.resolve('alert-substring', meanCheySubAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw ForbiddenException if SUB_ADMIN resolves an alert for bin outside district', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
+        id: 'alert-outside',
+        type: AlertType.BIN_FULL,
+        binId: 'bin-sen-sok',
+        isResolved: false,
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-sen-sok',
+        district: 'Sen Sok',
+        locationName: 'Building A, Sen Sok',
+      });
+
+      await expect(
+        service.resolve('alert-outside', mockSubAdminUser),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should allow SUB_ADMIN to resolve an alert for bin inside district', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
+        id: 'alert-inside',
+        type: AlertType.BIN_FULL,
+        binId: 'bin-daun-penh',
+        isResolved: false,
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-daun-penh',
+        district: 'Daun Penh',
+        locationName: 'Central Market, Daun Penh',
+      });
+      mockManager.findOneOrFail.mockResolvedValueOnce({
+        id: 'alert-inside',
+        isResolved: true,
+      });
+
+      const result = await service.resolve('alert-inside', mockSubAdminUser);
+      expect(result.isResolved).toBe(true);
+    });
+
+    it('should throw ForbiddenException if SUB_ADMIN acknowledges an alert for bin outside district', async () => {
+      mockQueryBuilder.getOne.mockResolvedValueOnce({
+        id: 'alert-outside-ack',
+        type: AlertType.BIN_FULL,
+        binId: 'bin-sen-sok',
+        isAcknowledged: false,
+      });
+      mockManager.findOne.mockResolvedValueOnce({
+        id: 'bin-sen-sok',
+        district: 'Sen Sok',
+        locationName: 'Building A, Sen Sok',
+      });
+
+      await expect(
+        service.acknowledge('alert-outside-ack', mockSubAdminUser),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw ForbiddenException if SUB_ADMIN creates an alert for bin outside district', async () => {
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-sen-sok',
+        district: 'Sen Sok',
+        locationName: 'Building A, Sen Sok',
+      });
+
+      await expect(
+        service.create(
+          {
+            binId: 'bin-sen-sok',
+            type: AlertType.DAMAGE_REPORTED,
+            message: 'Broken lid',
+          },
+          mockSubAdminUser,
+        ),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 });

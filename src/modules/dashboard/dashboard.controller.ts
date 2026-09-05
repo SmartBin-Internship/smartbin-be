@@ -6,17 +6,18 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { DashboardService } from './dashboard.service';
+import { DashboardService, RequestUser } from './dashboard.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from '../users/entities/user.entity';
 
 @ApiTags('Dashboard')
 @ApiBearerAuth('JWT-auth')
 @Controller('dashboard')
 @UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.SUPER_ADMIN)
+@Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
 export class DashboardController {
   constructor(private readonly dashboardService: DashboardService) {}
 
@@ -42,31 +43,37 @@ export class DashboardController {
   @ApiOperation({ summary: 'Get high-level dashboard metrics (KPIs)' })
   @Get('stats')
   @UseGuards(JwtAuthGuard)
-  async getStats() {
-    return this.dashboardService.getStats();
+  async getStats(@CurrentUser() user: RequestUser) {
+    return this.dashboardService.getStats(user);
   }
 
   @ApiOperation({ summary: 'Get bin coordinates and statuses for Network Map' })
   @Get('map')
   @UseGuards(JwtAuthGuard)
-  async getMapBins() {
-    return this.dashboardService.getMapBins();
+  async getMapBins(@CurrentUser() user: RequestUser) {
+    return this.dashboardService.getMapBins(user);
   }
 
   @ApiOperation({ summary: 'Get active alerts for dashboard sidebar' })
   @Get('alerts')
   @UseGuards(JwtAuthGuard)
-  async getActiveAlerts(@Query('limit') limit?: string) {
+  async getActiveAlerts(
+    @Query('limit') limit: string | undefined,
+    @CurrentUser() user: RequestUser,
+  ) {
     const validLimit = this.parseLimit(limit);
-    return this.dashboardService.getActiveAlerts(validLimit);
+    return this.dashboardService.getActiveAlerts(validLimit, user);
   }
 
   @ApiOperation({ summary: 'Get recent system activities' })
   @Get('activities')
   @UseGuards(JwtAuthGuard)
-  async getRecentActivities(@Query('limit') limit?: string) {
+  async getRecentActivities(
+    @Query('limit') limit: string | undefined,
+    @CurrentUser() user: RequestUser,
+  ) {
     const validLimit = this.parseLimit(limit);
-    return this.dashboardService.getRecentActivities(validLimit);
+    return this.dashboardService.getRecentActivities(validLimit, user);
   }
 
   @ApiOperation({
@@ -75,7 +82,10 @@ export class DashboardController {
   })
   @Get('analytics')
   @UseGuards(JwtAuthGuard)
-  async getAnalytics() {
-    return this.dashboardService.getAnalytics();
+  async getAnalytics(
+    @Query('range') range: string | undefined,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.dashboardService.getAnalytics(range, user);
   }
 }

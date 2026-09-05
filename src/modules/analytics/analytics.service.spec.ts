@@ -23,6 +23,20 @@ describe('AnalyticsService', () => {
     role: UserRole.OWNER,
   };
 
+  const mockSubAdminUser: RequestUser = {
+    userId: '22222222-2222-2222-2222-222222222222',
+    email: 'subadmin@smartbin.io',
+    role: UserRole.SUB_ADMIN,
+    district: 'District 1',
+  };
+
+  const mockSubAdminUnassigned: RequestUser = {
+    userId: '33333333-3333-3333-3333-333333333333',
+    email: 'subadmin_unassigned@smartbin.io',
+    role: UserRole.SUB_ADMIN,
+    district: undefined,
+  };
+
   beforeEach(async () => {
     dataSource = {
       query: jest.fn(),
@@ -69,6 +83,35 @@ describe('AnalyticsService', () => {
     });
   });
 
+  describe('getEffectiveDistrict', () => {
+    it('should enforce user district for SUB_ADMIN and ignore filter district', () => {
+      const filter: AnalyticsFilterDto = { district: 'Foreign District' };
+      const result = service.getEffectiveDistrict(filter, mockSubAdminUser);
+      expect(result).toEqual({ district: 'District 1', failClosed: false });
+    });
+
+    it('should fail closed for SUB_ADMIN without district assigned', () => {
+      const filter: AnalyticsFilterDto = { district: 'Any District' };
+      const result = service.getEffectiveDistrict(
+        filter,
+        mockSubAdminUnassigned,
+      );
+      expect(result).toEqual({ failClosed: true });
+    });
+
+    it('should use filter district for SUPER_ADMIN when provided', () => {
+      const filter: AnalyticsFilterDto = { district: 'District 2' };
+      const result = service.getEffectiveDistrict(filter, mockAdminUser);
+      expect(result).toEqual({ district: 'District 2', failClosed: false });
+    });
+
+    it('should return no district and failClosed false for SUPER_ADMIN when not provided', () => {
+      const filter: AnalyticsFilterDto = {};
+      const result = service.getEffectiveDistrict(filter, mockAdminUser);
+      expect(result).toEqual({ failClosed: false });
+    });
+  });
+
   describe('resolveDateIntervals', () => {
     it('should resolve default 7 days interval when range is not provided', () => {
       const intervals = service.resolveDateIntervals({});
@@ -110,6 +153,21 @@ describe('AnalyticsService', () => {
       );
       expect(intervals.currentEnd.toISOString()).toBe(
         '2026-08-10T00:00:00.000Z',
+      );
+    });
+
+    it('should handle date-only strings and expand endDate to end of day', () => {
+      const filter: AnalyticsFilterDto = {
+        startDate: '2026-08-01',
+        endDate: '2026-08-01',
+      };
+      const intervals = service.resolveDateIntervals(filter);
+      expect(intervals.durationDays).toBe(1);
+      expect(intervals.currentStart.toISOString()).toBe(
+        '2026-08-01T00:00:00.000Z',
+      );
+      expect(intervals.currentEnd.toISOString()).toBe(
+        '2026-08-01T23:59:59.999Z',
       );
     });
 
@@ -219,6 +277,33 @@ describe('AnalyticsService', () => {
       expect(queryCalls[0][1]).toContain(mockOwnerUser.userId); // bin status params
       expect(queryCalls[1][1]).toContain(mockOwnerUser.userId); // gateway params
       expect(queryCalls[2][1]).toContain(mockOwnerUser.userId); // user params
+    });
+
+    it('should scope platform stats queries to effective district for SUB_ADMIN user', async () => {
+      (dataSource.query as jest.Mock)
+        .mockResolvedValueOnce([{ total_bins: '10' }])
+        .mockResolvedValueOnce([{ total_gateways: '2' }])
+        .mockResolvedValueOnce([{ total_owners: '3', active_owners: '3' }])
+        .mockResolvedValueOnce([{ total_kg: '4000', total_trips: '20' }])
+        .mockResolvedValueOnce([{ total_kg: '3000', total_trips: '15' }])
+        .mockResolvedValueOnce([{ total_alerts: '5', resolved_alerts: '5' }])
+        .mockResolvedValueOnce([{ total_alerts: '4', resolved_alerts: '4' }]);
+
+      await service.getPlatformStats(
+        { district: 'Arbitrary District' },
+        mockSubAdminUser,
+      );
+
+      const queryCalls = (dataSource.query as jest.Mock).mock.calls;
+      expect(queryCalls[0][0]).toContain('b.district');
+      expect(queryCalls[0][1]).toContain('district 1');
+    });
+
+    it('should return zeroed metrics if SUB_ADMIN has no district assigned', async () => {
+      const result = await service.getPlatformStats({}, mockSubAdminUnassigned);
+      expect(result.smartBins.total).toBe(0);
+      expect(result.gateways.total).toBe(0);
+      expect(dataSource.query).not.toHaveBeenCalled();
     });
 
     it('should construct waste query using documented WASTE_ESTIMATION capacity constant', async () => {
@@ -650,6 +735,48 @@ describe('AnalyticsService', () => {
       expect(pdfResult.contentType).toBe('text/plain; charset=utf-8');
       expect(pdfResult.filename).toContain('.txt');
       expect(pdfResult.stream).toBeDefined();
+    });
+
+    it('should generate export report with enforced district for SUB_ADMIN user', async () => {
+      (dataSource.query as jest.Mock)
+        // getPlatformStats
+        .mockResolvedValueOnce([{ total_bins: 5 }])
+        .mockResolvedValueOnce([{ total_gateways: 1 }])
+        .mockResolvedValueOnce([{ total_owners: 1 }])
+        .mockResolvedValueOnce([{ total_kg: 2000, total_trips: 15 }])
+        .mockResolvedValueOnce([{ total_kg: 1500, total_trips: 10 }])
+        .mockResolvedValueOnce([{ total_alerts: 4, resolved_alerts: 4 }])
+        .mockResolvedValueOnce([{ total_alerts: 3, resolved_alerts: 3 }])
+        // getDeviceUsage
+        .mockResolvedValueOnce([{ total_bins: 5 }])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ total_readings: 500 }])
+        // getOwnerAnalytics
+        .mockResolvedValueOnce([])
+        // getPlatformPerformance
+        .mockResolvedValueOnce([{ total_alerts: 4 }])
+        .mockResolvedValueOnce([{ total_alerts: 3 }])
+        .mockResolvedValueOnce([{ total_collections: 15 }])
+        .mockResolvedValueOnce([{ total_collections: 10 }])
+        .mockResolvedValueOnce([{ total_packets: 500 }])
+        // getDistrictAnalytics
+        .mockResolvedValueOnce([])
+        // getWeeklyTrends
+        .mockResolvedValueOnce([]);
+
+      const csvResult = await service.exportReport(
+        { district: 'Foreign District' },
+        ExportFormat.CSV,
+        mockSubAdminUser,
+      );
+
+      const chunks: Buffer[] = [];
+      for await (const chunk of csvResult.stream) {
+        chunks.push(Buffer.from(chunk));
+      }
+      const csvString = Buffer.concat(chunks).toString('utf-8');
+      expect(csvString).toContain('District Filter,District 1 (Enforced)');
     });
   });
 });

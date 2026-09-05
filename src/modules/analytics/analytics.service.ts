@@ -5,11 +5,13 @@ import { AnalyticsFilterDto, DateRange } from './dto/analytics-filter.dto';
 import { ExportFormat } from './dto/export-report.dto';
 import { UserRole } from '../users/entities/user.entity';
 import { WASTE_ESTIMATION } from '../../common/constants/waste-metrics.constant';
+import { toCanonicalDistrictId } from '../../common/utils/district-jurisdiction.util';
 
 export interface RequestUser {
   userId: string;
   email: string;
   role: UserRole;
+  district?: string | null;
 }
 
 export interface DateIntervals {
@@ -125,6 +127,7 @@ interface RawOwnerAnalyticsResult {
 interface RawPerformanceAlertsResult {
   total_alerts?: string | number | null;
   resolved_alerts?: string | number | null;
+  total_overflow_alerts?: string | number | null;
   overflows_prevented?: string | number | null;
   avg_response_mins?: string | number | null;
   critical_total?: string | number | null;
@@ -181,21 +184,103 @@ export class AnalyticsService {
   }
 
   /**
+   * Resolves effective district based on caller role:
+   * - SUB_ADMIN role: strictly constrained to assigned user.district.
+   *   Fails closed (failClosed: true) if no district is assigned.
+   * - SUPER_ADMIN & OWNER roles: can query all or filter by client-specified filter.district.
+   */
+  public getEffectiveDistrict(
+    filter: AnalyticsFilterDto,
+    user?: RequestUser,
+  ): { district?: string; failClosed: boolean } {
+    if (user?.role === UserRole.SUB_ADMIN) {
+      if (!user.district || !user.district.trim()) {
+        return { failClosed: true };
+      }
+      return { district: user.district.trim(), failClosed: false };
+    }
+    if (filter.district && filter.district.trim()) {
+      return { district: filter.district.trim(), failClosed: false };
+    }
+    return { failClosed: false };
+  }
+
+  /**
    * 1. VIEW PLATFORM STATISTICS
    * Aggregates platform-wide metrics (bins, gateways, users, waste, alerts) with comparison trends.
    * Scoped to the caller when invoked by an OWNER.
    */
   async getPlatformStats(filterDto: AnalyticsFilterDto, user?: RequestUser) {
     const effectiveOwnerId = this.getEffectiveOwnerId(filterDto, user);
+    const { district: effectiveDistrict, failClosed } =
+      this.getEffectiveDistrict(filterDto, user);
     const { currentStart, currentEnd, prevStart, prevEnd } =
       this.resolveDateIntervals(filterDto);
+
+    if (failClosed) {
+      return {
+        period: {
+          startDate: currentStart.toISOString(),
+          endDate: currentEnd.toISOString(),
+          durationDays: Math.max(
+            1,
+            Math.round(
+              (currentEnd.getTime() - currentStart.getTime()) /
+                (1000 * 60 * 60 * 24),
+            ),
+          ),
+        },
+        smartBins: {
+          total: 0,
+          available: 0,
+          warning: 0,
+          full: 0,
+          offline: 0,
+          maintenance: 0,
+          avgFillLevelPct: 0,
+        },
+        gateways: {
+          total: 0,
+          online: 0,
+          offline: 0,
+          onlineRatePct: 0,
+          gatewayList: [],
+        },
+        users: {
+          totalOwners: 0,
+          activeOwners: 0,
+          totalCollectors: 0,
+          activeCollectors: 0,
+        },
+        wasteAndOperations: {
+          totalWasteKg: 0,
+          totalWasteTons: 0,
+          wasteTrendPct: 0,
+          collectionTrips: 0,
+          tripsTrendPct: 0,
+          overflowsPrevented: 0,
+          overflowsTrendPct: 0,
+          avgResponseTimeMins: 0,
+          responseDiffMins: 0,
+        },
+        alerts: {
+          total: 0,
+          resolved: 0,
+          active: 0,
+          critical: 0,
+          resolutionRatePct: 0,
+          avgResponseTimeMins: 0,
+        },
+      };
+    }
 
     // Query 1: SmartBins status distribution
     const binParams: (string | Date)[] = [];
     let binWhere = 'WHERE b.deleted_at IS NULL';
-    if (filterDto.district) {
-      binParams.push(`%${filterDto.district}%`);
-      binWhere += ` AND b.location_name ILIKE $${binParams.length}`;
+    if (effectiveDistrict) {
+      binParams.push(toCanonicalDistrictId(effectiveDistrict)!);
+      const dIdx = `$${binParams.length}`;
+      binWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
     }
     if (effectiveOwnerId) {
       binParams.push(effectiveOwnerId);
@@ -205,11 +290,11 @@ export class AnalyticsService {
     const binStatusQuery = `
       SELECT
         COUNT(b.id)::int AS total_bins,
-        COALESCE(SUM(CASE WHEN bs.status = 'available' OR (bs.status IS NULL AND bs.fill_level_pct < b.warning_threshold) THEN 1 ELSE 0 END), 0)::int AS available_count,
-        COALESCE(SUM(CASE WHEN bs.status = 'warning' OR (bs.fill_level_pct >= b.warning_threshold AND bs.fill_level_pct < b.critical_threshold) THEN 1 ELSE 0 END), 0)::int AS warning_count,
-        COALESCE(SUM(CASE WHEN bs.status = 'full' OR bs.fill_level_pct >= b.critical_threshold THEN 1 ELSE 0 END), 0)::int AS full_count,
-        COALESCE(SUM(CASE WHEN bs.status = 'offline' THEN 1 ELSE 0 END), 0)::int AS offline_count,
-        COALESCE(SUM(CASE WHEN bs.status = 'maintenance' THEN 1 ELSE 0 END), 0)::int AS maintenance_count,
+        COALESCE(SUM(CASE WHEN COALESCE(bs.status::text, CASE WHEN bs.fill_level_pct >= b.critical_threshold THEN 'full' WHEN bs.fill_level_pct >= b.warning_threshold THEN 'warning' ELSE 'available' END) = 'available' THEN 1 ELSE 0 END), 0)::int AS available_count,
+        COALESCE(SUM(CASE WHEN COALESCE(bs.status::text, CASE WHEN bs.fill_level_pct >= b.critical_threshold THEN 'full' WHEN bs.fill_level_pct >= b.warning_threshold THEN 'warning' ELSE 'available' END) = 'warning' THEN 1 ELSE 0 END), 0)::int AS warning_count,
+        COALESCE(SUM(CASE WHEN COALESCE(bs.status::text, CASE WHEN bs.fill_level_pct >= b.critical_threshold THEN 'full' WHEN bs.fill_level_pct >= b.warning_threshold THEN 'warning' ELSE 'available' END) = 'full' THEN 1 ELSE 0 END), 0)::int AS full_count,
+        COALESCE(SUM(CASE WHEN bs.status::text = 'offline' THEN 1 ELSE 0 END), 0)::int AS offline_count,
+        COALESCE(SUM(CASE WHEN bs.status::text = 'maintenance' THEN 1 ELSE 0 END), 0)::int AS maintenance_count,
         COALESCE(ROUND(AVG(bs.fill_level_pct)), 0)::int AS avg_fill_level
       FROM smart_bins b
       LEFT JOIN bin_statuses bs ON bs.bin_id = b.id
@@ -219,9 +304,12 @@ export class AnalyticsService {
     // Query 2: Gateways status summary
     const gwParams: (string | Date)[] = [];
     let gwWhere = 'WHERE g.deleted_at IS NULL';
-    if (filterDto.district) {
-      gwParams.push(`%${filterDto.district}%`);
-      gwWhere += ` AND g.location_name ILIKE $${gwParams.length}`;
+    if (failClosed) {
+      gwWhere += ' AND 1 = 0';
+    } else if (effectiveDistrict) {
+      gwParams.push(toCanonicalDistrictId(effectiveDistrict)!);
+      const dIdx = `$${gwParams.length}`;
+      gwWhere += ` AND LOWER(TRIM(g.district)) = ${dIdx}`;
     }
     if (effectiveOwnerId) {
       gwParams.push(effectiveOwnerId);
@@ -247,7 +335,9 @@ export class AnalyticsService {
         COALESCE(SUM(CASE WHEN u.role = 'collector' AND u.is_active = true THEN 1 ELSE 0 END), 0)::int AS active_collectors
       FROM users u
     `;
-    if (effectiveOwnerId) {
+    if (failClosed) {
+      userQuery += ' WHERE 1 = 0';
+    } else if (effectiveOwnerId) {
       userParams.push(effectiveOwnerId);
       userQuery = `
         SELECT
@@ -258,15 +348,21 @@ export class AnalyticsService {
         FROM users u
         WHERE u.id = $1 AND u.role = 'owner'
       `;
+    } else if (effectiveDistrict) {
+      userParams.push(toCanonicalDistrictId(effectiveDistrict)!);
+      userQuery += ' WHERE LOWER(TRIM(u.district)) = $1';
     }
 
     // Waste and Trips helper
     const buildWasteTripsQuery = (start: Date, end: Date) => {
       const p: (Date | string)[] = [start, end];
       let where = 'WHERE cl.collected_at BETWEEN $1 AND $2';
-      if (filterDto.district) {
-        p.push(`%${filterDto.district}%`);
-        where += ` AND b.location_name ILIKE $${p.length}`;
+      if (failClosed) {
+        where += ' AND 1 = 0';
+      } else if (effectiveDistrict) {
+        p.push(toCanonicalDistrictId(effectiveDistrict)!);
+        const dIdx = `$${p.length}`;
+        where += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
       }
       if (effectiveOwnerId) {
         p.push(effectiveOwnerId);
@@ -288,9 +384,12 @@ export class AnalyticsService {
     const buildAlertsQuery = (start: Date, end: Date) => {
       const p: (Date | string)[] = [start, end];
       let where = 'WHERE a.triggered_at BETWEEN $1 AND $2';
-      if (filterDto.district) {
-        p.push(`%${filterDto.district}%`);
-        where += ` AND b.location_name ILIKE $${p.length}`;
+      if (failClosed) {
+        where += ' AND 1 = 0';
+      } else if (effectiveDistrict) {
+        p.push(toCanonicalDistrictId(effectiveDistrict)!);
+        const dIdx = `$${p.length}`;
+        where += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
       }
       if (effectiveOwnerId) {
         p.push(effectiveOwnerId);
@@ -301,9 +400,9 @@ export class AnalyticsService {
           COUNT(a.id)::int AS total_alerts,
           COALESCE(SUM(CASE WHEN a.is_resolved = true THEN 1 ELSE 0 END), 0)::int AS resolved_alerts,
           COALESCE(SUM(CASE WHEN a.is_resolved = false THEN 1 ELSE 0 END), 0)::int AS active_alerts,
-          COALESCE(SUM(CASE WHEN a.severity IN ('high', 'critical') OR a.type = 'bin_warning' THEN 1 ELSE 0 END), 0)::int AS critical_alerts,
-          COALESCE(SUM(CASE WHEN a.is_resolved = true AND (a.severity IN ('medium', 'high', 'critical') OR a.type = 'bin_warning') THEN 1 ELSE 0 END), 0)::int AS overflows_prevented,
-          COALESCE(ROUND(AVG(CASE WHEN a.is_resolved = true AND a.resolved_at IS NOT NULL THEN EXTRACT(EPOCH FROM (a.resolved_at - a.triggered_at)) / 60 ELSE NULL END)), 0)::int AS avg_response_mins
+          COALESCE(SUM(CASE WHEN a.severity = 'critical' OR a.type = 'bin_full' THEN 1 ELSE 0 END), 0)::int AS critical_alerts,
+          COALESCE(SUM(CASE WHEN a.is_resolved = true AND a.type IN ('bin_warning', 'bin_full') THEN 1 ELSE 0 END), 0)::int AS overflows_prevented,
+          COALESCE(ROUND(AVG(CASE WHEN a.is_resolved = true AND a.resolved_at IS NOT NULL AND a.resolved_at >= a.triggered_at THEN EXTRACT(EPOCH FROM (a.resolved_at - a.triggered_at)) / 60 ELSE NULL END)), 0)::int AS avg_response_mins
         FROM alerts a
         LEFT JOIN smart_bins b ON b.id = a.bin_id
         ${where}
@@ -434,14 +533,64 @@ export class AnalyticsService {
    */
   async getDeviceUsage(filterDto: AnalyticsFilterDto, user?: RequestUser) {
     const effectiveOwnerId = this.getEffectiveOwnerId(filterDto, user);
+    const { district: effectiveDistrict, failClosed } =
+      this.getEffectiveDistrict(filterDto, user);
     const { currentStart, currentEnd } = this.resolveDateIntervals(filterDto);
+
+    if (failClosed) {
+      return {
+        smartBins: {
+          total: 0,
+          fillLevelDistribution: {
+            low_0_25: 0,
+            moderate_26_50: 0,
+            elevated_51_75: 0,
+            critical_76_100: 0,
+          },
+          batteryHealthDistribution: {
+            high_above_80: 0,
+            medium_20_to_80: 0,
+            low_below_20: 0,
+          },
+          statusDistribution: {
+            available: 0,
+            warning: 0,
+            full: 0,
+            offline: 0,
+            maintenance: 0,
+          },
+          topUtilizedBins: [],
+          binsList: [],
+        },
+        gateways: {
+          total: 0,
+          online: 0,
+          offline: 0,
+          onlineRatePct: 0,
+          avgBinsPerGateway: 0,
+          maxBinsConnected: 0,
+          gatewayList: [],
+        },
+        telemetryQuality: {
+          totalPackets: 0,
+          avgRssi: 0,
+          avgSnr: 0,
+        },
+        telemetry: {
+          totalReadings: 0,
+          avgRssi: 0,
+          avgSnr: 0,
+        },
+      };
+    }
 
     // Distribution
     const distParams: (string | Date)[] = [];
     let distWhere = 'WHERE b.deleted_at IS NULL';
-    if (filterDto.district) {
-      distParams.push(`%${filterDto.district}%`);
-      distWhere += ` AND b.location_name ILIKE $${distParams.length}`;
+    if (effectiveDistrict) {
+      distParams.push(toCanonicalDistrictId(effectiveDistrict)!);
+      const dIdx = `$${distParams.length}`;
+      distWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
     }
     if (effectiveOwnerId) {
       distParams.push(effectiveOwnerId);
@@ -471,9 +620,12 @@ export class AnalyticsService {
     // Top Bins
     const topBinsParams: (string | Date)[] = [currentStart, currentEnd];
     let topBinsWhere = 'WHERE b.deleted_at IS NULL';
-    if (filterDto.district) {
-      topBinsParams.push(`%${filterDto.district}%`);
-      topBinsWhere += ` AND b.location_name ILIKE $${topBinsParams.length}`;
+    if (failClosed) {
+      topBinsWhere += ' AND 1 = 0';
+    } else if (effectiveDistrict) {
+      topBinsParams.push(toCanonicalDistrictId(effectiveDistrict)!);
+      const dIdx = `$${topBinsParams.length}`;
+      topBinsWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
     }
     if (effectiveOwnerId) {
       topBinsParams.push(effectiveOwnerId);
@@ -504,9 +656,12 @@ export class AnalyticsService {
     const gwParams: (string | Date)[] = [];
     let gwWhere = 'WHERE g.deleted_at IS NULL';
     let binJoinCondition = 'ON b.gateway_id = g.id AND b.deleted_at IS NULL';
-    if (filterDto.district) {
-      gwParams.push(`%${filterDto.district}%`);
-      gwWhere += ` AND g.location_name ILIKE $${gwParams.length}`;
+    if (failClosed) {
+      gwWhere += ' AND 1 = 0';
+    } else if (effectiveDistrict) {
+      gwParams.push(toCanonicalDistrictId(effectiveDistrict)!);
+      const dIdx = `$${gwParams.length}`;
+      gwWhere += ` AND LOWER(TRIM(g.district)) = ${dIdx}`;
     }
     if (effectiveOwnerId) {
       gwParams.push(effectiveOwnerId);
@@ -536,9 +691,12 @@ export class AnalyticsService {
     // Telemetry
     const telemetryParams: (string | Date)[] = [currentStart, currentEnd];
     let telemWhere = 'WHERE sr.recorded_at BETWEEN $1 AND $2';
-    if (filterDto.district) {
-      telemetryParams.push(`%${filterDto.district}%`);
-      telemWhere += ` AND b.location_name ILIKE $${telemetryParams.length}`;
+    if (failClosed) {
+      telemWhere += ' AND 1 = 0';
+    } else if (effectiveDistrict) {
+      telemetryParams.push(toCanonicalDistrictId(effectiveDistrict)!);
+      const dIdx = `$${telemetryParams.length}`;
+      telemWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
     }
     if (effectiveOwnerId) {
       telemetryParams.push(effectiveOwnerId);
@@ -572,9 +730,8 @@ export class AnalyticsService {
         ),
       ]);
 
-    const dist = distributionRaw[0] || {};
-    const totalBins = Number(dist.total_bins || 0);
-    const telemetry = telemetryRaw[0] || {};
+    const dist = distributionRaw?.[0] || {};
+    const telemetry = telemetryRaw?.[0] || {};
 
     const totalGateways = gatewaysRaw.length;
     const onlineGateways = gatewaysRaw.filter((g) => g.is_online).length;
@@ -593,7 +750,7 @@ export class AnalyticsService {
 
     return {
       smartBins: {
-        total: totalBins,
+        total: Number(dist.total_bins || 0),
         fillLevelDistribution: {
           low_0_25: Number(dist.fill_0_25 || 0),
           moderate_26_50: Number(dist.fill_26_50 || 0),
@@ -645,6 +802,11 @@ export class AnalyticsService {
           activeBinsCount: Number(g.active_bins_count || 0),
         })),
       },
+      telemetryQuality: {
+        totalPackets: Number(telemetry.total_readings || 0),
+        avgRssi: Number(telemetry.avg_rssi || 0),
+        avgSnr: Number(telemetry.avg_snr || 0),
+      },
       telemetry: {
         totalReadings: Number(telemetry.total_readings || 0),
         avgRssi: Number(telemetry.avg_rssi || 0),
@@ -660,20 +822,40 @@ export class AnalyticsService {
    */
   async getOwnerAnalytics(filterDto: AnalyticsFilterDto, user?: RequestUser) {
     const effectiveOwnerId = this.getEffectiveOwnerId(filterDto, user);
+    const { district: effectiveDistrict, failClosed } =
+      this.getEffectiveDistrict(filterDto, user);
     const { currentStart, currentEnd } = this.resolveDateIntervals(filterDto);
+
+    if (failClosed) {
+      return {
+        summary: {
+          totalOwners: 0,
+          activeOwners: 0,
+          inactiveOwners: 0,
+          totalBinsManaged: 0,
+          avgBinsPerOwner: 0,
+          totalWasteCollectedKg: 0,
+          totalWasteCollectedTons: 0,
+          avgWastePerOwnerTons: 0,
+        },
+        owners: [],
+      };
+    }
 
     const params: (Date | string)[] = [currentStart, currentEnd];
     let where = "WHERE u.role = 'owner'";
 
+    if (failClosed) {
+      where += ' AND 1 = 0';
+    } else if (effectiveDistrict) {
+      params.push(toCanonicalDistrictId(effectiveDistrict)!);
+      const dIdx = `$${params.length}`;
+      where += ` AND (LOWER(TRIM(u.district)) = ${dIdx} OR LOWER(TRIM(ba.district)) = ${dIdx})`;
+    }
+
     if (effectiveOwnerId) {
       params.push(effectiveOwnerId);
       where += ` AND u.id = $${params.length}`;
-    }
-
-    if (filterDto.district) {
-      params.push(`%${filterDto.district}%`);
-      const dIdx = `$${params.length}`;
-      where += ` AND (u.location ILIKE ${dIdx} OR ba.location_name ILIKE ${dIdx})`;
     }
 
     const ownerAnalyticsQuery = `
@@ -681,6 +863,7 @@ export class AnalyticsService {
         SELECT
           b.id AS bin_id,
           b.owner_id,
+          b.district,
           b.location_name,
           bs.status,
           bs.fill_level_pct,
@@ -721,7 +904,7 @@ export class AnalyticsService {
         COUNT(ba.bin_id)::int AS total_bins,
         COALESCE(SUM(CASE WHEN ba.bin_id IS NOT NULL AND ba.status != 'offline' AND ba.status != 'maintenance' THEN 1 ELSE 0 END), 0)::int AS online_bins,
         COALESCE(SUM(CASE WHEN ba.status = 'offline' THEN 1 ELSE 0 END), 0)::int AS offline_bins,
-        COALESCE(SUM(CASE WHEN ba.status IN ('warning', 'full') OR ba.fill_level_pct >= 80 THEN 1 ELSE 0 END), 0)::int AS alerting_bins,
+        COALESCE(SUM(CASE WHEN ba.bin_id IS NOT NULL AND (ba.status IN ('warning', 'full') OR ba.fill_level_pct >= 80) THEN 1 ELSE 0 END), 0)::int AS alerting_bins,
         COALESCE(ROUND(AVG(ba.fill_level_pct)), 0)::int AS avg_fill_level,
         COALESCE(SUM(ba.total_pickups), 0)::int AS total_pickups,
         COALESCE(SUM(ba.total_waste_kg), 0)::numeric(10,1) AS total_waste_kg,
@@ -804,8 +987,53 @@ export class AnalyticsService {
     user?: RequestUser,
   ) {
     const effectiveOwnerId = this.getEffectiveOwnerId(filterDto, user);
+    const { district: effectiveDistrict, failClosed } =
+      this.getEffectiveDistrict(filterDto, user);
     const { currentStart, currentEnd, prevStart, prevEnd } =
       this.resolveDateIntervals(filterDto);
+
+    if (failClosed) {
+      return {
+        overflowPrevention: {
+          overflowsPrevented: 0,
+          totalOverflowAlerts: 0,
+          trendPct: 0,
+          overflowsTrendPct: 0,
+          efficiencyRatePct: 0,
+        },
+        responseTime: {
+          avgResponseTimeMins: 0,
+          prevResponseTimeMins: 0,
+          diffMins: 0,
+          status: 'Faster than previous period',
+        },
+        alertResolution: {
+          totalAlerts: 0,
+          resolvedAlerts: 0,
+          resolutionRatePct: 0,
+          bySeverity: {
+            critical: { total: 0, resolved: 0 },
+            high: { total: 0, resolved: 0 },
+            medium: { total: 0, resolved: 0 },
+            low: { total: 0, resolved: 0 },
+          },
+        },
+        collectionEfficiency: {
+          totalCollections: 0,
+          avgFillBeforePct: 0,
+          optimalPickups: 0,
+          standardPickups: 0,
+          prematurePickups: 0,
+          efficiencyRatePct: 0,
+        },
+        telemetryQuality: {
+          totalPackets: 0,
+          avgRssi: 0,
+          avgSnr: 0,
+          signalQuality: 'Weak',
+        },
+      };
+    }
 
     const buildPerformanceQueries = (start: Date, end: Date) => {
       const p: (Date | string)[] = [start, end];
@@ -813,12 +1041,16 @@ export class AnalyticsService {
       let collWhere = 'WHERE cl.collected_at BETWEEN $1 AND $2';
       let srWhere = 'WHERE sr.recorded_at BETWEEN $1 AND $2';
 
-      if (filterDto.district) {
-        p.push(`%${filterDto.district}%`);
+      if (failClosed) {
+        alertWhere += ' AND 1 = 0';
+        collWhere += ' AND 1 = 0';
+        srWhere += ' AND 1 = 0';
+      } else if (effectiveDistrict) {
+        p.push(toCanonicalDistrictId(effectiveDistrict)!);
         const dIdx = `$${p.length}`;
-        alertWhere += ` AND b.location_name ILIKE ${dIdx}`;
-        collWhere += ` AND b.location_name ILIKE ${dIdx}`;
-        srWhere += ` AND b.location_name ILIKE ${dIdx}`;
+        alertWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
+        collWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
+        srWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
       }
       if (effectiveOwnerId) {
         p.push(effectiveOwnerId);
@@ -832,8 +1064,9 @@ export class AnalyticsService {
         SELECT
           COUNT(a.id)::int AS total_alerts,
           COALESCE(SUM(CASE WHEN a.is_resolved = true THEN 1 ELSE 0 END), 0)::int AS resolved_alerts,
-          COALESCE(SUM(CASE WHEN a.is_resolved = true AND (a.severity IN ('medium', 'high', 'critical') OR a.type = 'bin_warning') THEN 1 ELSE 0 END), 0)::int AS overflows_prevented,
-          COALESCE(ROUND(AVG(CASE WHEN a.is_resolved = true AND a.resolved_at IS NOT NULL THEN EXTRACT(EPOCH FROM (a.resolved_at - a.triggered_at)) / 60 ELSE NULL END)), 0)::int AS avg_response_mins,
+          COALESCE(SUM(CASE WHEN a.type IN ('bin_warning', 'bin_full') THEN 1 ELSE 0 END), 0)::int AS total_overflow_alerts,
+          COALESCE(SUM(CASE WHEN a.is_resolved = true AND a.type IN ('bin_warning', 'bin_full') THEN 1 ELSE 0 END), 0)::int AS overflows_prevented,
+          COALESCE(ROUND(AVG(CASE WHEN a.is_resolved = true AND a.resolved_at IS NOT NULL AND a.resolved_at >= a.triggered_at THEN EXTRACT(EPOCH FROM (a.resolved_at - a.triggered_at)) / 60 ELSE NULL END)), 0)::int AS avg_response_mins,
           COALESCE(SUM(CASE WHEN a.severity = 'critical' THEN 1 ELSE 0 END), 0)::int AS critical_total,
           COALESCE(SUM(CASE WHEN a.severity = 'critical' AND a.is_resolved = true THEN 1 ELSE 0 END), 0)::int AS critical_resolved,
           COALESCE(SUM(CASE WHEN a.severity = 'high' THEN 1 ELSE 0 END), 0)::int AS high_total,
@@ -847,21 +1080,19 @@ export class AnalyticsService {
         ${alertWhere}
       `;
 
-      const collectionEfficiencyQuery = `
+      const performanceCollectionQuery = `
         SELECT
           COUNT(cl.id)::int AS total_collections,
           COALESCE(ROUND(AVG(cl.fill_level_before)), 0)::int AS avg_fill_before,
-          COALESCE(SUM(CASE WHEN cl.fill_level_before >= 80 THEN 1 ELSE 0 END), 0)::int AS optimal_collections,
-          COALESCE(SUM(CASE WHEN cl.fill_level_before >= 60 AND cl.fill_level_before < 80 THEN 1 ELSE 0 END), 0)::int AS standard_collections,
-          COALESCE(SUM(CASE WHEN cl.fill_level_before < 60 THEN 1 ELSE 0 END), 0)::int AS premature_collections
+          COALESCE(SUM(CASE WHEN cl.fill_level_before >= 75 THEN 1 ELSE 0 END), 0)::int AS optimal_collections
         FROM collection_logs cl
         LEFT JOIN smart_bins b ON b.id = cl.bin_id
         ${collWhere}
       `;
 
-      const telemetryQualityQuery = `
+      const performanceTelemetryQuery = `
         SELECT
-          COUNT(sr.id)::int AS total_packets,
+          COUNT(sr.id)::int AS total_readings,
           COALESCE(ROUND(AVG(sr.rssi)), 0)::int AS avg_rssi,
           COALESCE(ROUND(AVG(sr.snr), 1), 0)::numeric(5,1) AS avg_snr
         FROM sensor_readings sr
@@ -870,9 +1101,9 @@ export class AnalyticsService {
       `;
 
       return {
-        performanceAlertsQuery,
-        collectionEfficiencyQuery,
-        telemetryQualityQuery,
+        alertsQuery: performanceAlertsQuery,
+        collectionQuery: performanceCollectionQuery,
+        telemetryQuery: performanceTelemetryQuery,
         p,
       };
     };
@@ -880,34 +1111,38 @@ export class AnalyticsService {
     const curr = buildPerformanceQueries(currentStart, currentEnd);
     const prev = buildPerformanceQueries(prevStart, prevEnd);
 
-    const [currAlertsRaw, prevAlertsRaw, currCollRaw, , telemetryRaw] =
+    const [currAlerts, prevAlerts, currColl, _prevColl, currTelem, _prevTelem] =
       await Promise.all([
         this.dataSource.query<RawPerformanceAlertsResult[]>(
-          curr.performanceAlertsQuery,
+          curr.alertsQuery,
           curr.p,
         ),
         this.dataSource.query<RawPerformanceAlertsResult[]>(
-          prev.performanceAlertsQuery,
+          prev.alertsQuery,
           prev.p,
         ),
         this.dataSource.query<RawCollectionEfficiencyResult[]>(
-          curr.collectionEfficiencyQuery,
+          curr.collectionQuery,
           curr.p,
         ),
         this.dataSource.query<RawCollectionEfficiencyResult[]>(
-          prev.collectionEfficiencyQuery,
+          prev.collectionQuery,
           prev.p,
         ),
         this.dataSource.query<RawTelemetryStatsResult[]>(
-          curr.telemetryQualityQuery,
+          curr.telemetryQuery,
           curr.p,
+        ),
+        this.dataSource.query<RawTelemetryStatsResult[]>(
+          prev.telemetryQuery,
+          prev.p,
         ),
       ]);
 
-    const currA = currAlertsRaw[0] || {};
-    const prevA = prevAlertsRaw[0] || {};
-    const currC = currCollRaw[0] || {};
-    const telem = telemetryRaw[0] || {};
+    const currA = currAlerts[0] || {};
+    const prevA = prevAlerts[0] || {};
+    const currC = currColl[0] || {};
+    const telem = currTelem[0] || {};
 
     const totalAlerts = Number(currA.total_alerts || 0);
     const resolvedAlerts = Number(currA.resolved_alerts || 0);
@@ -916,12 +1151,17 @@ export class AnalyticsService {
         ? Number(((resolvedAlerts / totalAlerts) * 100).toFixed(1))
         : 100;
 
+    const totalOverflowAlerts = Number(currA.total_overflow_alerts || 0);
     const overflowsPrevented = Number(currA.overflows_prevented || 0);
     const prevOverflows = Number(prevA.overflows_prevented || 0);
     const overflowTrend = this.calculatePercentageChange(
       overflowsPrevented,
       prevOverflows,
     );
+    const overflowEfficiencyRate =
+      totalOverflowAlerts > 0
+        ? Number(((overflowsPrevented / totalOverflowAlerts) * 100).toFixed(1))
+        : 100;
 
     const avgResponseTimeMins = Number(currA.avg_response_mins || 0);
     const prevResponseTimeMins = Number(prevA.avg_response_mins || 0);
@@ -938,11 +1178,10 @@ export class AnalyticsService {
     return {
       overflowPrevention: {
         overflowsPrevented,
+        totalOverflowAlerts,
+        trendPct: overflowTrend,
         overflowsTrendPct: overflowTrend,
-        efficiencyRatePct:
-          totalAlerts > 0
-            ? Number(((overflowsPrevented / totalAlerts) * 100).toFixed(1))
-            : 100,
+        efficiencyRatePct: overflowEfficiencyRate,
       },
       responseTime: {
         avgResponseTimeMins,
@@ -985,7 +1224,7 @@ export class AnalyticsService {
         efficiencyRatePct: collectionEfficiencyPct,
       },
       telemetryQuality: {
-        totalPackets: Number(telem.total_packets || 0),
+        totalPackets: Number(telem.total_readings || telem.total_packets || 0),
         avgRssi: Number(telem.avg_rssi || 0),
         avgSnr: Number(telem.avg_snr || 0),
         signalQuality:
@@ -1004,25 +1243,63 @@ export class AnalyticsService {
    */
   async getKpiSummary(filterDto: AnalyticsFilterDto, user?: RequestUser) {
     const effectiveOwnerId = this.getEffectiveOwnerId(filterDto, user);
+    const { district: effectiveDistrict, failClosed } =
+      this.getEffectiveDistrict(filterDto, user);
     const { currentStart, currentEnd, prevStart, prevEnd } =
       this.resolveDateIntervals(filterDto);
+
+    if (failClosed) {
+      return {
+        wasteCollected: '0 Tons',
+        wasteTrend: '0% vs last period',
+        collectionsDone: 0,
+        collectionsTrend: '0% vs last period',
+        overflowPrevented: 0,
+        overflowTrend: '0% vs last period',
+        avgPickupTime: '0 mins',
+        pickupTrend: '0 mins vs last period',
+        totalWasteCollected: {
+          value: '0 Tons',
+          raw: 0,
+          trendPct: 0,
+        },
+        collectionTrips: {
+          value: 0,
+          trendPct: 0,
+        },
+        overflowsPrevented: {
+          value: 0,
+          trendPct: 0,
+        },
+        avgResponseTime: {
+          value: '0 mins',
+          rawMins: 0,
+          diffMins: 0,
+        },
+      };
+    }
 
     const buildKpiQueries = (start: Date, end: Date) => {
       const p: (Date | string)[] = [start, end];
       let wasteWhere = 'WHERE cl.collected_at BETWEEN $1 AND $2';
       let tripsWhere = 'WHERE cl.collected_at BETWEEN $1 AND $2';
       let alertsWhere =
-        "WHERE a.is_resolved = true AND (a.type = 'bin_warning' OR a.severity IN ('medium', 'high', 'critical')) AND a.triggered_at BETWEEN $1 AND $2";
+        "WHERE a.is_resolved = true AND a.type IN ('bin_warning', 'bin_full') AND a.triggered_at BETWEEN $1 AND $2";
       let responseWhere =
-        'WHERE a.is_resolved = true AND a.resolved_at IS NOT NULL AND a.triggered_at BETWEEN $1 AND $2';
+        'WHERE a.is_resolved = true AND a.resolved_at IS NOT NULL AND a.resolved_at >= a.triggered_at AND a.triggered_at BETWEEN $1 AND $2';
 
-      if (filterDto.district) {
-        p.push(`%${filterDto.district}%`);
+      if (failClosed) {
+        wasteWhere += ' AND 1 = 0';
+        tripsWhere += ' AND 1 = 0';
+        alertsWhere += ' AND 1 = 0';
+        responseWhere += ' AND 1 = 0';
+      } else if (effectiveDistrict) {
+        p.push(toCanonicalDistrictId(effectiveDistrict)!);
         const dIdx = `$${p.length}`;
-        wasteWhere += ` AND b.location_name ILIKE ${dIdx}`;
-        tripsWhere += ` AND b.location_name ILIKE ${dIdx}`;
-        alertsWhere += ` AND b.location_name ILIKE ${dIdx}`;
-        responseWhere += ` AND b.location_name ILIKE ${dIdx}`;
+        wasteWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
+        tripsWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
+        alertsWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
+        responseWhere += ` AND LOWER(TRIM(b.district)) = ${dIdx}`;
       }
 
       if (effectiveOwnerId) {
@@ -1125,7 +1402,7 @@ export class AnalyticsService {
       collectionsDone: totalTrips,
       collectionsTrend: `${tripsTrend >= 0 ? '+' : ''}${tripsTrend}% vs last period`,
       overflowPrevented: overflowsPrevented,
-      overflowTrend: `${overflowTrend >= 0 ? '+' : ''}${overflowTrend}% efficiency`,
+      overflowTrend: `${overflowTrend >= 0 ? '+' : ''}${overflowTrend}% vs last period`,
       avgPickupTime: `${avgResponseTime} mins`,
       pickupTrend: `${responseDiff <= 0 ? '' : '+'}${responseDiff} mins vs last period`,
       totalWasteCollected: {
@@ -1155,17 +1432,26 @@ export class AnalyticsService {
    */
   async getWeeklyTrends(filterDto: AnalyticsFilterDto, user?: RequestUser) {
     const effectiveOwnerId = this.getEffectiveOwnerId(filterDto, user);
+    const { district: effectiveDistrict, failClosed } =
+      this.getEffectiveDistrict(filterDto, user);
     const { currentStart, currentEnd } = this.resolveDateIntervals(filterDto);
+
+    if (failClosed) {
+      return [];
+    }
 
     const params: (Date | string)[] = [currentStart, currentEnd];
     let srWhere = '';
     let clWhere = '';
 
-    if (filterDto.district) {
-      params.push(`%${filterDto.district}%`);
+    if (failClosed) {
+      srWhere += ' AND 1 = 0';
+      clWhere += ' AND 1 = 0';
+    } else if (effectiveDistrict) {
+      params.push(toCanonicalDistrictId(effectiveDistrict)!);
       const dIdx = `$${params.length}`;
-      srWhere += ` AND b_sr.location_name ILIKE ${dIdx}`;
-      clWhere += ` AND b_cl.location_name ILIKE ${dIdx}`;
+      srWhere += ` AND LOWER(TRIM(b_sr.district)) = ${dIdx}`;
+      clWhere += ` AND LOWER(TRIM(b_cl.district)) = ${dIdx}`;
     }
 
     if (effectiveOwnerId) {
@@ -1178,22 +1464,27 @@ export class AnalyticsService {
     const trendsQuery = `
       SELECT 
         TO_CHAR(d.day, 'YYYY-MM-DD') AS day_date,
-        COALESCE(ROUND(AVG(sr.fill_level_pct)), 0)::int AS avg_fill,
-        COALESCE(COUNT(DISTINCT cl.id), 0)::int AS pickup_count
+        COALESCE(sr.avg_fill, 0)::int AS avg_fill,
+        COALESCE(cl.pickup_count, 0)::int AS pickup_count
       FROM generate_series($1::timestamptz, $2::timestamptz, '1 day'::interval) d(day)
       LEFT JOIN (
-        SELECT sr_inner.fill_level_pct, sr_inner.recorded_at
+        SELECT 
+          DATE_TRUNC('day', sr_inner.recorded_at AT TIME ZONE 'UTC') AS day_ts,
+          ROUND(AVG(sr_inner.fill_level_pct))::int AS avg_fill
         FROM sensor_readings sr_inner
         LEFT JOIN smart_bins b_sr ON b_sr.id = sr_inner.bin_id
-        WHERE 1=1 ${srWhere}
-      ) sr ON DATE_TRUNC('day', sr.recorded_at AT TIME ZONE 'UTC') = DATE_TRUNC('day', d.day)
+        WHERE sr_inner.recorded_at BETWEEN $1 AND $2 ${srWhere}
+        GROUP BY 1
+      ) sr ON sr.day_ts = DATE_TRUNC('day', d.day)
       LEFT JOIN (
-        SELECT cl_inner.id, cl_inner.collected_at
+        SELECT 
+          DATE_TRUNC('day', cl_inner.collected_at AT TIME ZONE 'UTC') AS day_ts,
+          COUNT(cl_inner.id)::int AS pickup_count
         FROM collection_logs cl_inner
         LEFT JOIN smart_bins b_cl ON b_cl.id = cl_inner.bin_id
-        WHERE 1=1 ${clWhere}
-      ) cl ON DATE_TRUNC('day', cl.collected_at AT TIME ZONE 'UTC') = DATE_TRUNC('day', d.day)
-      GROUP BY day_date
+        WHERE cl_inner.collected_at BETWEEN $1 AND $2 ${clWhere}
+        GROUP BY 1
+      ) cl ON cl.day_ts = DATE_TRUNC('day', d.day)
       ORDER BY day_date ASC
     `;
 
@@ -1204,7 +1495,7 @@ export class AnalyticsService {
 
     const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-    return rawTrends.map((row) => {
+    return (rawTrends || []).map((row) => {
       const dateObj = new Date(row.day_date);
       const dayName = isNaN(dateObj.getTime())
         ? 'Day'
@@ -1229,14 +1520,22 @@ export class AnalyticsService {
     user?: RequestUser,
   ) {
     const effectiveOwnerId = this.getEffectiveOwnerId(filterDto, user);
+    const { district: effectiveDistrict, failClosed } =
+      this.getEffectiveDistrict(filterDto, user);
     const { currentStart, currentEnd } = this.resolveDateIntervals(filterDto);
+
+    if (failClosed) {
+      return [];
+    }
 
     const params: (Date | string)[] = [currentStart, currentEnd];
     let where = 'WHERE b.deleted_at IS NULL';
 
-    if (filterDto.district) {
-      params.push(`%${filterDto.district}%`);
-      where += ` AND b.location_name ILIKE $${params.length}`;
+    if (failClosed) {
+      where += ' AND 1 = 0';
+    } else if (effectiveDistrict) {
+      params.push(toCanonicalDistrictId(effectiveDistrict)!);
+      where += ` AND LOWER(TRIM(b.district)) = $${params.length}`;
     }
 
     if (effectiveOwnerId) {
@@ -1244,9 +1543,11 @@ export class AnalyticsService {
       where += ` AND b.owner_id = $${params.length}`;
     }
 
+    const districtExpr = `COALESCE(NULLIF(TRIM(b.district), ''), 'Unassigned')`;
+
     const districtQuery = `
       SELECT 
-        COALESCE(NULLIF(TRIM(b.location_name), ''), 'Central Sector, Phnom Penh') AS district,
+        ${districtExpr} AS district,
         COUNT(b.id)::int AS total_bins,
         COALESCE(ROUND(AVG(bs.fill_level_pct)), 0)::int AS avg_fill_level,
         COALESCE(SUM(cl_agg.pickup_count), 0)::int AS total_pickups
@@ -1259,7 +1560,7 @@ export class AnalyticsService {
         GROUP BY bin_id
       ) cl_agg ON cl_agg.bin_id = b.id
       ${where}
-      GROUP BY district
+      GROUP BY ${districtExpr}
       ORDER BY total_bins DESC, avg_fill_level DESC
     `;
 
@@ -1305,6 +1606,10 @@ export class AnalyticsService {
     format: ExportFormat = ExportFormat.CSV,
     user?: RequestUser,
   ): Promise<{ stream: Readable; filename: string; contentType: string }> {
+    const { district: effectiveDistrict } = this.getEffectiveDistrict(
+      filterDto,
+      user,
+    );
     const [
       platformStats,
       deviceUsage,
@@ -1323,6 +1628,12 @@ export class AnalyticsService {
 
     const timestamp = new Date().toISOString().split('T')[0];
 
+    const districtDisplay = effectiveDistrict
+      ? user?.role === UserRole.SUB_ADMIN
+        ? `${effectiveDistrict} (Enforced)`
+        : effectiveDistrict
+      : filterDto.district || 'All Districts';
+
     if (format === ExportFormat.PDF) {
       const pdfSummary = `
 ================================================================================
@@ -1330,7 +1641,7 @@ export class AnalyticsService {
 ================================================================================
 Generated At : ${new Date().toUTCString()}
 Time Range   : ${filterDto.range || '7d'} (${platformStats.period.startDate} to ${platformStats.period.endDate})
-District     : ${filterDto.district || 'All Districts'}
+District     : ${districtDisplay}
 
 --------------------------------------------------------------------------------
 1. EXECUTIVE PLATFORM SUMMARY
@@ -1387,7 +1698,7 @@ ${districts.map((d) => `  - ${d.district}: ${d.totalBins} Bins | Fill: ${d.avgFi
     csv.push(
       `Time Window,${filterDto.range || '7d'} (${platformStats.period.startDate} to ${platformStats.period.endDate})`,
     );
-    csv.push(`District Filter,${filterDto.district || 'All'}`);
+    csv.push(`District Filter,${districtDisplay}`);
     csv.push('');
 
     // Section 1: Executive KPI Summary
@@ -1518,17 +1829,30 @@ ${districts.map((d) => `  - ${d.district}: ${d.totalBins} Bins | Fill: ${d.avgFi
    * Resolves the date boundary for comparison based on presets or custom start/end dates
    */
   public resolveDateIntervals(filter: AnalyticsFilterDto): DateIntervals {
-    const currentEnd = filter.endDate ? new Date(filter.endDate) : new Date();
-    if (isNaN(currentEnd.getTime())) {
-      throw new BadRequestException('Invalid endDate provided');
+    let currentEnd: Date;
+    if (filter.endDate) {
+      const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(filter.endDate.trim());
+      currentEnd = new Date(filter.endDate);
+      if (isNaN(currentEnd.getTime())) {
+        throw new BadRequestException('Invalid endDate provided');
+      }
+      if (isDateOnly) {
+        currentEnd.setUTCHours(23, 59, 59, 999);
+      }
+    } else {
+      currentEnd = new Date();
     }
 
     let durationDays = 7;
 
     if (filter.startDate) {
+      const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(filter.startDate.trim());
       const customStart = new Date(filter.startDate);
       if (isNaN(customStart.getTime())) {
         throw new BadRequestException('Invalid startDate provided');
+      }
+      if (isDateOnly) {
+        customStart.setUTCHours(0, 0, 0, 0);
       }
       if (customStart > currentEnd) {
         throw new BadRequestException('startDate cannot be after endDate');
@@ -1537,7 +1861,9 @@ ${districts.map((d) => `  - ${d.district}: ${d.totalBins} Bins | Fill: ${d.avgFi
       durationDays = Math.max(1, Math.ceil(durationMs / (1000 * 60 * 60 * 24)));
 
       const prevEnd = new Date(customStart.getTime());
-      const prevStart = new Date(prevEnd.getTime() - durationMs);
+      const prevStart = new Date(
+        prevEnd.getTime() - Math.max(durationMs, 24 * 60 * 60 * 1000),
+      );
       return {
         currentStart: customStart,
         currentEnd,

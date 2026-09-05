@@ -28,4 +28,11 @@ export class QueryBinsDto {
       'status must be one of: available, warning, full, offline, maintenance',
   })
   status?: BinStatusEnum;
+
+  @ApiPropertyOptional({
+    description: 'Filter by district',
+  })
+  @IsOptional()
+  @IsString()
+  district?: string;
 }

@@ -57,6 +57,7 @@ describe('JwtStrategy', () => {
         userId: 'user-uuid-1',
         email: 'user@example.com',
         role: UserRole.SUPER_ADMIN,
+        district: null,
       });
       expect(userService.findOne).toHaveBeenCalledWith('user-uuid-1');
     });

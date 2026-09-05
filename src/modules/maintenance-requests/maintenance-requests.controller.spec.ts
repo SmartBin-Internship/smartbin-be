@@ -3,6 +3,7 @@ import { MaintenanceRequestsController } from './maintenance-requests.controller
 import { MaintenanceRequestsService } from './maintenance-requests.service';
 import { CreateMaintenanceRequestDto } from './dto/create-maintenance-request.dto';
 import { MaintenanceIssueType } from './entities/maintenance-request.entity';
+import { UserRole } from '../../common/enums/role.enum';
 
 describe('MaintenanceRequestsController', () => {
   let controller: MaintenanceRequestsController;
@@ -49,7 +50,7 @@ describe('MaintenanceRequestsController', () => {
 
   it('findAll() should delegate to service', async () => {
     service.findAll.mockResolvedValue([]);
-    const user = { userId: 'u1', role: 'owner' };
+    const user = { userId: 'u1', role: UserRole.OWNER };
     const query = {};
     const res = await controller.findAll(query, user);
     expect(service.findAll).toHaveBeenCalledWith(query, user);
@@ -58,7 +59,7 @@ describe('MaintenanceRequestsController', () => {
 
   it('findOne() should delegate to service', async () => {
     service.findOne.mockResolvedValue({ id: 'r1' } as any);
-    const user = { userId: 'u1', role: 'owner' };
+    const user = { userId: 'u1', role: UserRole.OWNER };
     const res = await controller.findOne('r1', user);
     expect(service.findOne).toHaveBeenCalledWith('r1', user);
     expect(res).toEqual({ id: 'r1' });
@@ -66,9 +67,10 @@ describe('MaintenanceRequestsController', () => {
 
   it('update() should delegate to service', async () => {
     const dto = { description: 'Updated' };
+    const user = { userId: 'u1', role: UserRole.SUPER_ADMIN };
     service.update.mockResolvedValue({ id: 'r1', ...dto } as any);
-    const res = await controller.update('r1', dto);
-    expect(service.update).toHaveBeenCalledWith('r1', dto);
+    const res = await controller.update('r1', dto, user);
+    expect(service.update).toHaveBeenCalledWith('r1', dto, user);
     expect(res).toHaveProperty('id', 'r1');
   });
 });

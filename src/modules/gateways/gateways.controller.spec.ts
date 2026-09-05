@@ -77,15 +77,15 @@ describe('GatewaysController', () => {
       eui: 'EUI1',
     };
     service.create.mockResolvedValue({ id: 'gw-1', ...dto } as any);
-    const res = await controller.create(dto);
-    expect(service.create).toHaveBeenCalledWith(dto);
+    const res = await controller.create(dto, mockUser);
+    expect(service.create).toHaveBeenCalledWith(dto, mockUser);
     expect(res).toHaveProperty('id', 'gw-1');
   });
 
   it('getStats() should delegate to service', async () => {
     service.getStats.mockResolvedValue({ total: 5 } as any);
     const res = await controller.getStats(mockUser);
-    expect(service.getStats).toHaveBeenCalledWith(mockUser);
+    expect(service.getStats).toHaveBeenCalledWith(mockUser, undefined);
     expect(res).toEqual({ total: 5 });
   });
 
@@ -107,29 +107,33 @@ describe('GatewaysController', () => {
   it('update() should delegate to service', async () => {
     const dto = { name: 'GW Updated' };
     service.update.mockResolvedValue({ id: 'gw-1', ...dto } as any);
-    const res = await controller.update('gw-1', dto);
-    expect(service.update).toHaveBeenCalledWith('gw-1', dto);
+    const res = await controller.update('gw-1', dto, mockUser);
+    expect(service.update).toHaveBeenCalledWith('gw-1', dto, mockUser);
     expect(res).toHaveProperty('name', 'GW Updated');
   });
 
   it('remove() should delegate to service', async () => {
     service.remove.mockResolvedValue(undefined as any);
-    await controller.remove('gw-1');
-    expect(service.remove).toHaveBeenCalledWith('gw-1');
+    await controller.remove('gw-1', mockUser);
+    expect(service.remove).toHaveBeenCalledWith('gw-1', mockUser);
   });
 
   it('assignBins() should delegate to service', async () => {
     const dto = { binIds: ['bin-1'] };
     service.assignBins.mockResolvedValue({ id: 'gw-1' } as any);
-    const res = await controller.assignBins('gw-1', dto);
-    expect(service.assignBins).toHaveBeenCalledWith('gw-1', dto.binIds);
+    const res = await controller.assignBins('gw-1', dto, mockUser);
+    expect(service.assignBins).toHaveBeenCalledWith(
+      'gw-1',
+      dto.binIds,
+      mockUser,
+    );
     expect(res).toEqual({ id: 'gw-1' });
   });
 
   it('unassignBin() should delegate to service', async () => {
     service.unassignBin.mockResolvedValue({ id: 'gw-1' } as any);
-    const res = await controller.unassignBin('gw-1', 'bin-1');
-    expect(service.unassignBin).toHaveBeenCalledWith('gw-1', 'bin-1');
+    const res = await controller.unassignBin('gw-1', 'bin-1', mockUser);
+    expect(service.unassignBin).toHaveBeenCalledWith('gw-1', 'bin-1', mockUser);
     expect(res).toEqual({ id: 'gw-1' });
   });
 
@@ -164,8 +168,12 @@ describe('GatewaysController', () => {
       id: 'gw-1',
       isOnline: true,
     } as any);
-    const res = await controller.updateStatus('gw-1', { isOnline: true });
-    expect(service.updateStatus).toHaveBeenCalledWith('gw-1', true);
+    const res = await controller.updateStatus(
+      'gw-1',
+      { isOnline: true },
+      mockUser,
+    );
+    expect(service.updateStatus).toHaveBeenCalledWith('gw-1', true, mockUser);
     expect(res).toHaveProperty('isOnline', true);
   });
 });

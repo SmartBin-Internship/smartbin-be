@@ -5,6 +5,7 @@ import {
   BadRequestException,
   NotFoundException,
   ConflictException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { BinsService } from './bins.service';
 import { SmartBin } from './entities/bin.entity';
@@ -43,6 +44,8 @@ describe('BinsService', () => {
   const mockDataSource = {
     transaction: jest.fn().mockImplementation(async (cb: any) => {
       const entityManager = {
+        insert: jest.fn().mockResolvedValue({}),
+        findOne: jest.fn().mockResolvedValue(null),
         create: jest.fn((entity: any, dto: any) => dto),
 
         save: jest.fn(async (entity: any) => {
@@ -51,6 +54,13 @@ describe('BinsService', () => {
           }
 
           return { id: 'status-uuid-1', ...entity };
+        }),
+        createQueryBuilder: jest.fn().mockReturnValue({
+          select: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          andWhere: jest.fn().mockReturnThis(),
+          getMany: jest.fn().mockResolvedValue([]),
+          getOne: jest.fn().mockResolvedValue(null),
         }),
       };
 
@@ -248,9 +258,26 @@ describe('BinsService', () => {
         { statusFilter: BinStatusEnum.FULL },
       );
     });
+
+    it('should filter by district when district filter is provided', async () => {
+      mockBinQueryBuilder.getMany.mockResolvedValue([]);
+
+      await service.findAllForUser(adminUser, { district: 'Chamkar Mon' });
+
+      expect(mockBinQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...filterDist)',
+        { filterDist: ['chamkar mon'] },
+      );
+    });
   });
 
   describe('getStatsForUser', () => {
+    const adminUser = {
+      userId: 'admin-1',
+      email: 'admin@example.com',
+      role: UserRole.SUPER_ADMIN,
+    };
+
     it('should calculate stats correctly', async () => {
       mockBinQueryBuilder.getMany.mockResolvedValue([
         { id: '1', status: { status: BinStatusEnum.AVAILABLE } },
@@ -260,11 +287,7 @@ describe('BinsService', () => {
         { id: '5', status: { status: BinStatusEnum.MAINTENANCE } },
       ]);
 
-      const stats = await service.getStatsForUser({
-        userId: 'admin-1',
-        email: 'admin@example.com',
-        role: UserRole.SUPER_ADMIN,
-      });
+      const stats = await service.getStatsForUser(adminUser);
 
       expect(stats).toEqual({
         total: 5,
@@ -274,6 +297,17 @@ describe('BinsService', () => {
         offline: 1,
         maintenance: 1,
       });
+    });
+
+    it('should filter by district when district is provided to getStatsForUser', async () => {
+      mockBinQueryBuilder.getMany.mockResolvedValue([]);
+
+      await service.getStatsForUser(adminUser, 'Chamkar Mon');
+
+      expect(mockBinQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...statsDist)',
+        { statsDist: ['chamkar mon'] },
+      );
     });
   });
 
@@ -485,6 +519,252 @@ describe('BinsService', () => {
       await expect(service.remove('invalid-id')).rejects.toThrow(
         NotFoundException,
       );
+    });
+  });
+
+  describe('District RBAC & Jurisdiction for SUB_ADMIN and TECHNICIAN', () => {
+    const subAdminUser = {
+      userId: 'sub-admin-1',
+      email: 'subadmin@phnompenh.gov',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
+
+    const technicianUser = {
+      userId: 'tech-1',
+      email: 'tech@phnompenh.gov',
+      role: UserRole.TECHNICIAN,
+      district: 'Daun Penh',
+    };
+
+    it('should allow SUB_ADMIN to create bin in their assigned district', async () => {
+      mockBinRepo.findOne
+        .mockResolvedValueOnce(null) // device_eui check
+        .mockResolvedValueOnce({
+          id: 'bin-uuid-1',
+          district: 'Daun Penh',
+          locationName: 'Daun Penh · Riverside Walkway',
+        }); // findOneById
+
+      const result = await service.create(
+        {
+          name: 'Daun Penh Bin',
+          deviceEui: 'EUI-DP-1',
+          district: 'Daun Penh',
+          locationName: 'Daun Penh · Riverside Walkway',
+        } as any,
+        subAdminUser,
+      );
+
+      expect(result).toBeDefined();
+    });
+
+    it('should reject SUB_ADMIN attempting to create bin in another district with 403 Forbidden', async () => {
+      await expect(async () => {
+        await service.create(
+          {
+            name: 'Chamkar Mon Bin',
+            deviceEui: 'EUI-CM-1',
+            district: 'Chamkar Mon',
+            locationName: 'Independence Monument Sector 1',
+          } as any,
+          subAdminUser,
+        );
+      }).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should reject SUB_ADMIN attempting to update bin outside their district with 403 Forbidden', async () => {
+      mockBinRepo.findOne.mockResolvedValue({
+        id: 'bin-cm',
+        district: 'Chamkar Mon',
+        locationName: 'Chamkar Mon · BKK1',
+      });
+
+      await expect(async () => {
+        await service.update('bin-cm', { name: 'Illegal Edit' }, subAdminUser);
+      }).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should allow TECHNICIAN to view all bins across districts', async () => {
+      const qb = {
+        leftJoinAndSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        getMany: jest.fn().mockResolvedValue([
+          { id: 'b1', district: 'Daun Penh' },
+          { id: 'b2', district: 'Chamkar Mon' },
+          { id: 'b3', district: 'Toul Kork' },
+        ]),
+      };
+      mockBinRepo.createQueryBuilder.mockReturnValue(qb);
+
+      const result = await service.findAllForUser(technicianUser, {});
+      expect(result).toHaveLength(3);
+      expect(qb.andWhere).not.toHaveBeenCalledWith(
+        'bin.ownerId = :ownerId',
+        expect.anything(),
+      );
+    });
+
+    it('should allow SUB_ADMIN to simulate sensor reading for a bin in their district', async () => {
+      mockBinRepo.findOne
+        .mockResolvedValueOnce({
+          id: 'bin-dp',
+          district: 'Daun Penh',
+          locationName: 'Daun Penh Sector 1',
+          criticalThreshold: 90,
+          warningThreshold: 75,
+          status: { status: BinStatusEnum.AVAILABLE },
+        }) // findOne for validation
+        .mockResolvedValueOnce({
+          id: 'bin-dp',
+          district: 'Daun Penh',
+          locationName: 'Daun Penh Sector 1',
+          status: { status: BinStatusEnum.AVAILABLE },
+        }); // findOneById return
+
+      const result = await service.simulateSensorReading(
+        'bin-dp',
+        subAdminUser,
+        50,
+      );
+      expect(result).toBeDefined();
+    });
+
+    it('should reject SUB_ADMIN attempting to simulate sensor reading for a bin outside their district with 403 Forbidden', async () => {
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-cm',
+        district: 'Chamkar Mon',
+        locationName: 'Chamkar Mon · BKK1',
+        criticalThreshold: 90,
+        warningThreshold: 75,
+        status: { status: BinStatusEnum.AVAILABLE },
+      });
+
+      await expect(
+        service.simulateSensorReading('bin-cm', subAdminUser, 80),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should allow SUPER_ADMIN to simulate sensor reading for any bin', async () => {
+      const superAdminUser = {
+        userId: 'admin-1',
+        email: 'superadmin@smartbin.com',
+        role: UserRole.SUPER_ADMIN,
+      };
+
+      mockBinRepo.findOne
+        .mockResolvedValueOnce({
+          id: 'bin-cm',
+          district: 'Chamkar Mon',
+          locationName: 'Chamkar Mon · BKK1',
+          criticalThreshold: 90,
+          warningThreshold: 75,
+          status: { status: BinStatusEnum.AVAILABLE },
+        })
+        .mockResolvedValueOnce({
+          id: 'bin-cm',
+          district: 'Chamkar Mon',
+          locationName: 'Chamkar Mon · BKK1',
+        });
+
+      const result = await service.simulateSensorReading(
+        'bin-cm',
+        superAdminUser,
+        95,
+      );
+      expect(result).toBeDefined();
+    });
+
+    it('should filter bins by district for SUB_ADMIN in findAllForUser', async () => {
+      const qb = {
+        leftJoinAndSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        getMany: jest
+          .fn()
+          .mockResolvedValue([{ id: 'b1', district: 'Daun Penh' }]),
+      };
+      mockBinRepo.createQueryBuilder.mockReturnValue(qb);
+
+      const result = await service.findAllForUser(subAdminUser, {});
+      expect(result).toHaveLength(1);
+      expect(qb.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
+        { subAdminDist: ['daun penh'] },
+      );
+    });
+
+    it('should fail closed in findAllForUser if SUB_ADMIN has no assigned district', async () => {
+      const qb = {
+        leftJoinAndSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        getMany: jest.fn().mockResolvedValue([]),
+      };
+      mockBinRepo.createQueryBuilder.mockReturnValue(qb);
+
+      const noDistrictSubAdmin = {
+        userId: 'sub-no-dist',
+        email: 'sub@smartbin.com',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      };
+
+      const result = await service.findAllForUser(noDistrictSubAdmin, {});
+      expect(result).toHaveLength(0);
+      expect(qb.andWhere).toHaveBeenCalledWith('1 = 0');
+    });
+
+    it('should filter stats by district for SUB_ADMIN in getStatsForUser', async () => {
+      const qb = {
+        leftJoinAndSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        getMany: jest.fn().mockResolvedValue([
+          {
+            id: 'b1',
+            district: 'Daun Penh',
+            status: { status: BinStatusEnum.AVAILABLE, fillLevelPct: 20 },
+          },
+        ]),
+      };
+      mockBinRepo.createQueryBuilder.mockReturnValue(qb);
+
+      const stats = await service.getStatsForUser(subAdminUser);
+      expect(stats.total).toBe(1);
+      expect(stats.available).toBe(1);
+      expect(qb.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
+        { subAdminDist: ['daun penh'] },
+      );
+    });
+
+    it('should allow SUB_ADMIN to get bin in their district in findOneForUser', async () => {
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-dp',
+        district: 'Daun Penh',
+        locationName: 'Daun Penh Sector 1',
+      });
+
+      const bin = await service.findOneForUser('bin-dp', subAdminUser);
+      expect(bin).toBeDefined();
+      expect(bin.id).toBe('bin-dp');
+    });
+
+    it('should throw NotFoundException when SUB_ADMIN accesses bin outside district in findOneForUser', async () => {
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-cm',
+        district: 'Chamkar Mon',
+        locationName: 'Chamkar Mon · BKK1',
+      });
+
+      await expect(
+        service.findOneForUser('bin-cm', subAdminUser),
+      ).rejects.toThrow(NotFoundException);
     });
   });
 });

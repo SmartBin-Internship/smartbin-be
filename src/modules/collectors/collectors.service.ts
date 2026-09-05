@@ -1,5 +1,7 @@
 import {
+  BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -15,6 +17,27 @@ import { CreateCollectorDto } from './dto/create-collector.dto';
 import { UpdateCollectorDto } from './dto/update-collector.dto';
 import { CreateCollectionLogDto } from './dto/create-collection-log.dto';
 import { QueryCollectionLogDto } from './dto/query-collection-log.dto';
+import {
+  assertDistrictJurisdiction,
+  buildDistrictWhereClause,
+  isMatchingDistrict,
+} from '../../common/utils/district-jurisdiction.util';
+
+export interface RequestUser {
+  userId: string;
+  email: string;
+  role: UserRole;
+  district?: string | null;
+}
+
+function extractDistrictFromLocation(location?: string | null): string | null {
+  if (!location) return null;
+  const match = location.match(/\s*-\s*([^,\n]+)$/);
+  if (match && match[1]?.trim()) {
+    return match[1].trim();
+  }
+  return null;
+}
 
 @Injectable()
 export class CollectorsService {
@@ -33,11 +56,27 @@ export class CollectorsService {
   ) {}
 
   /**
-   * Create a new Collector account (Super Admin only)
+   * Create a new Collector account (Super Admin or Sub-Admin in district)
    */
   async createCollector(
     dto: CreateCollectorDto,
+    user?: RequestUser,
   ): Promise<Omit<User, 'passwordHash'>> {
+    let effectiveDistrict =
+      dto.district?.trim() || extractDistrictFromLocation(dto.location);
+
+    if (user?.role === UserRole.SUB_ADMIN) {
+      if (!effectiveDistrict && user.district) {
+        effectiveDistrict = user.district.trim();
+      }
+      assertDistrictJurisdiction(
+        user,
+        effectiveDistrict,
+        dto.location,
+        'register collector account',
+      );
+    }
+
     const normalizedEmail = dto.email.trim().toLowerCase();
 
     const existing = await this.userRepository.findOne({
@@ -56,6 +95,7 @@ export class CollectorsService {
       passwordHash,
       phone: dto.phone,
       location: dto.location || null,
+      district: effectiveDistrict || null,
       role: UserRole.COLLECTOR,
       isActive: true,
     });
@@ -68,15 +108,29 @@ export class CollectorsService {
   }
 
   /**
-   * List all collectors
+   * List all collectors (Scoped by district for Sub-Admin)
    */
   async findAllCollectors(
     search?: string,
     isActive?: boolean,
+    user?: RequestUser,
   ): Promise<User[]> {
     const query = this.userRepository
       .createQueryBuilder('user')
       .where('user.role = :role', { role: UserRole.COLLECTOR });
+
+    if (user?.role === UserRole.SUB_ADMIN) {
+      const clause = buildDistrictWhereClause(
+        'user.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (clause) {
+        query.andWhere(clause.sql, clause.params);
+      } else {
+        query.andWhere('1 = 0');
+      }
+    }
 
     if (search) {
       query.andWhere(
@@ -93,23 +147,57 @@ export class CollectorsService {
   }
 
   /**
-   * Find a single collector by ID
+   * Find a single collector by ID (Scoped by district for Sub-Admin)
    */
-  async findCollectorById(id: string): Promise<User> {
+  async findCollectorById(id: string, user?: RequestUser): Promise<User> {
     const collector = await this.userRepository.findOne({
       where: { id, role: UserRole.COLLECTOR },
     });
     if (!collector) {
       throw new NotFoundException(`Collector with ID ${id} not found`);
     }
+
+    if (user?.role === UserRole.SUB_ADMIN) {
+      const collectorDistrict =
+        collector.district || extractDistrictFromLocation(collector.location);
+      if (!isMatchingDistrict(user.district, collectorDistrict)) {
+        throw new NotFoundException(`Collector with ID ${id} not found`);
+      }
+    }
+
     return collector;
   }
 
   /**
-   * Update collector information
+   * Update collector information (Scoped by district for Sub-Admin)
    */
-  async updateCollector(id: string, dto: UpdateCollectorDto): Promise<User> {
-    const collector = await this.findCollectorById(id);
+  async updateCollector(
+    id: string,
+    dto: UpdateCollectorDto,
+    user?: RequestUser,
+  ): Promise<User> {
+    const collector = await this.findCollectorById(id, user);
+
+    if (user) {
+      const collectorDistrict =
+        collector.district || extractDistrictFromLocation(collector.location);
+      assertDistrictJurisdiction(
+        user,
+        collectorDistrict,
+        collector.location,
+        'update collector',
+      );
+
+      if (
+        user.role === UserRole.SUB_ADMIN &&
+        dto.district &&
+        !isMatchingDistrict(user.district, dto.district)
+      ) {
+        throw new ForbiddenException(
+          `Forbidden: You cannot transfer collector to a district outside your designated jurisdiction (${user.district})`,
+        );
+      }
+    }
 
     if (dto.email) {
       // 👈 Normalize updated email
@@ -129,27 +217,86 @@ export class CollectorsService {
     if (dto.name !== undefined) collector.name = dto.name;
     if (dto.phone !== undefined) collector.phone = dto.phone;
     if (dto.location !== undefined) collector.location = dto.location || null;
+    if (dto.district !== undefined)
+      collector.district = dto.district ? dto.district.trim() : null;
     if (dto.isActive !== undefined) collector.isActive = dto.isActive;
 
     return this.userRepository.save(collector);
   }
 
   /**
-   * Delete collector account
+   * Delete collector account (Scoped by district for Sub-Admin)
    */
-  async deleteCollector(id: string): Promise<{ message: string }> {
-    const collector = await this.findCollectorById(id);
+  async deleteCollector(
+    id: string,
+    user?: RequestUser,
+  ): Promise<{ message: string }> {
+    const collector = await this.findCollectorById(id, user);
+
+    if (user) {
+      const collectorDistrict =
+        collector.district || extractDistrictFromLocation(collector.location);
+      assertDistrictJurisdiction(
+        user,
+        collectorDistrict,
+        collector.location,
+        'delete collector',
+      );
+    }
+
     await this.userRepository.remove(collector);
     return { message: `Collector with ID ${id} deleted successfully` };
   }
 
   /**
-   * Record a new collection log event (Collector action)
+   * Record a new collection log event (Collector, or Admin on behalf of a Collector)
    */
   async createCollectionLog(
-    collectorId: string,
+    actor: RequestUser,
     dto: CreateCollectionLogDto,
   ): Promise<CollectionLog> {
+    // 1. Determine effective collector ID and validate actor role
+    let effectiveCollectorId: string;
+
+    if (actor.role === UserRole.COLLECTOR) {
+      if (dto.collectorId && dto.collectorId !== actor.userId) {
+        throw new BadRequestException(
+          'Collectors can only record collections for themselves',
+        );
+      }
+      effectiveCollectorId = actor.userId;
+    } else if (
+      actor.role === UserRole.SUPER_ADMIN ||
+      actor.role === UserRole.SUB_ADMIN
+    ) {
+      if (!dto.collectorId) {
+        throw new BadRequestException(
+          'collectorId is required when recording a collection on behalf of a collector',
+        );
+      }
+      effectiveCollectorId = dto.collectorId;
+    } else {
+      throw new ForbiddenException(
+        'You do not have permission to record collection logs',
+      );
+    }
+
+    // Verify collector exists and has COLLECTOR role
+    const collector = await this.userRepository.findOne({
+      where: { id: effectiveCollectorId },
+    });
+    if (!collector || collector.role !== UserRole.COLLECTOR) {
+      throw new NotFoundException(
+        `Collector with ID "${effectiveCollectorId}" not found`,
+      );
+    }
+    if (!collector.isActive) {
+      throw new BadRequestException(
+        `Collector "${collector.name}" is currently deactivated`,
+      );
+    }
+
+    // 2. Validate bin exists
     const bin = await this.binRepository.findOne({
       where: { id: dto.binId },
     });
@@ -157,9 +304,17 @@ export class CollectorsService {
       throw new NotFoundException(`SmartBin with ID ${dto.binId} not found`);
     }
 
-    // Execute log creation and bin status reset inside a single atomic transaction
+    // 3. Enforce district jurisdiction for Sub-Admin
+    assertDistrictJurisdiction(
+      actor,
+      bin.district,
+      bin.locationName,
+      'record collection for smart bin',
+    );
+
+    // 4. Execute log creation and bin status reset inside a single atomic transaction
     return this.dataSource.transaction(async (transactionalEntityManager) => {
-      // 1. Fetch BinStatus inside transaction to snapshot fill level or reset status
+      // 4.1 Fetch BinStatus inside transaction to snapshot fill level or reset status
       const binStatus = await transactionalEntityManager.findOne(BinStatus, {
         where: { binId: dto.binId },
       });
@@ -178,10 +333,10 @@ export class CollectorsService {
       const fillLevelBefore =
         dto.fillLevelBefore ?? binStatus?.fillLevelPct ?? 0;
 
-      // 2. Create and save the Collection Log
+      // 4.2 Create and save the Collection Log
       const log = transactionalEntityManager.create(CollectionLog, {
         binId: dto.binId,
-        collectorId,
+        collectorId: effectiveCollectorId,
         ownerId: bin.ownerId ?? null,
         fillLevelBefore,
         paidAmount: dto.paidAmount ?? null,
@@ -191,10 +346,11 @@ export class CollectorsService {
 
       const savedLog = await transactionalEntityManager.save(log);
 
-      // 3. Reset BinStatus within the same transaction
+      // 4.3 Reset BinStatus within the same transaction
       if (binStatus) {
         binStatus.fillLevelPct = 0;
         binStatus.lastCollectedAt = new Date();
+        binStatus.recordedAt = new Date();
 
         if (
           binStatus.status !== BinStatusEnum.OFFLINE &&
@@ -206,7 +362,7 @@ export class CollectorsService {
         await transactionalEntityManager.save(binStatus);
       }
 
-      //4 . Resolve active BIN_FULL and BIN_WARNING alerts in the same transaction
+      // 4.4 Resolve active BIN_FULL and BIN_WARNING alerts in the same transaction
       await transactionalEntityManager.update(
         Alert,
         {
@@ -229,6 +385,7 @@ export class CollectorsService {
    */
   async findAllCollectionLogs(
     queryDto: QueryCollectionLogDto,
+    user?: RequestUser,
   ): Promise<CollectionLog[]> {
     const query = this.collectionLogRepository
       .createQueryBuilder('log')
@@ -237,6 +394,19 @@ export class CollectorsService {
       .addSelect(['collector.id', 'collector.name', 'collector.email'])
       .leftJoin('log.owner', 'owner')
       .addSelect(['owner.id', 'owner.name']);
+
+    if (user?.role === UserRole.SUB_ADMIN) {
+      const clause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (clause) {
+        query.andWhere(clause.sql, clause.params);
+      } else {
+        query.andWhere('1 = 0');
+      }
+    }
 
     if (queryDto.binId) {
       query.andWhere('log.binId = :binId', { binId: queryDto.binId });

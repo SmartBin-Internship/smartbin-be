@@ -69,6 +69,7 @@ describe('AuthService', () => {
           name: mockUser.name,
           email: mockUser.email,
           role: mockUser.role,
+          district: null,
         },
       });
       expect(userService.findByEmail).toHaveBeenCalledWith('test@example.com');
@@ -76,6 +77,7 @@ describe('AuthService', () => {
         sub: mockUser.id,
         email: mockUser.email,
         role: mockUser.role,
+        district: null,
       });
     });
 

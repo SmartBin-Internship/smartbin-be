@@ -37,11 +37,16 @@ import {
   AlertSeverity,
   getDefaultSeverityForType,
 } from '../../common/enums/alert-type.enum';
+import {
+  assertDistrictJurisdiction,
+  buildDistrictWhereClause,
+} from '../../common/utils/district-jurisdiction.util';
 
 export interface RequestUser {
   userId: string;
   email: string;
   role: UserRole;
+  district?: string | null;
 }
 
 export interface PaginatedAlertsResult {
@@ -58,6 +63,7 @@ export interface AlertStatsResult {
   totalAlerts: number;
   unresolvedAlerts: number;
   resolvedAlerts: number;
+  acknowledgedAlerts: number;
   bySeverity: {
     critical: number;
     high: number;
@@ -222,7 +228,7 @@ export class AlertsService {
     dto: {
       status?: AlertStatusFilter;
       type?: AlertType;
-      severity?: AlertSeverity;
+      severity?: string | AlertSeverity;
       category?: AlertCategoryFilter;
       binId?: string;
       search?: string;
@@ -236,16 +242,47 @@ export class AlertsService {
       .leftJoinAndSelect('alert.bin', 'bin')
       .leftJoinAndSelect('bin.status', 'binStatus');
 
-    if (user.role !== UserRole.SUPER_ADMIN) {
+    if (user.role === UserRole.OWNER) {
       query
         .andWhere('bin.ownerId = :ownerId', { ownerId: user.userId })
         .andWhere('alert.type != :adminOnlyType', {
           adminOnlyType: AlertType.MAINTENANCE_REQUESTED,
         });
+    } else {
+      query.andWhere('alert.type != :ownerOnlyType', {
+        ownerOnlyType: AlertType.MAINTENANCE_UPDATED,
+      });
     }
 
-    if (dto.status === AlertStatusFilter.UNRESOLVED) {
+    if (user.role === UserRole.SUB_ADMIN) {
+      const distClause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (distClause) {
+        query.andWhere(distClause.sql, distClause.params);
+      } else {
+        query.andWhere('1 = 0');
+      }
+    }
+
+    if (
+      dto.status === AlertStatusFilter.ACTIVE ||
+      dto.status === AlertStatusFilter.UNRESOLVED
+    ) {
       query.andWhere('alert.isResolved = false');
+    } else if (dto.status === AlertStatusFilter.NEW) {
+      query.andWhere(
+        'alert.isResolved = false AND alert.isAcknowledged = false',
+      );
+    } else if (
+      dto.status === AlertStatusFilter.ACK ||
+      dto.status === AlertStatusFilter.ACKNOWLEDGED
+    ) {
+      query.andWhere(
+        'alert.isResolved = false AND alert.isAcknowledged = true',
+      );
     } else if (dto.status === AlertStatusFilter.RESOLVED) {
       query.andWhere('alert.isResolved = true');
     }
@@ -255,7 +292,24 @@ export class AlertsService {
     }
 
     if (dto.severity) {
-      query.andWhere('alert.severity = :severity', { severity: dto.severity });
+      const sev = String(dto.severity).toLowerCase();
+      if (sev === 'critical') {
+        query.andWhere('alert.severity IN (:...criticalSevs)', {
+          criticalSevs: [AlertSeverity.CRITICAL, AlertSeverity.HIGH],
+        });
+      } else if (sev === 'warning' || sev === 'medium') {
+        query.andWhere('alert.severity = :warnSev', {
+          warnSev: AlertSeverity.MEDIUM,
+        });
+      } else if (sev === 'info' || sev === 'low') {
+        query.andWhere('alert.severity = :infoSev', {
+          infoSev: AlertSeverity.LOW,
+        });
+      } else {
+        query.andWhere('alert.severity = :severity', {
+          severity: dto.severity,
+        });
+      }
     }
 
     if (dto.category && dto.category !== AlertCategoryFilter.ALL) {
@@ -377,6 +431,11 @@ export class AlertsService {
       user,
     ).getCount();
 
+    const acknowledgedAlerts = await this.buildFilteredQuery(
+      { status: AlertStatusFilter.ACK },
+      user,
+    ).getCount();
+
     const resolvedAlerts = totalAlerts - unresolvedAlerts;
 
     const rawSeverity = await this.buildFilteredQuery(
@@ -432,6 +491,7 @@ export class AlertsService {
       totalAlerts,
       unresolvedAlerts,
       resolvedAlerts,
+      acknowledgedAlerts,
       bySeverity: {
         critical: severityMap.critical || 0,
         high: severityMap.high || 0,
@@ -456,9 +516,18 @@ export class AlertsService {
       throw new NotFoundException(`SmartBin with id "${dto.binId}" not found`);
     }
 
-    if (user.role !== UserRole.SUPER_ADMIN && bin.ownerId !== user.userId) {
+    if (user.role === UserRole.OWNER && bin.ownerId !== user.userId) {
       throw new ForbiddenException(
         'You can only report alerts or incidents for bins you own',
+      );
+    }
+
+    if (user.role === UserRole.SUB_ADMIN) {
+      assertDistrictJurisdiction(
+        user,
+        bin.district,
+        bin.locationName,
+        'report incident for bin',
       );
     }
 
@@ -525,26 +594,32 @@ export class AlertsService {
 
       // Auth checks
       if (
-        user.role !== UserRole.SUPER_ADMIN &&
+        user.role === UserRole.OWNER &&
         alert.type === AlertType.MAINTENANCE_REQUESTED
       ) {
         throw new NotFoundException(`Alert with id "${alertId}" not found`);
       }
 
       if (
-        user.role === UserRole.SUPER_ADMIN &&
+        user.role !== UserRole.OWNER &&
         alert.type === AlertType.MAINTENANCE_UPDATED
       ) {
         throw new ForbiddenException(
-          'This alert is intended for the bin owner and cannot be resolved by an administrator.',
+          'This alert is intended for the bin owner and cannot be resolved by an administrator or technician.',
         );
       }
 
-      if (
-        user.role !== UserRole.SUPER_ADMIN &&
-        alert.bin?.ownerId !== user.userId
-      ) {
+      if (user.role === UserRole.OWNER && alert.bin?.ownerId !== user.userId) {
         throw new NotFoundException(`Alert with id "${alertId}" not found`);
+      }
+
+      if (user.role === UserRole.SUB_ADMIN) {
+        assertDistrictJurisdiction(
+          user,
+          bin.district,
+          bin.locationName,
+          'resolve alert',
+        );
       }
 
       if (alert.isResolved) {
@@ -560,7 +635,7 @@ export class AlertsService {
       await manager.save(alert);
 
       if (
-        user.role === UserRole.SUPER_ADMIN &&
+        user.role !== UserRole.OWNER &&
         alert.type === AlertType.MAINTENANCE_REQUESTED
       ) {
         await this.syncMaintenanceFromAlert(
@@ -615,7 +690,7 @@ export class AlertsService {
       alert.bin = bin;
 
       if (
-        user.role !== UserRole.SUPER_ADMIN &&
+        user.role === UserRole.OWNER &&
         (alert.bin?.ownerId !== user.userId ||
           alert.type === AlertType.MAINTENANCE_REQUESTED)
       ) {
@@ -623,11 +698,20 @@ export class AlertsService {
       }
 
       if (
-        user.role === UserRole.SUPER_ADMIN &&
+        user.role !== UserRole.OWNER &&
         alert.type === AlertType.MAINTENANCE_UPDATED
       ) {
         throw new ForbiddenException(
-          'This alert is intended for the bin owner and cannot be acknowledged by an administrator.',
+          'This alert is intended for the bin owner and cannot be acknowledged by an administrator or technician.',
+        );
+      }
+
+      if (user.role === UserRole.SUB_ADMIN) {
+        assertDistrictJurisdiction(
+          user,
+          bin.district,
+          bin.locationName,
+          'acknowledge alert',
         );
       }
 
@@ -642,7 +726,7 @@ export class AlertsService {
       await manager.save(alert);
 
       if (
-        user.role === UserRole.SUPER_ADMIN &&
+        user.role !== UserRole.OWNER &&
         alert.type === AlertType.MAINTENANCE_REQUESTED
       ) {
         await this.syncMaintenanceFromAlert(
@@ -682,7 +766,7 @@ export class AlertsService {
       .filter((a) => a.type === AlertType.MAINTENANCE_REQUESTED)
       .map((a) => a.id);
 
-    if (maintenanceIds.length > 0 && user.role === UserRole.SUPER_ADMIN) {
+    if (maintenanceIds.length > 0 && user.role !== UserRole.OWNER) {
       throw new BadRequestException(
         `Maintenance-request alerts must be acknowledged one-by-one via POST /alerts/:id/ack so the linked request moves to in_progress. Unsupported ids: ${maintenanceIds.join(', ')}`,
       );
@@ -694,7 +778,7 @@ export class AlertsService {
       .where('alert.id IN (:...ids)', { ids: dto.ids })
       .andWhere('alert.isAcknowledged = false');
 
-    if (user.role !== UserRole.SUPER_ADMIN) {
+    if (user.role === UserRole.OWNER) {
       query
         .andWhere('bin.ownerId = :ownerId', { ownerId: user.userId })
         .andWhere('alert.type != :adminOnlyType', {
@@ -704,6 +788,19 @@ export class AlertsService {
       query.andWhere('alert.type != :ownerOnlyType', {
         ownerOnlyType: AlertType.MAINTENANCE_UPDATED,
       });
+    }
+
+    if (user.role === UserRole.SUB_ADMIN) {
+      const distClause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (distClause) {
+        query.andWhere(distClause.sql, distClause.params);
+      } else {
+        query.andWhere('1 = 0');
+      }
     }
 
     const alerts = await query.getMany();
@@ -741,7 +838,7 @@ export class AlertsService {
       );
     }
 
-    if (dto.alertIds?.length && user.role === UserRole.SUPER_ADMIN) {
+    if (dto.alertIds?.length && user.role !== UserRole.OWNER) {
       const selected = await this.alertRepository.find({
         where: { id: In(dto.alertIds) },
         select: { id: true, type: true },
@@ -762,7 +859,7 @@ export class AlertsService {
       .leftJoinAndSelect('alert.bin', 'bin')
       .where('alert.isResolved = false');
 
-    if (user.role !== UserRole.SUPER_ADMIN) {
+    if (user.role === UserRole.OWNER) {
       query
         .andWhere('bin.ownerId = :ownerId', { ownerId: user.userId })
         .andWhere('alert.type != :adminOnlyType', {
@@ -775,6 +872,19 @@ export class AlertsService {
       query.andWhere('alert.type != :maintType', {
         maintType: AlertType.MAINTENANCE_REQUESTED,
       });
+    }
+
+    if (user.role === UserRole.SUB_ADMIN) {
+      const distClause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (distClause) {
+        query.andWhere(distClause.sql, distClause.params);
+      } else {
+        query.andWhere('1 = 0');
+      }
     }
 
     if (dto.binId) {

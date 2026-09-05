@@ -51,8 +51,15 @@ describe('BinsController', () => {
   it('getStats() should delegate to service', async () => {
     service.getStatsForUser.mockResolvedValue({ total: 10 } as any);
     const res = await controller.getStats(mockUser);
-    expect(service.getStatsForUser).toHaveBeenCalledWith(mockUser);
+    expect(service.getStatsForUser).toHaveBeenCalledWith(mockUser, undefined);
     expect(res).toEqual({ total: 10 });
+  });
+
+  it('getStats() should delegate to service with district', async () => {
+    service.getStatsForUser.mockResolvedValue({ total: 5 } as any);
+    const res = await controller.getStats(mockUser, 'Daun Penh');
+    expect(service.getStatsForUser).toHaveBeenCalledWith(mockUser, 'Daun Penh');
+    expect(res).toEqual({ total: 5 });
   });
 
   it('findAll() should delegate to service', async () => {
@@ -77,16 +84,16 @@ describe('BinsController', () => {
       ownerId: 'owner-1',
     };
     service.create.mockResolvedValue({ id: 'b1', ...dto } as any);
-    const res = await controller.create(dto);
-    expect(service.create).toHaveBeenCalledWith(dto);
+    const res = await controller.create(dto, mockUser);
+    expect(service.create).toHaveBeenCalledWith(dto, mockUser);
     expect(res).toHaveProperty('id', 'b1');
   });
 
   it('update() should delegate to service', async () => {
     const dto = { name: 'Bin Updated' };
     service.update.mockResolvedValue({ id: 'b1', ...dto } as any);
-    const res = await controller.update('b1', dto);
-    expect(service.update).toHaveBeenCalledWith('b1', dto);
+    const res = await controller.update('b1', dto, mockUser);
+    expect(service.update).toHaveBeenCalledWith('b1', dto, mockUser);
     expect(res).toHaveProperty('name', 'Bin Updated');
   });
 
@@ -96,8 +103,12 @@ describe('BinsController', () => {
       id: 'b1',
       status: BinStatusEnum.OFFLINE,
     } as any);
-    const res = await controller.updateStatus('b1', dto);
-    expect(service.updateStatus).toHaveBeenCalledWith('b1', dto.status);
+    const res = await controller.updateStatus('b1', dto, mockUser);
+    expect(service.updateStatus).toHaveBeenCalledWith(
+      'b1',
+      dto.status,
+      mockUser,
+    );
     expect(res).toHaveProperty('status', BinStatusEnum.OFFLINE);
   });
 
@@ -107,14 +118,18 @@ describe('BinsController', () => {
       id: 'b1',
       ownerId: 'owner-1',
     } as any);
-    const res = await controller.assignOwner('b1', dto);
-    expect(service.assignOwner).toHaveBeenCalledWith('b1', dto.ownerId);
+    const res = await controller.assignOwner('b1', dto, mockUser);
+    expect(service.assignOwner).toHaveBeenCalledWith(
+      'b1',
+      dto.ownerId,
+      mockUser,
+    );
     expect(res).toHaveProperty('ownerId', 'owner-1');
   });
 
   it('remove() should delegate to service', async () => {
     service.remove.mockResolvedValue(undefined as any);
-    await controller.remove('b1');
-    expect(service.remove).toHaveBeenCalledWith('b1');
+    await controller.remove('b1', mockUser);
+    expect(service.remove).toHaveBeenCalledWith('b1', mockUser);
   });
 });

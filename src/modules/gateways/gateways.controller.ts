@@ -46,41 +46,66 @@ export class GatewaysController {
   constructor(private readonly gatewaysService: GatewaysService) {}
 
   @Post()
-  @Roles(UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Register a new Gateway (Super Admin only)' })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @ApiOperation({
+    summary: 'Register a new Gateway (Super Admin or Sub-Admin in district)',
+  })
   @ApiResponse({ status: 201, description: 'Gateway registered successfully' })
   @ApiResponse({
     status: 409,
     description: 'A gateway with this EUI already exists',
   })
-  create(@Body() dto: CreateGatewayDto) {
-    return this.gatewaysService.create(dto);
+  create(@Body() dto: CreateGatewayDto, @CurrentUser() user: RequestUser) {
+    return this.gatewaysService.create(dto, user);
   }
 
   @Get('stats')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+    UserRole.OWNER,
+  )
   @ApiOperation({
     summary:
       'Get gateway summary statistics (Total, Online, Offline, Total Connected Bins)',
+  })
+  @ApiQuery({
+    name: 'district',
+    required: false,
+    description: 'Filter stats by municipal district',
   })
   @ApiResponse({
     status: 200,
     description: 'Summary statistics of network gateways',
   })
-  getStats(@CurrentUser() user: RequestUser) {
-    return this.gatewaysService.getStats(user);
+  getStats(
+    @CurrentUser() user: RequestUser,
+    @Query('district') district?: string,
+  ) {
+    return this.gatewaysService.getStats(user, district);
   }
 
   @Get()
-  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+    UserRole.OWNER,
+  )
   @ApiOperation({
     summary:
-      'List all gateways with optional search and online/offline status filter',
+      'List all gateways with optional search, district, and online/offline status filter',
   })
   @ApiQuery({
     name: 'search',
     required: false,
     description: 'Search by gateway name, EUI, or location name',
+  })
+  @ApiQuery({
+    name: 'district',
+    required: false,
+    description: 'Filter gateways by municipal district',
   })
   @ApiQuery({
     name: 'isOnline',
@@ -94,7 +119,12 @@ export class GatewaysController {
   }
 
   @Get(':id')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+    UserRole.OWNER,
+  )
   @ApiOperation({
     summary: 'Get gateway details with connected SmartBins by Gateway ID',
   })
@@ -115,8 +145,10 @@ export class GatewaysController {
   }
 
   @Patch(':id')
-  @Roles(UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Update gateway details (Super Admin only)' })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @ApiOperation({
+    summary: 'Update gateway details (Super Admin or Sub-Admin in district)',
+  })
   @ApiParam({ name: 'id', description: 'Gateway UUID' })
   @ApiResponse({ status: 200, description: 'Gateway updated successfully' })
   @ApiResponse({ status: 404, description: 'Gateway not found' })
@@ -127,28 +159,33 @@ export class GatewaysController {
   update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateGatewayDto,
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.gatewaysService.update(id, dto);
+    return this.gatewaysService.update(id, dto, user);
   }
 
   @Delete(':id')
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
     summary:
-      'Soft-delete a gateway and unassign connected bins (Super Admin only)',
+      'Soft-delete a gateway and unassign connected bins (Super Admin or Sub-Admin in district)',
   })
   @ApiParam({ name: 'id', description: 'Gateway UUID' })
   @ApiResponse({ status: 204, description: 'Gateway deleted successfully' })
   @ApiResponse({ status: 404, description: 'Gateway not found' })
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.gatewaysService.remove(id);
+  remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.gatewaysService.remove(id, user);
   }
 
   @Post(':id/bins')
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @ApiOperation({
-    summary: 'Assign one or more SmartBins to a Gateway (Super Admin only)',
+    summary:
+      'Assign one or more SmartBins to a Gateway (Super Admin or Sub-Admin in district)',
   })
   @ApiParam({ name: 'id', description: 'Gateway UUID' })
   @ApiResponse({
@@ -159,14 +196,16 @@ export class GatewaysController {
   assignBins(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: AssignBinsToGatewayDto,
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.gatewaysService.assignBins(id, dto.binIds);
+    return this.gatewaysService.assignBins(id, dto.binIds, user);
   }
 
   @Delete(':id/bins/:binId')
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @ApiOperation({
-    summary: 'Unassign a SmartBin from a Gateway (Super Admin only)',
+    summary:
+      'Unassign a SmartBin from a Gateway (Super Admin or Sub-Admin in district)',
   })
   @ApiParam({ name: 'id', description: 'Gateway UUID' })
   @ApiParam({ name: 'binId', description: 'SmartBin UUID' })
@@ -182,8 +221,9 @@ export class GatewaysController {
   unassignBin(
     @Param('id', ParseUUIDPipe) id: string,
     @Param('binId', ParseUUIDPipe) binId: string,
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.gatewaysService.unassignBin(id, binId);
+    return this.gatewaysService.unassignBin(id, binId, user);
   }
 
   @Post('heartbeat')
@@ -248,9 +288,10 @@ export class GatewaysController {
   }
 
   @Patch(':id/status')
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @ApiOperation({
-    summary: 'Manually toggle gateway online/offline status (Super Admin only)',
+    summary:
+      'Manually toggle gateway online/offline status (Super Admin or Sub-Admin in district)',
   })
   @ApiParam({ name: 'id', description: 'Gateway UUID' })
   @ApiResponse({
@@ -261,7 +302,8 @@ export class GatewaysController {
   updateStatus(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateGatewayStatusDto,
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.gatewaysService.updateStatus(id, dto.isOnline);
+    return this.gatewaysService.updateStatus(id, dto.isOnline, user);
   }
 }

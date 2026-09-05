@@ -9,6 +9,7 @@ import {
   ConflictException,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 
 interface DbErrorWithCode extends Error {
@@ -914,6 +915,52 @@ describe('GatewaysService', () => {
         NotFoundException,
       );
     });
+
+    it('should allow SUB_ADMIN to update status of gateway in their assigned district', async () => {
+      const subAdminUser: RequestUser = {
+        userId: 'sub-admin-1',
+        email: 'subadmin@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        district: 'Daun Penh',
+        isOnline: false,
+        lastSeenAt: null,
+      });
+      gatewayRepo.save!.mockImplementation((gw) =>
+        Promise.resolve(gw as Gateway),
+      );
+
+      const result = await service.updateStatus(
+        'gw-uuid-1',
+        true,
+        subAdminUser,
+      );
+
+      expect(result.isOnline).toBe(true);
+      expect(result.lastSeenAt).toBeInstanceOf(Date);
+      expect(gatewayRepo.save).toHaveBeenCalled();
+    });
+
+    it('should throw ForbiddenException if SUB_ADMIN attempts to update status of gateway outside their district', async () => {
+      const subAdminUser: RequestUser = {
+        userId: 'sub-admin-1',
+        email: 'subadmin@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        district: 'Chamkar Mon',
+        locationName: 'Chamkar Mon Market',
+      });
+
+      await expect(
+        service.updateStatus('gw-uuid-1', true, subAdminUser),
+      ).rejects.toThrow(ForbiddenException);
+    });
   });
 
   describe('isGatewayOnline & heartbeat expiration', () => {
@@ -968,6 +1015,264 @@ describe('GatewaysService', () => {
       const result = await service.findOne('gw-uuid-1', mockAdminUser);
 
       expect(result.isOnline).toBe(false);
+    });
+  });
+
+  describe('District RBAC & Jurisdiction for SUB_ADMIN and TECHNICIAN', () => {
+    const subAdminUser = {
+      userId: 'sub-admin-1',
+      email: 'subadmin@phnompenh.gov',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
+
+    const technicianUser = {
+      userId: 'tech-1',
+      email: 'tech@phnompenh.gov',
+      role: UserRole.TECHNICIAN,
+      district: 'Daun Penh',
+    };
+
+    it('should allow SUB_ADMIN to create gateway in their assigned district', async () => {
+      gatewayRepo.findOne!.mockResolvedValue(null);
+      gatewayRepo.create!.mockReturnValue({
+        id: 'gw-new',
+        district: 'Daun Penh',
+        locationName: 'Daun Penh · Central Station',
+      });
+      gatewayRepo.save!.mockResolvedValue({
+        id: 'gw-new',
+        district: 'Daun Penh',
+        locationName: 'Daun Penh · Central Station',
+        isOnline: false,
+      });
+
+      const result = await service.create(
+        {
+          name: 'Daun Penh GW',
+          eui: 'GW-EUI-DP-1',
+          district: 'Daun Penh',
+          locationName: 'Daun Penh · Central Station',
+        },
+        subAdminUser,
+      );
+
+      expect(result).toBeDefined();
+    });
+
+    it('should reject SUB_ADMIN attempting to create gateway in another district with 403 Forbidden', async () => {
+      await expect(async () => {
+        await service.create(
+          {
+            name: 'Toul Kork GW',
+            eui: 'GW-EUI-TK-1',
+            district: 'Toul Kork',
+            locationName: 'Toul Kork Antenna Tower',
+          },
+          subAdminUser,
+        );
+      }).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should reject SUB_ADMIN attempting to restore a soft-deleted gateway from another district with 403 Forbidden', async () => {
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        id: 'gw-tk-deleted',
+        eui: 'GW-EUI-SHARED-1',
+        district: 'Toul Kork',
+        locationName: 'Toul Kork Station',
+        deletedAt: new Date(),
+      });
+
+      await expect(async () => {
+        await service.create(
+          {
+            name: 'Daun Penh Hijacked GW',
+            eui: 'GW-EUI-SHARED-1',
+            district: 'Daun Penh',
+            locationName: 'Daun Penh Central',
+          },
+          subAdminUser,
+        );
+      }).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should allow SUB_ADMIN to restore a soft-deleted gateway within their assigned district', async () => {
+      const softDeletedGateway = {
+        ...mockGateway,
+        id: 'gw-dp-deleted',
+        eui: 'GW-EUI-DP-1',
+        district: 'Daun Penh',
+        locationName: 'Daun Penh Central',
+        deletedAt: new Date(),
+      };
+      gatewayRepo.findOne!.mockResolvedValue(softDeletedGateway);
+      mockTransactionalEntityManager.restore.mockResolvedValue({
+        raw: [],
+        affected: 1,
+      });
+      mockTransactionalEntityManager.save.mockImplementation(
+        (_entityClass, entity) =>
+          Promise.resolve({
+            ...entity,
+            name: 'Restored DP Gateway',
+            deletedAt: null,
+          }),
+      );
+
+      const result = await service.create(
+        {
+          name: 'Restored DP Gateway',
+          eui: 'GW-EUI-DP-1',
+          district: 'Daun Penh',
+          locationName: 'Daun Penh Central',
+        },
+        subAdminUser,
+      );
+
+      expect(result).toBeDefined();
+      expect(result.name).toBe('Restored DP Gateway');
+      expect(mockTransactionalEntityManager.restore).toHaveBeenCalledWith(
+        Gateway,
+        softDeletedGateway.id,
+      );
+    });
+
+    it('should reject SUB_ADMIN attempting to update gateway outside their district with 403 Forbidden', async () => {
+      gatewayRepo.findOne!.mockResolvedValue({
+        id: 'gw-tk',
+        district: 'Toul Kork',
+        locationName: 'Toul Kork Antenna Tower',
+      });
+
+      await expect(async () => {
+        await service.update(
+          'gw-tk',
+          { name: 'Illegal GW Update' },
+          subAdminUser,
+        );
+      }).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should allow TECHNICIAN to view all gateways across districts', async () => {
+      const qb = createMockQueryBuilder({
+        getMany: jest.fn().mockResolvedValue([
+          { id: 'gw-1', district: 'Daun Penh', bins: [] },
+          { id: 'gw-2', district: 'Chamkar Mon', bins: [] },
+        ]),
+      });
+      (gatewayRepo.createQueryBuilder as jest.Mock).mockReturnValue(qb);
+
+      const result = await service.findAll({}, technicianUser);
+      expect(result).toHaveLength(2);
+      expect(qb.andWhere).not.toHaveBeenCalledWith(
+        expect.stringContaining('sb.owner_id = :ownerId'),
+        expect.anything(),
+      );
+    });
+
+    it('should filter gateways and connected bins by district for SUB_ADMIN in findAll', async () => {
+      const qb = createMockQueryBuilder({
+        getMany: jest
+          .fn()
+          .mockResolvedValue([{ id: 'gw-1', district: 'Daun Penh', bins: [] }]),
+      });
+      (gatewayRepo.createQueryBuilder as jest.Mock).mockReturnValue(qb);
+
+      const result = await service.findAll({}, subAdminUser);
+      expect(result).toHaveLength(1);
+      expect(qb.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(gateway.district)) IN (:...subAdminDist)',
+        { subAdminDist: ['daun penh'] },
+      );
+    });
+
+    it('should fail closed in findAll if SUB_ADMIN has no assigned district', async () => {
+      const qb = createMockQueryBuilder({
+        getMany: jest.fn().mockResolvedValue([]),
+      });
+      (gatewayRepo.createQueryBuilder as jest.Mock).mockReturnValue(qb);
+
+      const noDistrictSubAdmin = {
+        userId: 'sub-no-dist',
+        email: 'sub@smartbin.com',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      };
+
+      const result = await service.findAll({}, noDistrictSubAdmin);
+      expect(result).toHaveLength(0);
+      expect(qb.andWhere).toHaveBeenCalledWith('1 = 0');
+    });
+
+    it('should filter gateway statistics by district for SUB_ADMIN in getStats', async () => {
+      const gatewayQb = createMockQueryBuilder({
+        getCount: jest.fn().mockResolvedValue(5),
+      });
+      const binQb = createMockQueryBuilder({
+        getCount: jest.fn().mockResolvedValue(12),
+      });
+      (gatewayRepo.createQueryBuilder as jest.Mock).mockReturnValue(gatewayQb);
+      (binRepo.createQueryBuilder as jest.Mock).mockReturnValue(binQb);
+
+      const stats = await service.getStats(subAdminUser);
+      expect(stats.total).toBe(5);
+      expect(stats.online).toBe(5);
+      expect(stats.offline).toBe(0);
+      expect(stats.totalConnectedBins).toBe(12);
+      expect(gatewayQb.where).toHaveBeenCalledWith(
+        'LOWER(TRIM(gateway.district)) IN (:...dist)',
+        { dist: ['daun penh'] },
+      );
+    });
+
+    it('should fail closed with all 0s in getStats if SUB_ADMIN has no assigned district', async () => {
+      const noDistrictSubAdmin = {
+        userId: 'sub-no-dist',
+        email: 'sub@smartbin.com',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      };
+
+      const stats = await service.getStats(noDistrictSubAdmin);
+      expect(stats).toEqual({
+        total: 0,
+        online: 0,
+        offline: 0,
+        totalConnectedBins: 0,
+      });
+    });
+
+    it('should allow SUB_ADMIN to retrieve single gateway in their district in findOne', async () => {
+      const qb = createMockQueryBuilder({
+        getOne: jest.fn().mockResolvedValue({
+          id: 'gw-dp',
+          name: 'Daun Penh GW',
+          district: 'Daun Penh',
+          isOnline: true,
+          lastSeenAt: new Date(),
+        }),
+      });
+      (gatewayRepo.createQueryBuilder as jest.Mock).mockReturnValue(qb);
+
+      const result = await service.findOne('gw-dp', subAdminUser);
+      expect(result).toBeDefined();
+      expect(result.id).toBe('gw-dp');
+      expect(qb.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(gateway.district)) IN (:...subAdminDist)',
+        { subAdminDist: ['daun penh'] },
+      );
+    });
+
+    it('should throw NotFoundException if SUB_ADMIN attempts to retrieve gateway outside their district in findOne', async () => {
+      const qb = createMockQueryBuilder({
+        getOne: jest.fn().mockResolvedValue(null),
+      });
+      (gatewayRepo.createQueryBuilder as jest.Mock).mockReturnValue(qb);
+
+      await expect(service.findOne('gw-outside', subAdminUser)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 });

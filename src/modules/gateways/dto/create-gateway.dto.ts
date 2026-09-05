@@ -52,6 +52,17 @@ export class CreateGatewayDto {
   locationName?: string;
 
   @ApiPropertyOptional({
+    description:
+      'Municipal district jurisdiction (e.g. Daun Penh, Chamkar Mon)',
+    maxLength: 100,
+    example: 'Daun Penh',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100, { message: 'District cannot exceed 100 characters' })
+  district?: string;
+
+  @ApiPropertyOptional({
     description: 'Latitude coordinate for gateway deployment map',
     example: 10.762622,
   })

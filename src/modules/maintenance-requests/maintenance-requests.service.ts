@@ -19,6 +19,11 @@ import {
   AlertType,
   getDefaultSeverityForType,
 } from '../../common/enums/alert-type.enum';
+import { UserRole } from '../users/entities/user.entity';
+import {
+  buildDistrictWhereClause,
+  isMatchingDistrict,
+} from '../../common/utils/district-jurisdiction.util';
 
 const ALLOWED_TRANSITIONS: Record<MaintenanceStatus, MaintenanceStatus[]> = {
   [MaintenanceStatus.PENDING]: [MaintenanceStatus.IN_PROGRESS],
@@ -124,9 +129,16 @@ export class MaintenanceRequestsService {
 
   async findAll(
     query: QueryMaintenanceRequestDto,
-    currentUser: { userId: string; role: string },
-  ): Promise<MaintenanceRequestWithNotes[]> {
-    if (!['owner', 'super_admin'].includes(currentUser.role)) {
+    currentUser: { userId: string; role: UserRole; district?: string | null },
+  ): Promise<MaintenanceRequest[]> {
+    if (
+      ![
+        UserRole.OWNER,
+        UserRole.SUPER_ADMIN,
+        UserRole.SUB_ADMIN,
+        UserRole.TECHNICIAN,
+      ].includes(currentUser.role)
+    ) {
       throw new ForbiddenException(
         'You do not have access to maintenance requests',
       );
@@ -137,8 +149,19 @@ export class MaintenanceRequestsService {
       .leftJoinAndSelect('request.bin', 'bin')
       .withDeleted();
 
-    if (currentUser.role === 'owner') {
+    if (currentUser.role === UserRole.OWNER) {
       qb.andWhere('bin.ownerId = :ownerId', { ownerId: currentUser.userId });
+    } else if (currentUser.role === UserRole.SUB_ADMIN) {
+      const clause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminDist',
+        currentUser.district,
+      );
+      if (!clause) {
+        qb.andWhere('1 = 0');
+      } else {
+        qb.andWhere(clause.sql, clause.params);
+      }
     }
 
     if (query.binId)
@@ -161,9 +184,16 @@ export class MaintenanceRequestsService {
 
   async findOne(
     id: string,
-    currentUser: { userId: string; role: string },
-  ): Promise<MaintenanceRequestWithNotes> {
-    if (!['owner', 'super_admin'].includes(currentUser.role)) {
+    currentUser: { userId: string; role: UserRole; district?: string | null },
+  ): Promise<MaintenanceRequest> {
+    if (
+      ![
+        UserRole.OWNER,
+        UserRole.SUPER_ADMIN,
+        UserRole.SUB_ADMIN,
+        UserRole.TECHNICIAN,
+      ].includes(currentUser.role)
+    ) {
       throw new ForbiddenException(
         'You do not have access to maintenance requests',
       );
@@ -187,12 +217,21 @@ export class MaintenanceRequestsService {
     }
 
     if (
-      currentUser.role === 'owner' &&
+      currentUser.role === UserRole.OWNER &&
       request.bin.ownerId !== currentUser.userId
     ) {
       throw new ForbiddenException(
         'You cannot view a request for a bin you do not own',
       );
+    }
+
+    if (currentUser.role === UserRole.SUB_ADMIN) {
+      if (!currentUser.district || !currentUser.district.trim()) {
+        throw new NotFoundException(`Maintenance request "${id}" not found`);
+      }
+      if (!isMatchingDistrict(currentUser.district, request.bin.district)) {
+        throw new NotFoundException(`Maintenance request "${id}" not found`);
+      }
     }
 
     const [enriched] = await this.attachAdminNotes([request]);
@@ -202,6 +241,7 @@ export class MaintenanceRequestsService {
   async update(
     id: string,
     dto: UpdateMaintenanceRequestDto,
+    currentUser?: { userId: string; role: UserRole; district?: string | null },
   ): Promise<MaintenanceRequest> {
     return this.dataSource.transaction(async (manager) => {
       const request = await manager
@@ -212,6 +252,23 @@ export class MaintenanceRequestsService {
 
       if (!request) {
         throw new NotFoundException(`Maintenance request "${id}" not found`);
+      }
+
+      if (currentUser && currentUser.role === UserRole.SUB_ADMIN) {
+        if (!currentUser.district || !currentUser.district.trim()) {
+          throw new ForbiddenException(
+            'Forbidden: Sub-Admin has no assigned district jurisdiction',
+          );
+        }
+        const bin = await manager.findOne(SmartBin, {
+          where: { id: request.binId },
+          withDeleted: true,
+        });
+        if (!bin || !isMatchingDistrict(currentUser.district, bin.district)) {
+          throw new ForbiddenException(
+            `Forbidden: You do not have permission to update maintenance requests outside your designated district (${currentUser.district})`,
+          );
+        }
       }
 
       const previousStatus = request.status;
@@ -228,6 +285,7 @@ export class MaintenanceRequestsService {
       Object.assign(request, dto);
       const saved = await manager.save(request);
 
+      // Admin/Technician updates status → alert for Owner
       if (
         dto.status &&
         dto.status !== previousStatus &&

@@ -42,18 +42,36 @@ export class BinsController {
   constructor(private readonly binsService: BinsService) {}
 
   @Get('stats')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+    UserRole.OWNER,
+  )
   @ApiOperation({
     summary:
       'Get smart bin summary statistics (Total, Available, Warning, Full, Offline, Maintenance)',
   })
+  @ApiQuery({
+    name: 'district',
+    required: false,
+    description: 'Filter stats by district name',
+  })
   @ApiResponse({ status: 200, description: 'Summary statistics of smart bins' })
-  getStats(@CurrentUser() user: RequestUser) {
-    return this.binsService.getStatsForUser(user);
+  getStats(
+    @CurrentUser() user: RequestUser,
+    @Query('district') district?: string,
+  ) {
+    return this.binsService.getStatsForUser(user, district);
   }
 
   @Get()
-  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+    UserRole.OWNER,
+  )
   @ApiOperation({
     summary:
       'List smart bins with optional search, ownerId, and status filters',
@@ -75,13 +93,23 @@ export class BinsController {
     description:
       'Filter by bin status (available, warning, full, offline, maintenance)',
   })
+  @ApiQuery({
+    name: 'district',
+    required: false,
+    description: 'Filter by district name',
+  })
   @ApiResponse({ status: 200, description: 'List of smart bins' })
   findAll(@CurrentUser() user: RequestUser, @Query() query: QueryBinsDto) {
     return this.binsService.findAllForUser(user, query);
   }
 
   @Get(':id')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+    UserRole.OWNER,
+  )
   @ApiOperation({ summary: 'Get a single smart bin by ID' })
   @ApiResponse({ status: 200, description: 'Smart bin details' })
   @ApiResponse({
@@ -96,7 +124,12 @@ export class BinsController {
   }
 
   @Post('simulator/sensor-reading')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+    UserRole.OWNER,
+  )
   @ApiOperation({
     summary:
       'Simulate an incoming sensor reading for a bin (testing without hardware). Owners may only simulate readings for bins they own; the simulator cannot override an administratively-set MAINTENANCE or OFFLINE state.',
@@ -129,62 +162,78 @@ export class BinsController {
   }
 
   @Post()
-  @Roles(UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Register a new smart bin (Super Admin only)' })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @ApiOperation({
+    summary: 'Register a new smart bin (Super Admin or Sub-Admin in district)',
+  })
   @ApiResponse({ status: 201, description: 'Bin created successfully' })
   @ApiResponse({
     status: 409,
     description: 'A bin with this device_eui already exists',
   })
-  create(@Body() dto: CreateBinDto) {
-    return this.binsService.create(dto);
+  create(@Body() dto: CreateBinDto, @CurrentUser() user: RequestUser) {
+    return this.binsService.create(dto, user);
   }
 
   @Patch(':id')
-  @Roles(UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Update a smart bin (Super Admin only)' })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @ApiOperation({
+    summary: 'Update a smart bin (Super Admin or Sub-Admin in district)',
+  })
   @ApiResponse({ status: 200, description: 'Bin updated successfully' })
   @ApiResponse({ status: 404, description: 'Bin not found' })
-  update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateBinDto) {
-    return this.binsService.update(id, dto);
+  update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateBinDto,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.binsService.update(id, dto, user);
   }
 
   @Patch(':id/status')
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @ApiOperation({
     summary:
-      'Enable, disable (offline), or set maintenance mode on a smart bin (Super Admin only)',
+      'Enable, disable (offline), or set maintenance mode on a smart bin (Super Admin or Sub-Admin in district)',
   })
   @ApiResponse({ status: 200, description: 'Bin status updated successfully' })
   @ApiResponse({ status: 404, description: 'Bin not found' })
   updateStatus(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateBinStatusDto,
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.binsService.updateStatus(id, dto.status);
+    return this.binsService.updateStatus(id, dto.status, user);
   }
 
   @Post(':id/assign')
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @ApiOperation({
-    summary: 'Assign or reassign a smart bin to an Owner (Super Admin only)',
+    summary:
+      'Assign or reassign a smart bin to an Owner (Super Admin or Sub-Admin in district)',
   })
   @ApiResponse({ status: 200, description: 'Bin reassigned successfully' })
   @ApiResponse({ status: 404, description: 'Bin or Owner not found' })
   assignOwner(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: AssignOwnerBinDto,
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.binsService.assignOwner(id, dto.ownerId);
+    return this.binsService.assignOwner(id, dto.ownerId, user);
   }
 
   @Delete(':id')
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @HttpCode(HttpStatus.NO_CONTENT)
-  @ApiOperation({ summary: 'Soft-delete a smart bin (Super Admin only)' })
+  @ApiOperation({
+    summary: 'Soft-delete a smart bin (Super Admin or Sub-Admin in district)',
+  })
   @ApiResponse({ status: 204, description: 'Bin soft-deleted successfully' })
   @ApiResponse({ status: 404, description: 'Bin not found' })
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.binsService.remove(id);
+  remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.binsService.remove(id, user);
   }
 }

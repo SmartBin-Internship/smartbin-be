@@ -3,6 +3,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
@@ -21,6 +22,7 @@ describe('UserService', () => {
     andWhere: jest.fn().mockReturnThis(),
     orderBy: jest.fn().mockReturnThis(),
     addSelect: jest.fn().mockReturnThis(),
+    setLock: jest.fn().mockReturnThis(),
     getMany: jest.fn(),
     getOne: jest.fn(),
   };
@@ -28,6 +30,7 @@ describe('UserService', () => {
   const mockUserRepo = {
     findOne: jest.fn(),
     find: jest.fn(),
+    count: jest.fn(),
     create: jest.fn(),
     save: jest.fn(),
     remove: jest.fn(),
@@ -39,12 +42,16 @@ describe('UserService', () => {
 
   const mockBinRepo = {
     findBy: jest.fn(),
+    count: jest.fn(),
     save: jest.fn(),
   };
 
   beforeEach(async () => {
     jest.clearAllMocks();
     mockUserRepo.createQueryBuilder.mockReturnValue(mockUserQueryBuilder);
+    mockUserRepo.manager.transaction.mockImplementation(async (cb: any) => {
+      return cb(mockUserRepo);
+    });
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -101,6 +108,45 @@ describe('UserService', () => {
       mockUserRepo.findOne.mockResolvedValueOnce({ id: 'existing-id' });
 
       await expect(service.create(dto)).rejects.toThrow(ConflictException);
+    });
+
+    it('should successfully create a SUB_ADMIN user with assigned district', async () => {
+      const subAdminDto = {
+        name: 'Daun Penh Admin',
+        email: 'daunpenh@smartbin.gov',
+        password: 'Password123!',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: 'sub-1', ...subAdminDto });
+      (bcrypt.hash as jest.Mock).mockResolvedValue('$2b$10$hashedpassword');
+      mockUserRepo.create.mockReturnValue({ id: 'sub-1', ...subAdminDto });
+      mockUserRepo.save.mockResolvedValue({ id: 'sub-1' });
+
+      const result = await service.create(subAdminDto);
+      expect(result).toHaveProperty('id', 'sub-1');
+      expect(mockUserRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          role: UserRole.SUB_ADMIN,
+          district: 'Daun Penh',
+        }),
+      );
+    });
+
+    it('should throw BadRequestException if SUB_ADMIN is created without district', async () => {
+      const invalidSubAdminDto = {
+        name: 'Invalid Sub Admin',
+        email: 'nosub@smartbin.gov',
+        password: 'Password123!',
+        role: UserRole.SUB_ADMIN,
+      };
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+
+      await expect(service.create(invalidSubAdminDto)).rejects.toThrow(
+        BadRequestException,
+      );
     });
   });
 
@@ -195,6 +241,36 @@ describe('UserService', () => {
       await expect(
         service.updateProfile('1', { email: 'taken@example.com' }),
       ).rejects.toThrow(ConflictException);
+    });
+
+    it('should ignore and not modify jurisdiction fields (district, location) on profile update', async () => {
+      const subAdminUser = {
+        id: '1',
+        name: 'Sub Admin',
+        email: 'subadmin@example.com',
+        district: 'Daun Penh',
+        location: 'Sector 1',
+        avatar_url: null,
+        phone: null,
+      };
+
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...subAdminUser })
+        .mockResolvedValueOnce({ ...subAdminUser, name: 'Updated Sub Admin' });
+
+      mockUserRepo.save.mockImplementation(async (savedUser: any) => {
+        expect(savedUser.district).toBe('Daun Penh');
+        expect(savedUser.location).toBe('Sector 1');
+        return savedUser;
+      });
+
+      const result = await service.updateProfile('1', {
+        name: 'Updated Sub Admin',
+        ...({ district: 'Sen Sok', location: 'New Location' } as any),
+      });
+
+      expect(mockUserRepo.save).toHaveBeenCalled();
+      expect(result).toBeDefined();
     });
   });
 
@@ -321,6 +397,44 @@ describe('UserService', () => {
       expect(res).toHaveLength(2);
       expect(res[0].smartBinCount).toBe(1);
       expect(res[1].smartBinCount).toBe(0);
+      expect(mockUserQueryBuilder.leftJoinAndSelect).toHaveBeenCalledWith(
+        'user.smartBins',
+        'bin',
+        'bin.deletedAt IS NULL',
+      );
+    });
+
+    it('should filter smart bins by district for Sub-Admin', async () => {
+      mockUserQueryBuilder.getMany.mockResolvedValue([]);
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      await service.findAllOwners(undefined, undefined, subAdmin);
+      expect(mockUserQueryBuilder.leftJoinAndSelect).toHaveBeenCalledWith(
+        'user.smartBins',
+        'bin',
+        'bin.deletedAt IS NULL AND LOWER(TRIM(bin.district)) IN (:...subAdminBinDist)',
+        { subAdminBinDist: ['daun penh'] },
+      );
+    });
+
+    it('should join with 1 = 0 if Sub-Admin has no assigned district in findAllOwners', async () => {
+      mockUserQueryBuilder.getMany.mockResolvedValue([]);
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      };
+      await service.findAllOwners(undefined, undefined, subAdmin);
+      expect(mockUserQueryBuilder.leftJoinAndSelect).toHaveBeenCalledWith(
+        'user.smartBins',
+        'bin',
+        'bin.deletedAt IS NULL AND 1 = 0',
+      );
     });
   });
 
@@ -348,6 +462,62 @@ describe('UserService', () => {
       const res = await service.findOwnerById('o1');
       expect(res.id).toBe('o1');
       expect(res.smartBins[0].latitude).toBe(10.5);
+      expect(mockUserQueryBuilder.leftJoinAndSelect).toHaveBeenCalledWith(
+        'user.smartBins',
+        'bin',
+        'bin.deletedAt IS NULL',
+      );
+    });
+
+    it('should filter smart bins by district for Sub-Admin in findOwnerById', async () => {
+      const owner = {
+        id: 'o1',
+        name: 'Owner 1',
+        email: 'o1@test.com',
+        role: UserRole.OWNER,
+        isActive: true,
+        smartBins: [],
+      };
+      mockUserQueryBuilder.getOne.mockResolvedValue(owner);
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+
+      await service.findOwnerById('o1', subAdmin);
+      expect(mockUserQueryBuilder.leftJoinAndSelect).toHaveBeenCalledWith(
+        'user.smartBins',
+        'bin',
+        'bin.deletedAt IS NULL AND LOWER(TRIM(bin.district)) IN (:...subAdminBinDist)',
+        { subAdminBinDist: ['daun penh'] },
+      );
+    });
+
+    it('should join with 1 = 0 if Sub-Admin has no assigned district in findOwnerById', async () => {
+      const owner = {
+        id: 'o1',
+        name: 'Owner 1',
+        email: 'o1@test.com',
+        role: UserRole.OWNER,
+        isActive: true,
+        smartBins: [],
+      };
+      mockUserQueryBuilder.getOne.mockResolvedValue(owner);
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: '',
+      };
+
+      await service.findOwnerById('o1', subAdmin);
+      expect(mockUserQueryBuilder.leftJoinAndSelect).toHaveBeenCalledWith(
+        'user.smartBins',
+        'bin',
+        'bin.deletedAt IS NULL AND 1 = 0',
+      );
     });
 
     it('should throw NotFoundException if owner not found', async () => {
@@ -468,6 +638,100 @@ describe('UserService', () => {
         service.assignBinsToOwner('o1', { binIds: ['b1'] }),
       ).rejects.toThrow(BadRequestException);
     });
+
+    it('should allow Sub-Admin to assign bins within their designated district', async () => {
+      const owner = { id: 'o1', name: 'Owner', role: UserRole.OWNER };
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      mockUserRepo.findOne.mockResolvedValueOnce(owner);
+      mockBinRepo.findBy.mockResolvedValueOnce([
+        { id: 'b1', district: 'Daun Penh', locationName: 'Central Market' },
+      ]);
+      mockBinRepo.save.mockResolvedValueOnce(true);
+      jest.spyOn(service, 'findOwnerById').mockResolvedValueOnce({
+        id: 'o1',
+        smartBins: [{ id: 'b1' } as any],
+      } as any);
+
+      const res = await service.assignBinsToOwner(
+        'o1',
+        { binIds: ['b1'] },
+        subAdmin,
+      );
+      expect(res.assignedCount).toBe(1);
+      expect(mockBinRepo.save).toHaveBeenCalled();
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to assign bin outside their designated district', async () => {
+      const owner = { id: 'o1', name: 'Owner', role: UserRole.OWNER };
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      mockUserRepo.findOne.mockResolvedValueOnce(owner);
+      mockBinRepo.findBy.mockResolvedValueOnce([
+        { id: 'b1', district: 'Chamkar Mon', locationName: 'Boeung Keng Kang' },
+      ]);
+
+      await expect(
+        service.assignBinsToOwner('o1', { binIds: ['b1'] }, subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to assign bin with substring matching district', async () => {
+      const owner = { id: 'o1', name: 'Owner', role: UserRole.OWNER };
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Mean Chey',
+      };
+      mockUserRepo.findOne.mockResolvedValueOnce(owner);
+      mockBinRepo.findBy.mockResolvedValueOnce([
+        {
+          id: 'b1',
+          district: 'Stueng Mean Chey',
+          locationName: 'Stueng Market',
+        },
+      ]);
+
+      await expect(
+        service.assignBinsToOwner('o1', { binIds: ['b1'] }, subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should allow Super-Admin to assign bins regardless of district', async () => {
+      const owner = { id: 'o1', name: 'Owner', role: UserRole.OWNER };
+      const superAdmin = {
+        userId: 'super1',
+        email: 'super@test.com',
+        role: UserRole.SUPER_ADMIN,
+        district: 'Daun Penh',
+      };
+      mockUserRepo.findOne.mockResolvedValueOnce(owner);
+      mockBinRepo.findBy.mockResolvedValueOnce([
+        { id: 'b1', district: 'Chamkar Mon', locationName: 'Boeung Keng Kang' },
+      ]);
+      mockBinRepo.save.mockResolvedValueOnce(true);
+      jest.spyOn(service, 'findOwnerById').mockResolvedValueOnce({
+        id: 'o1',
+        smartBins: [{ id: 'b1' } as any],
+      } as any);
+
+      const res = await service.assignBinsToOwner(
+        'o1',
+        { binIds: ['b1'] },
+        superAdmin,
+      );
+      expect(res.assignedCount).toBe(1);
+      expect(mockBinRepo.save).toHaveBeenCalled();
+    });
   });
 
   describe('deleteOwner', () => {
@@ -517,6 +781,231 @@ describe('UserService', () => {
 
       await expect(service.deleteOwner('o1')).rejects.toThrow(
         BadRequestException,
+      );
+    });
+  });
+
+  describe('updateUser', () => {
+    it('should update user fields including district and location (Super Admin workflow)', async () => {
+      const user = {
+        id: 'u1',
+        name: 'Old Name',
+        email: 'old@example.com',
+        role: UserRole.OWNER,
+        district: 'Daun Penh',
+        location: 'Old Loc',
+        isActive: true,
+      };
+
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...user })
+        .mockResolvedValueOnce(null) // conflict check for new email
+        .mockResolvedValueOnce({
+          ...user,
+          name: 'New Name',
+          email: 'new@example.com',
+          district: 'Toul Kork',
+          location: 'New Loc',
+          isActive: false,
+        });
+
+      mockUserRepo.save.mockResolvedValue(true);
+
+      const res = await service.updateUser(
+        'u1',
+        {
+          name: 'New Name',
+          email: 'new@example.com',
+          district: 'Toul Kork',
+          location: 'New Loc',
+          isActive: false,
+        },
+        'admin-caller',
+      );
+
+      expect(mockUserRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'New Name',
+          email: 'new@example.com',
+          district: 'Toul Kork',
+          location: 'New Loc',
+          isActive: false,
+        }),
+      );
+      expect(res).toBeDefined();
+    });
+
+    it('should throw BadRequestException when user tries to deactivate their own account', async () => {
+      const user = {
+        id: 'u1',
+        role: UserRole.SUPER_ADMIN,
+        isActive: true,
+      };
+
+      mockUserRepo.findOne.mockResolvedValueOnce({ ...user });
+
+      await expect(
+        service.updateUser('u1', { isActive: false }, 'u1'),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should throw BadRequestException when deactivating the last active Super Admin', async () => {
+      const user = {
+        id: 'u1',
+        role: UserRole.SUPER_ADMIN,
+        isActive: true,
+      };
+
+      mockUserRepo.findOne.mockResolvedValueOnce({ ...user });
+      mockUserQueryBuilder.getMany.mockResolvedValueOnce([{ ...user }]);
+
+      await expect(
+        service.updateUser('u1', { isActive: false }, 'other-admin'),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should allow deactivating a Super Admin when other active Super Admins exist', async () => {
+      const user = {
+        id: 'u1',
+        name: 'Admin 1',
+        email: 'admin1@example.com',
+        role: UserRole.SUPER_ADMIN,
+        isActive: true,
+      };
+      const otherAdmin = {
+        id: 'u2',
+        name: 'Admin 2',
+        email: 'admin2@example.com',
+        role: UserRole.SUPER_ADMIN,
+        isActive: true,
+      };
+
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...user })
+        .mockResolvedValueOnce({
+          ...user,
+          isActive: false,
+        });
+      mockUserQueryBuilder.getMany.mockResolvedValueOnce([
+        { ...user },
+        { ...otherAdmin },
+      ]);
+      mockUserRepo.save.mockResolvedValue(true);
+
+      const res = await service.updateUser(
+        'u1',
+        { isActive: false },
+        'other-admin',
+      );
+
+      expect(mockUserRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          isActive: false,
+        }),
+      );
+      expect(res).toBeDefined();
+    });
+
+    it('should throw NotFoundException if user to update does not exist', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+      await expect(
+        service.updateUser('none', { name: 'Test' }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('should throw ConflictException if new email is in use by another user', async () => {
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ id: 'u1', email: 'u1@example.com' })
+        .mockResolvedValueOnce({ id: 'u2', email: 'taken@example.com' });
+
+      await expect(
+        service.updateUser('u1', { email: 'taken@example.com' }),
+      ).rejects.toThrow(ConflictException);
+    });
+  });
+
+  describe('deleteUser', () => {
+    it('should delete a user successfully', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'u2',
+        name: 'Tech User',
+        role: UserRole.TECHNICIAN,
+      });
+      mockUserRepo.remove.mockResolvedValue(true);
+
+      const res = await service.deleteUser('u2', 'superadmin-id');
+      expect(res).toEqual({
+        message: 'User account "Tech User" deleted successfully',
+      });
+      expect(mockUserRepo.remove).toHaveBeenCalled();
+    });
+
+    it('should throw BadRequestException when user tries to delete their own account', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'u1',
+        role: UserRole.SUPER_ADMIN,
+      });
+
+      await expect(service.deleteUser('u1', 'u1')).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('should throw BadRequestException when deleting the last Super Admin', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'u1',
+        role: UserRole.SUPER_ADMIN,
+        isActive: true,
+      });
+      mockUserQueryBuilder.getMany.mockResolvedValueOnce([
+        { id: 'u1', role: UserRole.SUPER_ADMIN, isActive: true },
+      ]);
+
+      await expect(service.deleteUser('u1', 'other-admin')).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('should throw BadRequestException when deleting the last active Super Admin while inactive Super Admins exist', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'u1',
+        role: UserRole.SUPER_ADMIN,
+        isActive: true,
+      });
+      mockUserQueryBuilder.getMany.mockResolvedValueOnce([
+        { id: 'u1', role: UserRole.SUPER_ADMIN, isActive: true },
+        { id: 'u2', role: UserRole.SUPER_ADMIN, isActive: false },
+      ]);
+
+      await expect(service.deleteUser('u1', 'other-admin')).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('should allow deleting an inactive Super Admin when one active Super Admin remains', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'u2',
+        name: 'Inactive Admin',
+        role: UserRole.SUPER_ADMIN,
+        isActive: false,
+      });
+      mockUserQueryBuilder.getMany.mockResolvedValueOnce([
+        { id: 'u1', role: UserRole.SUPER_ADMIN, isActive: true },
+        { id: 'u2', role: UserRole.SUPER_ADMIN, isActive: false },
+      ]);
+      mockUserRepo.remove.mockResolvedValue(true);
+
+      const res = await service.deleteUser('u2', 'other-admin');
+      expect(res).toEqual({
+        message: 'User account "Inactive Admin" deleted successfully',
+      });
+      expect(mockUserRepo.remove).toHaveBeenCalled();
+    });
+
+    it('should throw NotFoundException if user not found', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+      await expect(service.deleteUser('none')).rejects.toThrow(
+        NotFoundException,
       );
     });
   });

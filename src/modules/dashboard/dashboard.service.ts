@@ -1,11 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, IsNull } from 'typeorm';
+import { Repository } from 'typeorm';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { BinStatus, BinStatusEnum } from '../bins/entities/bin-status.entity';
 import { Alert } from '../alerts/entities/alert.entity';
 import { User, UserRole } from '../users/entities/user.entity';
 import { SensorReading } from '../sensor-readings/entities/sensor-reading.entity';
+import { Gateway } from '../gateways/entities/gateway.entity';
+import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
 interface ReadingStatsRaw {
   activeSlots?: string | number;
@@ -14,6 +16,13 @@ interface ReadingStatsRaw {
 
 const EXPECTED_HEARTBEAT_INTERVAL_MINUTES = 5;
 const SECONDS_PER_HEARTBEAT_SLOT = EXPECTED_HEARTBEAT_INTERVAL_MINUTES * 60;
+
+export interface RequestUser {
+  userId: string;
+  role: UserRole;
+  district?: string | null;
+  email?: string;
+}
 
 @Injectable()
 export class DashboardService {
@@ -32,17 +41,55 @@ export class DashboardService {
 
     @InjectRepository(SensorReading)
     private readonly sensorReadingRepository: Repository<SensorReading>,
+
+    @InjectRepository(Gateway)
+    private readonly gatewayRepository: Repository<Gateway>,
   ) {}
+
+  private getSubAdminDistrictFilter(user?: RequestUser): {
+    isSubAdmin: boolean;
+    failClosed: boolean;
+    subAdminDistVariants: string[];
+  } {
+    if (user?.role === UserRole.SUB_ADMIN) {
+      const variants = getCanonicalDistrictVariants(user.district);
+      if (variants.length === 0) {
+        return { isSubAdmin: true, failClosed: true, subAdminDistVariants: [] };
+      }
+      return {
+        isSubAdmin: true,
+        failClosed: false,
+        subAdminDistVariants: variants,
+      };
+    }
+    return { isSubAdmin: false, failClosed: false, subAdminDistVariants: [] };
+  }
 
   /**
    * Get high-level KPI metrics for the Admin Dashboard
    */
-  async getStats() {
+  async getStats(user?: RequestUser) {
+    const { isSubAdmin, failClosed, subAdminDistVariants } =
+      this.getSubAdminDistrictFilter(user);
+
     // Query active SmartBins with status relation (respects soft deletes: deleted_at IS NULL)
-    const bins = await this.binRepository.find({
-      where: { deletedAt: IsNull() },
-      relations: { status: true },
-    });
+    const binQb = this.binRepository
+      .createQueryBuilder('bin')
+      .leftJoinAndSelect('bin.status', 'status')
+      .where('bin.deletedAt IS NULL');
+
+    if (isSubAdmin) {
+      if (failClosed) {
+        binQb.andWhere('1 = 0');
+      } else {
+        binQb.andWhere(
+          'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+          { subAdminDistVariants },
+        );
+      }
+    }
+
+    const bins = await binQb.getMany();
     const totalBins = bins.length;
 
     let availableCount = 0;
@@ -85,16 +132,75 @@ export class DashboardService {
     offlineCount = Math.min(offlineCount, provisionedCount);
     const onlineCount = Math.max(0, provisionedCount - offlineCount);
 
-    const activeOwners = await this.userRepository.count({
-      where: { role: UserRole.OWNER, isActive: true },
-    });
+    let activeOwners = 0;
+    let activeSubAdmins = 0;
+    let totalSubAdmins = 0;
 
-    const activeAlerts = await this.alertRepository
+    if (isSubAdmin) {
+      if (!failClosed) {
+        activeOwners = await this.userRepository
+          .createQueryBuilder('u')
+          .where('u.role = :role AND u.isActive = :isActive', {
+            role: UserRole.OWNER,
+            isActive: true,
+          })
+          .andWhere(
+            '(LOWER(TRIM(u.district)) IN (:...subAdminDistVariants) OR u.id IN (SELECT DISTINCT b.owner_id FROM smart_bins b WHERE b.deleted_at IS NULL AND LOWER(TRIM(b.district)) IN (:...subAdminDistVariants)))',
+            { subAdminDistVariants },
+          )
+          .getCount();
+
+        activeSubAdmins = await this.userRepository
+          .createQueryBuilder('u')
+          .where('u.role = :role AND u.isActive = :isActive', {
+            role: UserRole.SUB_ADMIN,
+            isActive: true,
+          })
+          .andWhere('LOWER(TRIM(u.district)) IN (:...subAdminDistVariants)', {
+            subAdminDistVariants,
+          })
+          .getCount();
+
+        totalSubAdmins = await this.userRepository
+          .createQueryBuilder('u')
+          .where('u.role = :role', { role: UserRole.SUB_ADMIN })
+          .andWhere('LOWER(TRIM(u.district)) IN (:...subAdminDistVariants)', {
+            subAdminDistVariants,
+          })
+          .getCount();
+      }
+    } else {
+      activeOwners = await this.userRepository.count({
+        where: { role: UserRole.OWNER, isActive: true },
+      });
+
+      activeSubAdmins = await this.userRepository.count({
+        where: { role: UserRole.SUB_ADMIN, isActive: true },
+      });
+
+      totalSubAdmins = await this.userRepository.count({
+        where: { role: UserRole.SUB_ADMIN },
+      });
+    }
+
+    const alertQb = this.alertRepository
       .createQueryBuilder('alert')
       .innerJoin('alert.bin', 'bin')
       .where('alert.isResolved = :isResolved', { isResolved: false })
-      .andWhere('bin.deletedAt IS NULL')
-      .getCount();
+      .andWhere('bin.deletedAt IS NULL');
+
+    if (isSubAdmin) {
+      if (failClosed) {
+        alertQb.andWhere('1 = 0');
+      } else {
+        alertQb.andWhere(
+          'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+          { subAdminDistVariants },
+        );
+      }
+    }
+
+    const activeAlerts = await alertQb.getCount();
 
     const onlinePercentage =
       totalBins > 0 ? ((onlineCount / totalBins) * 100).toFixed(1) : null;
@@ -134,12 +240,25 @@ export class DashboardService {
     const snrAvg = avgSnr !== null ? `${avgSnr} dB` : null;
     const signalAvg = rssiAvg ?? (snrAvg ? `${avgSnr} dB` : 'unavailable');
 
-    const totalGateways: number | null = null;
+    let totalGateways = 0;
+    if (isSubAdmin) {
+      if (!failClosed) {
+        totalGateways = await this.gatewayRepository
+          .createQueryBuilder('g')
+          .where('g.deletedAt IS NULL')
+          .andWhere('LOWER(TRIM(g.district)) IN (:...subAdminDistVariants)', {
+            subAdminDistVariants,
+          })
+          .getCount();
+      }
+    } else {
+      totalGateways = await this.gatewayRepository.count();
+    }
 
     const now = new Date();
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 
-    const expectedSlotsRaw = await this.binRepository
+    const expectedSlotsQb = this.binRepository
       .createQueryBuilder('bin')
       .innerJoin('bin.status', 'binStatus')
       .select(
@@ -169,7 +288,20 @@ export class DashboardService {
           (SELECT MIN(sr.recorded_at) FROM sensor_readings sr WHERE sr.bin_id = "bin"."id"),
           "binStatus"."recorded_at"
         ) IS NOT NULL`,
-      )
+      );
+
+    if (isSubAdmin) {
+      if (failClosed) {
+        expectedSlotsQb.andWhere('1 = 0');
+      } else {
+        expectedSlotsQb.andWhere(
+          'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+          { subAdminDistVariants },
+        );
+      }
+    }
+
+    const expectedSlotsRaw = await expectedSlotsQb
       .setParameters({
         sevenDaysAgo: sevenDaysAgo.toISOString(),
         now: now.toISOString(),
@@ -181,7 +313,7 @@ export class DashboardService {
       Number(expectedSlotsRaw?.expectedSlots || 0),
     );
 
-    const rawReadingStats = await this.sensorReadingRepository
+    const rawReadingStatsQb = this.sensorReadingRepository
       .createQueryBuilder('sr')
       .innerJoin('sr.bin', 'bin', 'bin.deleted_at IS NULL')
       .innerJoin('bin.status', 'binStatus')
@@ -193,8 +325,21 @@ export class DashboardService {
       .where('sr.recorded_at >= :sevenDaysAgo AND sr.recorded_at <= :now', {
         sevenDaysAgo: sevenDaysAgo.toISOString(),
         now: now.toISOString(),
-      })
-      .getRawOne<ReadingStatsRaw>();
+      });
+
+    if (isSubAdmin) {
+      if (failClosed) {
+        rawReadingStatsQb.andWhere('1 = 0');
+      } else {
+        rawReadingStatsQb.andWhere(
+          'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+          { subAdminDistVariants },
+        );
+      }
+    }
+
+    const rawReadingStats =
+      await rawReadingStatsQb.getRawOne<ReadingStatsRaw>();
 
     const totalActiveSlots = Number(rawReadingStats?.activeSlots || 0);
 
@@ -214,6 +359,8 @@ export class DashboardService {
       warningCount,
       fullCount,
       activeOwners,
+      activeSubAdmins,
+      totalSubAdmins,
       activeAlerts,
       totalGateways,
       signalAvg,
@@ -257,17 +404,36 @@ export class DashboardService {
   /**
    * Get map coordinates and current status for all active SmartBins
    */
-  async getMapBins() {
-    const bins = await this.binRepository.find({
-      where: { deletedAt: IsNull() },
-      relations: { status: true },
-    });
+  async getMapBins(user?: RequestUser) {
+    const { isSubAdmin, failClosed, subAdminDistVariants } =
+      this.getSubAdminDistrictFilter(user);
+
+    const qb = this.binRepository
+      .createQueryBuilder('bin')
+      .leftJoinAndSelect('bin.status', 'status')
+      .leftJoinAndSelect('bin.gateway', 'gateway')
+      .where('bin.deletedAt IS NULL');
+
+    if (isSubAdmin) {
+      if (failClosed) {
+        qb.andWhere('1 = 0');
+      } else {
+        qb.andWhere('LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)', {
+          subAdminDistVariants,
+        });
+      }
+    }
+
+    const bins = await qb.getMany();
 
     return bins.map((bin) => ({
       id: bin.id,
       deviceEui: bin.deviceEui,
       name: bin.name,
       locationName: bin.locationName || 'Unspecified Location',
+      district: bin.district || bin.gateway?.district || null,
+      gatewayId: bin.gatewayId || null,
+      gatewayName: bin.gateway ? bin.gateway.name : null,
       latitude: bin.latitude != null ? Number(bin.latitude) : null,
       longitude: bin.longitude != null ? Number(bin.longitude) : null,
       fillLevelPct: bin.status ? bin.status.fillLevelPct : null,
@@ -282,12 +448,28 @@ export class DashboardService {
   /**
    * Get active alerts for non-deleted bins for dashboard sidebar
    */
-  async getActiveAlerts(limit = 10) {
-    const alerts = await this.alertRepository
+  async getActiveAlerts(limit = 10, user?: RequestUser) {
+    const { isSubAdmin, failClosed, subAdminDistVariants } =
+      this.getSubAdminDistrictFilter(user);
+
+    const qb = this.alertRepository
       .createQueryBuilder('alert')
       .innerJoinAndSelect('alert.bin', 'bin')
+      .leftJoinAndSelect('bin.gateway', 'gateway')
       .where('alert.isResolved = :isResolved', { isResolved: false })
-      .andWhere('bin.deletedAt IS NULL')
+      .andWhere('bin.deletedAt IS NULL');
+
+    if (isSubAdmin) {
+      if (failClosed) {
+        qb.andWhere('1 = 0');
+      } else {
+        qb.andWhere('LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)', {
+          subAdminDistVariants,
+        });
+      }
+    }
+
+    const alerts = await qb
       .orderBy('alert.triggeredAt', 'DESC')
       .take(limit)
       .getMany();
@@ -299,6 +481,10 @@ export class DashboardService {
       locationName: alert.bin
         ? alert.bin.locationName || 'Unknown Location'
         : 'Unknown Location',
+      district: alert.bin
+        ? alert.bin.district || alert.bin.gateway?.district || null
+        : null,
+      gatewayId: alert.bin ? alert.bin.gatewayId || null : null,
       type: alert.type,
       message: alert.message,
       triggeredAt: alert.triggeredAt,
@@ -310,10 +496,25 @@ export class DashboardService {
    * Queries alerts independently of getActiveAlerts (without filtering isResolved)
    * to ensure resolved events remain present in recent activities.
    */
-  async getRecentActivities(limit = 10) {
-    const recentAlerts = await this.alertRepository
+  async getRecentActivities(limit = 10, user?: RequestUser) {
+    const { isSubAdmin, failClosed, subAdminDistVariants } =
+      this.getSubAdminDistrictFilter(user);
+
+    const qb = this.alertRepository
       .createQueryBuilder('alert')
-      .leftJoinAndSelect('alert.bin', 'bin', 'bin.deleted_at IS NULL')
+      .leftJoinAndSelect('alert.bin', 'bin', 'bin.deleted_at IS NULL');
+
+    if (isSubAdmin) {
+      if (failClosed) {
+        qb.andWhere('1 = 0');
+      } else {
+        qb.andWhere('LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)', {
+          subAdminDistVariants,
+        });
+      }
+    }
+
+    const recentAlerts = await qb
       .orderBy('alert.triggeredAt', 'DESC')
       .take(limit)
       .getMany();
@@ -332,82 +533,243 @@ export class DashboardService {
    * Get historical analytics and telemetry metrics for Admin Dashboard
    * Aggregates real persisted sensor readings, users, bins, and alerts from database for active bins
    */
-  async getAnalytics() {
+  async getAnalytics(range?: string, user?: RequestUser) {
+    const { isSubAdmin, failClosed, subAdminDistVariants } =
+      this.getSubAdminDistrictFilter(user);
+
     const now = new Date();
+    const normalizedRange = (range || 'today').toLowerCase().trim();
 
-    // 1. 24-Hour Telemetry Volume (Aggregated from real SensorReadings over 4-hour windows using 1 grouped DB query)
-    const todayStart = new Date(
-      Date.UTC(
-        now.getUTCFullYear(),
-        now.getUTCMonth(),
-        now.getUTCDate(),
-        0,
-        0,
-        0,
-        0,
-      ),
-    );
-
-    const todayEnd = new Date(
-      Date.UTC(
-        now.getUTCFullYear(),
-        now.getUTCMonth(),
-        now.getUTCDate(),
-        23,
-        59,
-        59,
-        999,
-      ),
-    );
-
-    const rawTraffic = await this.sensorReadingRepository
-      .createQueryBuilder('reading')
-      .innerJoin('reading.bin', 'bin', 'bin.deleted_at IS NULL')
-      .select(
-        `FLOOR(EXTRACT(HOUR FROM reading.recorded_at AT TIME ZONE 'UTC') / 4)`,
-        'bucket',
-      )
-      .addSelect('COUNT(reading.id)', 'count')
-      .where(
-        'reading.recorded_at >= :todayStart AND reading.recorded_at <= :todayEnd',
-        {
-          todayStart: todayStart.toISOString(),
-          todayEnd: todayEnd.toISOString(),
-        },
-      )
-      .groupBy(
-        `FLOOR(EXTRACT(HOUR FROM reading.recorded_at AT TIME ZONE 'UTC') / 4)`,
-      )
-      .getRawMany<{ bucket: string | number; count: string | number }>();
-
-    const trafficMap = new Map<number, number>();
-    rawTraffic.forEach((row) => {
-      trafficMap.set(Number(row.bucket), Number(row.count || 0));
-    });
-
-    const timeIntervals = [0, 4, 8, 12, 16, 20, 24];
     const telemetryTraffic: {
       time: string;
       packets: number;
       gatewayLoadPct: number | null;
     }[] = [];
 
-    for (let i = 0; i < timeIntervals.length - 1; i++) {
-      const startHour = timeIntervals[i];
-      const packets = trafficMap.get(i) || 0;
-      const gatewayLoadPct: number | null = null;
-      const timeLabel = `${startHour.toString().padStart(2, '0')}:00`;
+    let totalGateways = 0;
+    if (isSubAdmin) {
+      if (!failClosed) {
+        totalGateways = await this.gatewayRepository
+          .createQueryBuilder('g')
+          .where('g.deletedAt IS NULL')
+          .andWhere('LOWER(TRIM(g.district)) IN (:...subAdminDistVariants)', {
+            subAdminDistVariants,
+          })
+          .getCount();
+      }
+    } else {
+      totalGateways = await this.gatewayRepository.count();
+    }
 
-      telemetryTraffic.push({
-        time: timeLabel,
-        packets,
-        gatewayLoadPct,
+    if (normalizedRange === '7d') {
+      const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const startDate = new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000);
+      startDate.setUTCHours(0, 0, 0, 0);
+
+      const rawTrafficQb = this.sensorReadingRepository
+        .createQueryBuilder('reading')
+        .innerJoin('reading.bin', 'bin', 'bin.deleted_at IS NULL')
+        .select(
+          `TO_CHAR(reading.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+          'dayKey',
+        )
+        .addSelect('COUNT(reading.id)', 'count')
+        .where(
+          'reading.recorded_at >= :startDate AND reading.recorded_at <= :now',
+          {
+            startDate: startDate.toISOString(),
+            now: now.toISOString(),
+          },
+        );
+
+      if (isSubAdmin) {
+        if (failClosed) {
+          rawTrafficQb.andWhere('1 = 0');
+        } else {
+          rawTrafficQb.andWhere(
+            'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+            { subAdminDistVariants },
+          );
+        }
+      }
+
+      const rawTraffic = await rawTrafficQb
+        .groupBy(
+          `TO_CHAR(reading.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+        )
+        .getRawMany<{ dayKey: string; count: string | number }>();
+
+      const trafficMap = new Map<string, number>();
+      rawTraffic.forEach((row) => {
+        trafficMap.set(row.dayKey, Number(row.count || 0));
       });
+
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
+        const yyyy = d.getUTCFullYear();
+        const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(d.getUTCDate()).padStart(2, '0');
+        const key = `${yyyy}-${mm}-${dd}`;
+        const label = `${dayNames[d.getUTCDay()]} (${dd})`;
+        const packets = trafficMap.get(key) || 0;
+        const gatewayLoadPct =
+          totalGateways > 0
+            ? Math.min(100, Math.round((packets / (totalGateways * 150)) * 100))
+            : null;
+
+        telemetryTraffic.push({
+          time: label,
+          packets,
+          gatewayLoadPct,
+        });
+      }
+    } else if (normalizedRange === '30d') {
+      const startDate = new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000);
+      startDate.setUTCHours(0, 0, 0, 0);
+
+      const rawTrafficQb = this.sensorReadingRepository
+        .createQueryBuilder('reading')
+        .innerJoin('reading.bin', 'bin', 'bin.deleted_at IS NULL')
+        .select(
+          `TO_CHAR(reading.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+          'dayKey',
+        )
+        .addSelect('COUNT(reading.id)', 'count')
+        .where(
+          'reading.recorded_at >= :startDate AND reading.recorded_at <= :now',
+          {
+            startDate: startDate.toISOString(),
+            now: now.toISOString(),
+          },
+        );
+
+      if (isSubAdmin) {
+        if (failClosed) {
+          rawTrafficQb.andWhere('1 = 0');
+        } else {
+          rawTrafficQb.andWhere(
+            'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+            { subAdminDistVariants },
+          );
+        }
+      }
+
+      const rawTraffic = await rawTrafficQb
+        .groupBy(
+          `TO_CHAR(reading.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+        )
+        .getRawMany<{ dayKey: string; count: string | number }>();
+
+      const trafficMap = new Map<string, number>();
+      rawTraffic.forEach((row) => {
+        trafficMap.set(row.dayKey, Number(row.count || 0));
+      });
+
+      for (let i = 6; i >= 0; i--) {
+        const daysAgo = Math.round(i * 4.8);
+        const d = new Date(now.getTime() - daysAgo * 24 * 60 * 60 * 1000);
+        const yyyy = d.getUTCFullYear();
+        const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(d.getUTCDate()).padStart(2, '0');
+        const key = `${yyyy}-${mm}-${dd}`;
+        const label = `${mm}/${dd}`;
+        const packets = trafficMap.get(key) || 0;
+        const gatewayLoadPct =
+          totalGateways > 0
+            ? Math.min(100, Math.round((packets / (totalGateways * 150)) * 100))
+            : null;
+
+        telemetryTraffic.push({
+          time: label,
+          packets,
+          gatewayLoadPct,
+        });
+      }
+    } else {
+      // 1. 24-Hour Telemetry Volume (Aggregated from real SensorReadings over 4-hour windows using 1 grouped DB query)
+      const todayStart = new Date(
+        Date.UTC(
+          now.getUTCFullYear(),
+          now.getUTCMonth(),
+          now.getUTCDate(),
+          0,
+          0,
+          0,
+          0,
+        ),
+      );
+
+      const todayEnd = new Date(
+        Date.UTC(
+          now.getUTCFullYear(),
+          now.getUTCMonth(),
+          now.getUTCDate(),
+          23,
+          59,
+          59,
+          999,
+        ),
+      );
+
+      const rawTrafficQb = this.sensorReadingRepository
+        .createQueryBuilder('reading')
+        .innerJoin('reading.bin', 'bin', 'bin.deleted_at IS NULL')
+        .select(
+          `FLOOR(EXTRACT(HOUR FROM reading.recorded_at AT TIME ZONE 'UTC') / 4)`,
+          'bucket',
+        )
+        .addSelect('COUNT(reading.id)', 'count')
+        .where(
+          'reading.recorded_at >= :todayStart AND reading.recorded_at <= :todayEnd',
+          {
+            todayStart: todayStart.toISOString(),
+            todayEnd: todayEnd.toISOString(),
+          },
+        );
+
+      if (isSubAdmin) {
+        if (failClosed) {
+          rawTrafficQb.andWhere('1 = 0');
+        } else {
+          rawTrafficQb.andWhere(
+            'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+            { subAdminDistVariants },
+          );
+        }
+      }
+
+      const rawTraffic = await rawTrafficQb
+        .groupBy(
+          `FLOOR(EXTRACT(HOUR FROM reading.recorded_at AT TIME ZONE 'UTC') / 4)`,
+        )
+        .getRawMany<{ bucket: string | number; count: string | number }>();
+
+      const trafficMap = new Map<number, number>();
+      rawTraffic.forEach((row) => {
+        trafficMap.set(Number(row.bucket), Number(row.count || 0));
+      });
+
+      const timeIntervals = [0, 4, 8, 12, 16, 20, 24];
+
+      for (let i = 0; i < timeIntervals.length - 1; i++) {
+        const startHour = timeIntervals[i];
+        const packets = trafficMap.get(i) || 0;
+        const gatewayLoadPct =
+          totalGateways > 0
+            ? Math.min(100, Math.round((packets / (totalGateways * 50)) * 100))
+            : null;
+        const timeLabel = `${startHour.toString().padStart(2, '0')}:00`;
+
+        telemetryTraffic.push({
+          time: timeLabel,
+          packets,
+          gatewayLoadPct,
+        });
+      }
     }
 
     // 2. 6-Month Platform Growth (historical snapshot — includes deactivated owners & soft-deleted bins)
-    // To accurately represent historical growth, we fetch ALL records regardless
-    // of their current state and evaluate each record's lifecycle at each month end:
+    // To accurately represent historical growth, we fetch records and evaluate each record's lifecycle at each month end:
     //   - Bins: included if created_at <= monthEnd AND (not deleted OR deleted_at > monthEnd)
     //   - Owners: included if created_at <= monthEnd (cumulative creations)
     const monthNames = [
@@ -425,14 +787,42 @@ export class DashboardService {
       'Dec',
     ];
 
-    const allOwners = await this.userRepository.find({
-      where: { role: UserRole.OWNER },
-    });
+    let allOwners: User[] = [];
+    if (isSubAdmin) {
+      if (!failClosed) {
+        allOwners = await this.userRepository
+          .createQueryBuilder('u')
+          .where('u.role = :role', { role: UserRole.OWNER })
+          .andWhere(
+            '(LOWER(TRIM(u.district)) IN (:...subAdminDistVariants) OR u.id IN (SELECT DISTINCT b.owner_id FROM smart_bins b WHERE LOWER(TRIM(b.district)) IN (:...subAdminDistVariants)))',
+            { subAdminDistVariants },
+          )
+          .getMany();
+      }
+    } else {
+      allOwners = await this.userRepository.find({
+        where: { role: UserRole.OWNER },
+      });
+    }
 
-    const allBins = await this.binRepository.find({
-      withDeleted: true,
-      relations: { status: true },
-    });
+    let allBins: SmartBin[] = [];
+    if (isSubAdmin) {
+      if (!failClosed) {
+        allBins = await this.binRepository
+          .createQueryBuilder('bin')
+          .withDeleted()
+          .leftJoinAndSelect('bin.status', 'status')
+          .where('LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)', {
+            subAdminDistVariants,
+          })
+          .getMany();
+      }
+    } else {
+      allBins = await this.binRepository.find({
+        withDeleted: true,
+        relations: { status: true },
+      });
+    }
 
     const platformGrowth: { month: string; owners: number; devices: number }[] =
       [];
@@ -506,7 +896,7 @@ export class DashboardService {
       ),
     );
 
-    const rawDailyStats = await this.sensorReadingRepository
+    const rawDailyStatsQb = this.sensorReadingRepository
       .createQueryBuilder('sr')
       .innerJoin('sr.bin', 'bin', 'bin.deleted_at IS NULL')
       .innerJoin('bin.status', 'binStatus')
@@ -524,7 +914,20 @@ export class DashboardService {
       .where('sr.recorded_at >= :sevenDaysStart AND sr.recorded_at <= :now', {
         sevenDaysStart: sevenDaysStart.toISOString(),
         now: now.toISOString(),
-      })
+      });
+
+    if (isSubAdmin) {
+      if (failClosed) {
+        rawDailyStatsQb.andWhere('1 = 0');
+      } else {
+        rawDailyStatsQb.andWhere(
+          'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+          { subAdminDistVariants },
+        );
+      }
+    }
+
+    const rawDailyStats = await rawDailyStatsQb
       .groupBy(`TO_CHAR(sr.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')`)
       .getRawMany<{
         dayDate: string;
@@ -643,13 +1046,9 @@ export class DashboardService {
           const effectiveStart = Math.max(startMs, activeStartMs);
           const effectiveEnd = Math.min(endMs, nowMs);
           if (effectiveEnd > effectiveStart) {
-            // Count expected slots using bucket boundaries matching the SQL numerator's
-            // FLOOR(epoch / 300) logic, so both sides use identical inclusivity.
             const startBucket = Math.floor(
               effectiveStart / 1000 / SECONDS_PER_HEARTBEAT_SLOT,
             );
-            // For past days (i > 0), effectiveEnd is midnight of next day (non-inclusive upper bound),
-            // so subtract 1 ms to reference the last millisecond of the current day.
             const endBucketTs = i > 0 ? effectiveEnd - 1 : effectiveEnd;
             const endBucket = Math.floor(
               endBucketTs / 1000 / SECONDS_PER_HEARTBEAT_SLOT,

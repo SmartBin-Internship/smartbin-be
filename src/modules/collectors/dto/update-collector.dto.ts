@@ -20,4 +20,8 @@ export class UpdateCollectorDto {
   @IsOptional()
   @IsString()
   location?: string;
+
+  @IsOptional()
+  @IsString()
+  district?: string;
 }

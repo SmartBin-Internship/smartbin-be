@@ -14,6 +14,8 @@ import {
 } from './entities/maintenance-request.entity';
 import { CreateMaintenanceRequestDto } from './dto/create-maintenance-request.dto';
 import { SmartBin } from '../bins/entities/bin.entity';
+import { Alert } from '../alerts/entities/alert.entity';
+import { UserRole } from '../../common/enums/role.enum';
 
 describe('MaintenanceRequestsService', () => {
   let service: MaintenanceRequestsService;
@@ -39,6 +41,12 @@ describe('MaintenanceRequestsService', () => {
     findOne: jest.fn(),
   };
 
+  const mockAlertRepo = {
+    find: jest.fn().mockResolvedValue([]),
+    findOne: jest.fn(),
+    save: jest.fn(),
+  };
+
   const mockTxQueryBuilder = {
     setLock: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
@@ -60,6 +68,7 @@ describe('MaintenanceRequestsService', () => {
     jest.clearAllMocks();
     mockMaintenanceRepo.createQueryBuilder.mockReturnValue(mockQueryBuilder);
     mockManager.createQueryBuilder.mockReturnValue(mockTxQueryBuilder);
+    mockAlertRepo.find.mockResolvedValue([]);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -71,6 +80,10 @@ describe('MaintenanceRequestsService', () => {
         {
           provide: getRepositoryToken(SmartBin),
           useValue: mockBinRepo,
+        },
+        {
+          provide: getRepositoryToken(Alert),
+          useValue: mockAlertRepo,
         },
         {
           provide: DataSource,
@@ -135,7 +148,7 @@ describe('MaintenanceRequestsService', () => {
   describe('findAll', () => {
     it('should throw ForbiddenException if user has invalid role', async () => {
       await expect(
-        service.findAll({}, { userId: 'u1', role: 'collector' }),
+        service.findAll({}, { userId: 'u1', role: UserRole.COLLECTOR }),
       ).rejects.toThrow(ForbiddenException);
     });
 
@@ -149,30 +162,57 @@ describe('MaintenanceRequestsService', () => {
           issueType: MaintenanceIssueType.HARDWARE,
           status: MaintenanceStatus.PENDING,
         },
-        { userId: 'owner-1', role: 'owner' },
+        { userId: 'owner-1', role: UserRole.OWNER },
       );
-      expect(res).toEqual([{ id: 'req-1' }]);
+      expect(res).toEqual([
+        { id: 'req-1', resolutionNotes: null, resolvedAt: null },
+      ]);
+    });
+
+    it('should scope list of requests to Sub-Admin district', async () => {
+      mockQueryBuilder.getMany.mockResolvedValue([{ id: 'req-1' }]);
+
+      const res = await service.findAll(
+        {},
+        { userId: 'sub-1', role: UserRole.SUB_ADMIN, district: 'District 1' },
+      );
+      expect(res).toHaveProperty('length', 1);
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
+        { subAdminDist: ['district 1'] },
+      );
+    });
+
+    it('should fail closed for Sub-Admin without district in findAll', async () => {
+      mockQueryBuilder.getMany.mockResolvedValue([]);
+
+      const res = await service.findAll(
+        {},
+        { userId: 'sub-1', role: UserRole.SUB_ADMIN, district: null },
+      );
+      expect(res).toEqual([]);
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith('1 = 0');
     });
   });
 
   describe('findOne', () => {
     it('should throw ForbiddenException if user role is not allowed', async () => {
       await expect(
-        service.findOne('req-1', { userId: 'u1', role: 'collector' }),
+        service.findOne('req-1', { userId: 'u1', role: UserRole.COLLECTOR }),
       ).rejects.toThrow(ForbiddenException);
     });
 
     it('should throw NotFoundException if request not found', async () => {
       mockQueryBuilder.getOne.mockResolvedValue(null);
       await expect(
-        service.findOne('req-1', { userId: 'u1', role: 'super_admin' }),
+        service.findOne('req-1', { userId: 'u1', role: UserRole.SUPER_ADMIN }),
       ).rejects.toThrow(NotFoundException);
     });
 
     it('should throw NotFoundException if bin is missing', async () => {
       mockQueryBuilder.getOne.mockResolvedValue({ id: 'req-1', bin: null });
       await expect(
-        service.findOne('req-1', { userId: 'u1', role: 'super_admin' }),
+        service.findOne('req-1', { userId: 'u1', role: UserRole.SUPER_ADMIN }),
       ).rejects.toThrow(NotFoundException);
     });
 
@@ -182,8 +222,63 @@ describe('MaintenanceRequestsService', () => {
         bin: { ownerId: 'other-owner' },
       });
       await expect(
-        service.findOne('req-1', { userId: 'owner-1', role: 'owner' }),
+        service.findOne('req-1', { userId: 'owner-1', role: UserRole.OWNER }),
       ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw NotFoundException if Sub-Admin accesses foreign district bin', async () => {
+      mockQueryBuilder.getOne.mockResolvedValue({
+        id: 'req-1',
+        bin: { district: 'District 2', locationName: 'Central' },
+      });
+      await expect(
+        service.findOne('req-1', {
+          userId: 'sub-1',
+          role: UserRole.SUB_ADMIN,
+          district: 'District 1',
+        }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('should throw NotFoundException if Sub-Admin accesses bin with substring matching district in findOne', async () => {
+      mockQueryBuilder.getOne.mockResolvedValue({
+        id: 'req-substring',
+        bin: { district: 'Stueng Mean Chey' },
+      });
+      await expect(
+        service.findOne('req-substring', {
+          userId: 'sub-mean-chey',
+          role: UserRole.SUB_ADMIN,
+          district: 'Mean Chey',
+        }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('should throw NotFoundException if Sub-Admin has no district in findOne', async () => {
+      mockQueryBuilder.getOne.mockResolvedValue({
+        id: 'req-1',
+        bin: { district: 'District 1' },
+      });
+      await expect(
+        service.findOne('req-1', {
+          userId: 'sub-1',
+          role: UserRole.SUB_ADMIN,
+          district: null,
+        }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('should return request for authorized Sub-Admin in same district', async () => {
+      mockQueryBuilder.getOne.mockResolvedValue({
+        id: 'req-1',
+        bin: { district: 'District 1' },
+      });
+      const res = await service.findOne('req-1', {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'District 1',
+      });
+      expect(res).toHaveProperty('id', 'req-1');
     });
 
     it('should return request for authorized owner or super_admin', async () => {
@@ -193,9 +288,10 @@ describe('MaintenanceRequestsService', () => {
       });
       const res = await service.findOne('req-1', {
         userId: 'owner-1',
-        role: 'owner',
+        role: UserRole.OWNER,
       });
       expect(res).toHaveProperty('id', 'req-1');
+      expect(res).toHaveProperty('resolutionNotes', null);
     });
   });
 
@@ -206,6 +302,44 @@ describe('MaintenanceRequestsService', () => {
       await expect(service.update('req-1', {})).rejects.toThrow(
         NotFoundException,
       );
+    });
+
+    it('should throw ForbiddenException if Sub-Admin updates request in foreign district', async () => {
+      const existing = {
+        id: 'req-1',
+        status: MaintenanceStatus.PENDING,
+        binId: 'bin-1',
+      };
+      mockTxQueryBuilder.getOne.mockResolvedValue(existing);
+      mockManager.findOne.mockResolvedValue({
+        id: 'bin-1',
+        district: 'District 2',
+      });
+
+      await expect(
+        service.update(
+          'req-1',
+          { status: MaintenanceStatus.IN_PROGRESS },
+          { userId: 'sub-1', role: UserRole.SUB_ADMIN, district: 'District 1' },
+        ),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw ForbiddenException if Sub-Admin has no assigned district in update', async () => {
+      const existing = {
+        id: 'req-1',
+        status: MaintenanceStatus.PENDING,
+        binId: 'bin-1',
+      };
+      mockTxQueryBuilder.getOne.mockResolvedValue(existing);
+
+      await expect(
+        service.update(
+          'req-1',
+          { status: MaintenanceStatus.IN_PROGRESS },
+          { userId: 'sub-1', role: UserRole.SUB_ADMIN, district: null },
+        ),
+      ).rejects.toThrow(ForbiddenException);
     });
 
     it('should update request successfully when status transition is valid', async () => {

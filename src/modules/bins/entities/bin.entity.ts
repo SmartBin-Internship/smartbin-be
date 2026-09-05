@@ -47,6 +47,10 @@ export class SmartBin {
   @Column({ name: 'location_name', length: 255, nullable: true })
   locationName!: string;
 
+  /** Municipal district or jurisdiction (e.g. Daun Penh, Chamkar Mon) */
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  district?: string | null;
+
   @Column({ type: 'decimal', precision: 9, scale: 6, nullable: true })
   latitude!: number;
 
