@@ -4,8 +4,9 @@ import { DashboardService } from './dashboard.service';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { BinStatus } from '../bins/entities/bin-status.entity';
 import { Alert } from '../alerts/entities/alert.entity';
-import { User } from '../users/entities/user.entity';
+import { User, UserRole } from '../users/entities/user.entity';
 import { SensorReading } from '../sensor-readings/entities/sensor-reading.entity';
+import { Gateway } from '../gateways/entities/gateway.entity';
 
 describe('DashboardService', () => {
   let service: DashboardService;
@@ -52,9 +53,16 @@ describe('DashboardService', () => {
   const mockUserRepo = {
     count: jest.fn(),
     find: jest.fn(),
+    createQueryBuilder: jest.fn(),
   };
 
   const mockSensorReadingRepo = {
+    createQueryBuilder: jest.fn(),
+  };
+
+  const mockGatewayRepo = {
+    count: jest.fn().mockResolvedValue(4),
+    find: jest.fn().mockResolvedValue([]),
     createQueryBuilder: jest.fn(),
   };
 
@@ -81,6 +89,7 @@ describe('DashboardService', () => {
           provide: getRepositoryToken(SensorReading),
           useValue: mockSensorReadingRepo,
         },
+        { provide: getRepositoryToken(Gateway), useValue: mockGatewayRepo },
       ],
     }).compile();
 
@@ -93,7 +102,7 @@ describe('DashboardService', () => {
 
   describe('getMapBins', () => {
     it('should preserve valid 0 coordinates for latitude and longitude', async () => {
-      mockBinRepo.find.mockResolvedValue([
+      mockBinQB.getMany.mockResolvedValue([
         {
           id: 'bin-0',
           deviceEui: '1122334455667788',
@@ -111,6 +120,33 @@ describe('DashboardService', () => {
       expect(mapBins[0].latitude).toBe(0);
       expect(mapBins[0].longitude).toBe(0);
     });
+
+    it('should apply district filtering for Sub-Admin', async () => {
+      mockBinQB.getMany.mockResolvedValue([]);
+
+      await service.getMapBins({
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      });
+
+      expect(mockBinQB.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+        { subAdminDistVariants: ['daun penh'] },
+      );
+    });
+
+    it('should fail closed for Sub-Admin with no assigned district', async () => {
+      mockBinQB.getMany.mockResolvedValue([]);
+
+      await service.getMapBins({
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      });
+
+      expect(mockBinQB.andWhere).toHaveBeenCalledWith('1 = 0');
+    });
   });
 
   describe('getRecentActivities', () => {
@@ -120,6 +156,7 @@ describe('DashboardService', () => {
         leftJoinAndSelect: jest.fn().mockReturnThis(),
         orderBy: jest.fn().mockReturnThis(),
         take: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
         getMany: jest.fn().mockResolvedValue([
           {
             id: 'alert-1',
@@ -178,7 +215,7 @@ describe('DashboardService', () => {
 
   describe('getStats', () => {
     it('should report 0.0% system uptime when active bins exist but zero readings were recorded', async () => {
-      mockBinRepo.find.mockResolvedValue([
+      mockBinQB.getMany.mockResolvedValue([
         {
           id: 'bin-1',
           status: null,
@@ -186,7 +223,10 @@ describe('DashboardService', () => {
           criticalThreshold: 90,
         },
       ]);
-      mockUserRepo.count.mockResolvedValue(1);
+      mockUserRepo.count
+        .mockResolvedValueOnce(5) // activeOwners
+        .mockResolvedValueOnce(2) // activeSubAdmins
+        .mockResolvedValueOnce(3); // totalSubAdmins
       mockAlertRepo.count.mockResolvedValue(0);
 
       mockBinQB.getRawOne.mockResolvedValue({ expectedSlots: '2016' });
@@ -202,6 +242,37 @@ describe('DashboardService', () => {
         'binStatus',
       );
       expect(stats.systemUptime).toBe('0%');
+      expect(stats.activeOwners).toBe(5);
+      expect(stats.activeSubAdmins).toBe(2);
+      expect(stats.totalSubAdmins).toBe(3);
+    });
+
+    it('should scope stats queries to Sub-Admin district', async () => {
+      mockBinQB.getMany.mockResolvedValue([]);
+      mockBinQB.getRawOne.mockResolvedValue({ expectedSlots: '0' });
+      mockSensorReadingQB.getRawOne.mockResolvedValue({ activeSlots: '0' });
+
+      const mockUserQB = createMockQueryBuilder();
+      mockUserQB.getCount.mockResolvedValue(1);
+      mockUserRepo.createQueryBuilder = jest.fn().mockReturnValue(mockUserQB);
+
+      const mockGatewayQB = createMockQueryBuilder();
+      mockGatewayQB.getCount.mockResolvedValue(2);
+      mockGatewayRepo.createQueryBuilder = jest
+        .fn()
+        .mockReturnValue(mockGatewayQB);
+
+      const stats = await service.getStats({
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      });
+
+      expect(mockBinQB.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+        { subAdminDistVariants: ['daun penh'] },
+      );
+      expect(stats.totalBins).toBe(0);
     });
   });
 

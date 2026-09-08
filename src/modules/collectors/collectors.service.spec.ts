@@ -1,6 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { CollectorsService } from './collectors.service';
 import { User, UserRole } from '../users/entities/user.entity';
@@ -97,7 +102,7 @@ describe('CollectorsService', () => {
       phone: '1234567890',
     };
 
-    it('should create collector successfully', async () => {
+    it('should create collector successfully for super admin', async () => {
       mockUserRepo.findOne.mockResolvedValueOnce(null);
       mockUserRepo.create.mockReturnValue({
         id: 'c1',
@@ -117,6 +122,45 @@ describe('CollectorsService', () => {
       expect((res as any).passwordHash).toBeUndefined();
     });
 
+    it('should auto-assign Sub-Admin district if omitted', async () => {
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+      mockUserRepo.create.mockImplementation((data) => ({ id: 'c1', ...data }));
+      mockUserRepo.save.mockImplementation((data) => Promise.resolve(data));
+
+      const res = await service.createCollector(dto, subAdmin);
+      expect(res.district).toBe('Daun Penh');
+    });
+
+    it('should throw ForbiddenException if Sub-Admin specifies another district', async () => {
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      await expect(
+        service.createCollector({ ...dto, district: 'Toul Kork' }, subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should extract district from location route string', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+      mockUserRepo.create.mockImplementation((data) => ({ id: 'c1', ...data }));
+      mockUserRepo.save.mockImplementation((data) => Promise.resolve(data));
+
+      const res = await service.createCollector({
+        ...dto,
+        location: 'Route 03 - Toul Kork',
+      });
+      expect(res.district).toBe('Toul Kork');
+    });
+
     it('should throw ConflictException if email exists', async () => {
       mockUserRepo.findOne.mockResolvedValueOnce({ id: 'existing' });
       await expect(service.createCollector(dto)).rejects.toThrow(
@@ -126,23 +170,79 @@ describe('CollectorsService', () => {
   });
 
   describe('findAllCollectors', () => {
-    it('should return list of collectors with filters', async () => {
+    it('should return list of collectors with filters for super admin', async () => {
       mockUserQueryBuilder.getMany.mockResolvedValue([
         { id: 'c1', role: UserRole.COLLECTOR },
       ]);
       const res = await service.findAllCollectors('search', true);
       expect(res).toEqual([{ id: 'c1', role: UserRole.COLLECTOR }]);
     });
+
+    it('should apply district filtering for Sub-Admin', async () => {
+      mockUserQueryBuilder.getMany.mockResolvedValue([
+        { id: 'c1', role: UserRole.COLLECTOR, district: 'Daun Penh' },
+      ]);
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+
+      const res = await service.findAllCollectors(
+        undefined,
+        undefined,
+        subAdmin,
+      );
+      expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
+        expect.stringContaining('LOWER(TRIM(user.district))'),
+        expect.any(Object),
+      );
+      expect(res).toHaveLength(1);
+    });
   });
 
   describe('findCollectorById', () => {
-    it('should return collector if found', async () => {
+    it('should return collector if found for super admin', async () => {
       mockUserRepo.findOne.mockResolvedValueOnce({
         id: 'c1',
         role: UserRole.COLLECTOR,
       });
       const res = await service.findCollectorById('c1');
       expect(res).toEqual({ id: 'c1', role: UserRole.COLLECTOR });
+    });
+
+    it('should return collector for Sub-Admin in matching district', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'c1',
+        role: UserRole.COLLECTOR,
+        district: 'Daun Penh',
+      });
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      const res = await service.findCollectorById('c1', subAdmin);
+      expect(res.id).toBe('c1');
+    });
+
+    it('should throw NotFoundException for Sub-Admin if collector in different district', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'c1',
+        role: UserRole.COLLECTOR,
+        district: 'Toul Kork',
+      });
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      await expect(service.findCollectorById('c1', subAdmin)).rejects.toThrow(
+        NotFoundException,
+      );
     });
 
     it('should throw NotFoundException if not found', async () => {
@@ -154,11 +254,12 @@ describe('CollectorsService', () => {
   });
 
   describe('updateCollector', () => {
-    it('should update collector successfully', async () => {
+    it('should update collector successfully for super admin', async () => {
       const collector = {
         id: 'c1',
         email: 'old@test.com',
         role: UserRole.COLLECTOR,
+        district: 'Daun Penh',
       };
       jest
         .spyOn(service, 'findCollectorById')
@@ -174,6 +275,52 @@ describe('CollectorsService', () => {
         email: 'new@test.com',
       });
       expect(res).toHaveProperty('name', 'Updated');
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to update collector in other district', async () => {
+      const collector = {
+        id: 'c1',
+        email: 'old@test.com',
+        role: UserRole.COLLECTOR,
+        district: 'Toul Kork',
+      };
+      jest
+        .spyOn(service, 'findCollectorById')
+        .mockResolvedValueOnce(collector as any);
+
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+
+      await expect(
+        service.updateCollector('c1', { name: 'Hacked' }, subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to transfer collector to another district', async () => {
+      const collector = {
+        id: 'c1',
+        email: 'old@test.com',
+        role: UserRole.COLLECTOR,
+        district: 'Daun Penh',
+      };
+      jest
+        .spyOn(service, 'findCollectorById')
+        .mockResolvedValueOnce(collector as any);
+
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+
+      await expect(
+        service.updateCollector('c1', { district: 'Chamkar Mon' }, subAdmin),
+      ).rejects.toThrow(ForbiddenException);
     });
 
     it('should throw ConflictException if new email is in use', async () => {
@@ -197,7 +344,7 @@ describe('CollectorsService', () => {
   });
 
   describe('deleteCollector', () => {
-    it('should delete collector', async () => {
+    it('should delete collector for super admin', async () => {
       const collector = { id: 'c1', role: UserRole.COLLECTOR };
       jest
         .spyOn(service, 'findCollectorById')
@@ -209,6 +356,50 @@ describe('CollectorsService', () => {
         message: 'Collector with ID c1 deleted successfully',
       });
     });
+
+    it('should allow Sub-Admin to delete collector in their own district', async () => {
+      const collector = {
+        id: 'c1',
+        role: UserRole.COLLECTOR,
+        district: 'Daun Penh',
+      };
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      jest
+        .spyOn(service, 'findCollectorById')
+        .mockResolvedValueOnce(collector as any);
+      mockUserRepo.remove.mockResolvedValueOnce(true);
+
+      const res = await service.deleteCollector('c1', subAdmin);
+      expect(res).toEqual({
+        message: 'Collector with ID c1 deleted successfully',
+      });
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to delete collector in other district', async () => {
+      const collector = {
+        id: 'c1',
+        role: UserRole.COLLECTOR,
+        district: 'Toul Kork',
+      };
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      jest
+        .spyOn(service, 'findCollectorById')
+        .mockResolvedValueOnce(collector as any);
+
+      await expect(service.deleteCollector('c1', subAdmin)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
   });
 
   describe('createCollectionLog', () => {
@@ -219,9 +410,36 @@ describe('CollectorsService', () => {
       idempotencyKey: 'key-123',
     };
 
-    it('should create log and reset bin status in transaction', async () => {
+    const collectorUser = {
+      userId: 'collector-1',
+      email: 'c@smartbin.io',
+      role: UserRole.COLLECTOR,
+    };
+
+    const subAdminUser = {
+      userId: 'sub-1',
+      email: 'sub@smartbin.io',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
+
+    const superAdminUser = {
+      userId: 'admin-1',
+      email: 'admin@smartbin.io',
+      role: UserRole.SUPER_ADMIN,
+    };
+
+    it('should allow COLLECTOR to create log and reset bin status in transaction', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        name: 'Collector 1',
+        role: UserRole.COLLECTOR,
+        isActive: true,
+      });
+
       mockBinRepo.findOne.mockResolvedValueOnce({
         id: 'bin-1',
+        district: 'Daun Penh',
         ownerId: 'owner-1',
       });
 
@@ -241,14 +459,151 @@ describe('CollectorsService', () => {
 
       mockDataSource.transaction.mockImplementation(async (cb) => cb(mockTx));
 
-      const res = await service.createCollectionLog('collector-1', dto);
+      const res = await service.createCollectionLog(collectorUser, dto);
       expect(res).toBeDefined();
       expect(mockTx.update).toHaveBeenCalled();
     });
 
-    it('should return existing log if idempotencyKey matches', async () => {
+    it('should reject COLLECTOR trying to record collection for another collectorId with BadRequestException', async () => {
+      await expect(
+        service.createCollectionLog(collectorUser, {
+          ...dto,
+          collectorId: 'other-collector',
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should reject admin recording collection without collectorId with BadRequestException', async () => {
+      await expect(
+        service.createCollectionLog(superAdminUser, dto),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should reject admin recording collection for non-existent collector with NotFoundException', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+
+      await expect(
+        service.createCollectionLog(superAdminUser, {
+          ...dto,
+          collectorId: 'unknown-collector',
+        }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('should reject admin recording collection for inactive collector with BadRequestException', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'c-inactive',
+        name: 'Inactive Collector',
+        role: UserRole.COLLECTOR,
+        isActive: false,
+      });
+
+      await expect(
+        service.createCollectionLog(superAdminUser, {
+          ...dto,
+          collectorId: 'c-inactive',
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should allow SUB_ADMIN to record collection on behalf of collector for bin in their district', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        name: 'Collector 1',
+        role: UserRole.COLLECTOR,
+        isActive: true,
+      });
+
       mockBinRepo.findOne.mockResolvedValueOnce({
         id: 'bin-1',
+        district: 'Daun Penh',
+        ownerId: 'owner-1',
+      });
+
+      const mockTx = {
+        findOne: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 'bs-1', fillLevelPct: 85 })
+          .mockResolvedValueOnce(null),
+        create: jest
+          .fn()
+          .mockReturnValue({ id: 'log-1', collectorId: 'collector-1', ...dto }),
+        save: jest.fn().mockImplementation((entity) => Promise.resolve(entity)),
+        update: jest.fn().mockResolvedValue(true),
+      };
+      mockDataSource.transaction.mockImplementation(async (cb) => cb(mockTx));
+
+      const res = await service.createCollectionLog(subAdminUser, {
+        ...dto,
+        collectorId: 'collector-1',
+      });
+      expect(res).toBeDefined();
+    });
+
+    it('should reject SUB_ADMIN attempting to record collection for bin outside their district with 403 Forbidden', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        name: 'Collector 1',
+        role: UserRole.COLLECTOR,
+        isActive: true,
+      });
+
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-foreign',
+        district: 'Chamkar Mon',
+        ownerId: 'owner-1',
+      });
+
+      await expect(
+        service.createCollectionLog(subAdminUser, {
+          binId: 'bin-foreign',
+          fillLevelBefore: 90,
+          collectorId: 'collector-1',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should reject SUB_ADMIN attempting to record collection for bin with substring matching district', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        name: 'Collector 1',
+        role: UserRole.COLLECTOR,
+        isActive: true,
+      });
+
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-substring',
+        district: 'Stueng Mean Chey',
+        ownerId: 'owner-1',
+      });
+
+      const meanCheySubAdmin = {
+        userId: 'sub-mean-chey',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Mean Chey',
+      };
+
+      await expect(
+        service.createCollectionLog(meanCheySubAdmin, {
+          binId: 'bin-substring',
+          fillLevelBefore: 90,
+          collectorId: 'collector-1',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should return existing log if idempotencyKey matches', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        name: 'Collector 1',
+        role: UserRole.COLLECTOR,
+        isActive: true,
+      });
+
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        district: 'Daun Penh',
         ownerId: 'owner-1',
       });
 
@@ -264,15 +619,22 @@ describe('CollectorsService', () => {
 
       mockDataSource.transaction.mockImplementation(async (cb) => cb(mockTx));
 
-      const res = await service.createCollectionLog('collector-1', dto);
+      const res = await service.createCollectionLog(collectorUser, dto);
       expect(res).toEqual({ id: 'existing-log', idempotencyKey: 'key-123' });
     });
 
     it('should throw NotFoundException if bin does not exist', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        name: 'Collector 1',
+        role: UserRole.COLLECTOR,
+        isActive: true,
+      });
+
       mockBinRepo.findOne.mockResolvedValueOnce(null);
-      await expect(service.createCollectionLog('c1', dto)).rejects.toThrow(
-        NotFoundException,
-      );
+      await expect(
+        service.createCollectionLog(collectorUser, dto),
+      ).rejects.toThrow(NotFoundException);
     });
   });
 
@@ -288,6 +650,43 @@ describe('CollectorsService', () => {
         ownerId: 'o1',
       });
       expect(res).toEqual([{ id: 'log-1' }]);
+    });
+
+    it('should filter collection logs by district for SUB_ADMIN', async () => {
+      mockCollectionLogQueryBuilder.getMany.mockResolvedValue([
+        { id: 'log-1' },
+      ]);
+
+      const subAdminUser = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+
+      const res = await service.findAllCollectionLogs({}, subAdminUser);
+      expect(res).toHaveLength(1);
+      expect(mockCollectionLogQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
+        { subAdminDist: ['daun penh'] },
+      );
+    });
+
+    it('should fail closed for SUB_ADMIN without assigned district in findAllCollectionLogs', async () => {
+      mockCollectionLogQueryBuilder.getMany.mockResolvedValue([]);
+
+      const noDistrictSubAdmin = {
+        userId: 'sub-no-dist',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      };
+
+      const res = await service.findAllCollectionLogs({}, noDistrictSubAdmin);
+      expect(res).toHaveLength(0);
+      expect(mockCollectionLogQueryBuilder.andWhere).toHaveBeenCalledWith(
+        '1 = 0',
+      );
     });
   });
 });

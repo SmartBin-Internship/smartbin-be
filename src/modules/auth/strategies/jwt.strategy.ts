@@ -8,12 +8,14 @@ export interface JwtPayload {
   sub: string;
   email: string;
   role: UserRole;
+  district?: string | null;
 }
 
 export interface ValidatedUser {
   userId: string;
   email: string;
   role: UserRole;
+  district?: string | null;
 }
 
 @Injectable()
@@ -43,6 +45,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       userId: payload.sub,
       email: payload.email,
       role: payload.role,
+      district: user.district || user.location || payload.district || null,
     };
   }
 }

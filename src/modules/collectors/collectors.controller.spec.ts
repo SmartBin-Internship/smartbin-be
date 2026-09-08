@@ -39,47 +39,78 @@ describe('CollectorsController', () => {
     expect(controller).toBeDefined();
   });
 
+  const mockAdminUser = {
+    userId: 'admin-1',
+    email: 'admin@smartbin.io',
+    role: UserRole.SUPER_ADMIN,
+  };
+
   it('createCollector() should delegate to service', async () => {
     const dto = { name: 'C', email: 'c@test.com', password: '123' };
     collectorsService.createCollector.mockResolvedValue({
       id: '1',
       ...dto,
     } as any);
-    const res = await controller.createCollector(dto);
-    expect(collectorsService.createCollector).toHaveBeenCalledWith(dto);
+    const res = await controller.createCollector(dto, mockAdminUser);
+    expect(collectorsService.createCollector).toHaveBeenCalledWith(
+      dto,
+      mockAdminUser,
+    );
     expect(res).toHaveProperty('id', '1');
   });
 
   it('findAllCollectors() should handle boolean parse of isActive', async () => {
     collectorsService.findAllCollectors.mockResolvedValue([]);
-    await controller.findAllCollectors('search', 'true');
+    await controller.findAllCollectors(mockAdminUser, 'search', 'true');
     expect(collectorsService.findAllCollectors).toHaveBeenCalledWith(
       'search',
       true,
+      mockAdminUser,
     );
 
-    await controller.findAllCollectors(undefined, undefined);
+    await controller.findAllCollectors(mockAdminUser, undefined, undefined);
     expect(collectorsService.findAllCollectors).toHaveBeenCalledWith(
       undefined,
       undefined,
+      mockAdminUser,
     );
   });
 
   it('findAllCollectionLogs() should scope by collector or owner role', async () => {
     collectorsService.findAllCollectionLogs.mockResolvedValue([]);
 
-    await controller.findAllCollectionLogs('user-1', UserRole.COLLECTOR, {});
-    expect(collectorsService.findAllCollectionLogs).toHaveBeenCalledWith({
-      collectorId: 'user-1',
-    });
+    const collectorUser = {
+      userId: 'user-1',
+      email: 'c@smartbin.io',
+      role: UserRole.COLLECTOR,
+    };
+    await controller.findAllCollectionLogs(collectorUser, {});
+    expect(collectorsService.findAllCollectionLogs).toHaveBeenCalledWith(
+      { collectorId: 'user-1' },
+      collectorUser,
+    );
 
-    await controller.findAllCollectionLogs('owner-1', UserRole.OWNER, {});
-    expect(collectorsService.findAllCollectionLogs).toHaveBeenCalledWith({
-      ownerId: 'owner-1',
-    });
+    const ownerUser = {
+      userId: 'owner-1',
+      email: 'o@smartbin.io',
+      role: UserRole.OWNER,
+    };
+    await controller.findAllCollectionLogs(ownerUser, {});
+    expect(collectorsService.findAllCollectionLogs).toHaveBeenCalledWith(
+      { ownerId: 'owner-1' },
+      ownerUser,
+    );
 
-    await controller.findAllCollectionLogs('admin-1', UserRole.SUPER_ADMIN, {});
-    expect(collectorsService.findAllCollectionLogs).toHaveBeenCalledWith({});
+    const adminUser = {
+      userId: 'admin-1',
+      email: 'a@smartbin.io',
+      role: UserRole.SUPER_ADMIN,
+    };
+    await controller.findAllCollectionLogs(adminUser, {});
+    expect(collectorsService.findAllCollectionLogs).toHaveBeenCalledWith(
+      {},
+      adminUser,
+    );
   });
 
   it('createCollectionLog() should delegate to service', async () => {
@@ -87,12 +118,17 @@ describe('CollectorsController', () => {
       binId: 'b1',
       fillLevelBefore: 85,
     };
+    const collectorUser = {
+      userId: 'c1',
+      email: 'c@smartbin.io',
+      role: UserRole.COLLECTOR,
+    };
     collectorsService.createCollectionLog.mockResolvedValue({
       id: 'log-1',
     } as any);
-    const res = await controller.createCollectionLog('c1', dto);
+    const res = await controller.createCollectionLog(collectorUser, dto);
     expect(collectorsService.createCollectionLog).toHaveBeenCalledWith(
-      'c1',
+      collectorUser,
       dto,
     );
     expect(res).toEqual({ id: 'log-1' });
@@ -100,8 +136,11 @@ describe('CollectorsController', () => {
 
   it('findCollectorById() should delegate to service', async () => {
     collectorsService.findCollectorById.mockResolvedValue({ id: 'c1' } as any);
-    const res = await controller.findCollectorById('c1');
-    expect(collectorsService.findCollectorById).toHaveBeenCalledWith('c1');
+    const res = await controller.findCollectorById('c1', mockAdminUser);
+    expect(collectorsService.findCollectorById).toHaveBeenCalledWith(
+      'c1',
+      mockAdminUser,
+    );
     expect(res).toEqual({ id: 'c1' });
   });
 
@@ -111,15 +150,22 @@ describe('CollectorsController', () => {
       id: 'c1',
       ...dto,
     } as any);
-    const res = await controller.updateCollector('c1', dto);
-    expect(collectorsService.updateCollector).toHaveBeenCalledWith('c1', dto);
+    const res = await controller.updateCollector('c1', dto, mockAdminUser);
+    expect(collectorsService.updateCollector).toHaveBeenCalledWith(
+      'c1',
+      dto,
+      mockAdminUser,
+    );
     expect(res).toHaveProperty('name', 'Updated');
   });
 
   it('deleteCollector() should delegate to service', async () => {
     collectorsService.deleteCollector.mockResolvedValue({ message: 'deleted' });
-    const res = await controller.deleteCollector('c1');
-    expect(collectorsService.deleteCollector).toHaveBeenCalledWith('c1');
+    const res = await controller.deleteCollector('c1', mockAdminUser);
+    expect(collectorsService.deleteCollector).toHaveBeenCalledWith(
+      'c1',
+      mockAdminUser,
+    );
     expect(res).toEqual({ message: 'deleted' });
   });
 });

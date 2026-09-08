@@ -19,7 +19,11 @@ export { AlertType, AlertSeverity };
 
 export enum AlertStatusFilter {
   ALL = 'all',
+  ACTIVE = 'active',
   UNRESOLVED = 'unresolved',
+  NEW = 'new',
+  ACK = 'ack',
+  ACKNOWLEDGED = 'acknowledged',
   RESOLVED = 'resolved',
 }
 
@@ -63,12 +67,12 @@ export class QueryAlertsDto {
   type?: AlertType;
 
   @ApiPropertyOptional({
-    description: 'Filter by alert severity level',
-    enum: AlertSeverity,
+    description:
+      'Filter by alert severity level (critical, high, warning, medium, low, info)',
   })
   @IsOptional()
-  @IsEnum(AlertSeverity)
-  severity?: AlertSeverity;
+  @IsString()
+  severity?: string;
 
   @ApiPropertyOptional({
     description: 'Filter by functional alert category',

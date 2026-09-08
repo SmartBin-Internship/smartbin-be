@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { OwnersController } from './owners.controller';
 import { UserService } from './users.service';
+import { UserRole } from './entities/user.entity';
 
 describe('OwnersController', () => {
   let controller: OwnersController;
@@ -47,22 +48,39 @@ describe('OwnersController', () => {
     expect(res).toHaveProperty('id', '1');
   });
 
-  it('findAllOwners() should delegate with boolean parsed isActive', async () => {
+  it('findAllOwners() should delegate with boolean parsed isActive and currentUser', async () => {
     userService.findAllOwners.mockResolvedValue([] as any);
-    await controller.findAllOwners('search', 'true');
-    expect(userService.findAllOwners).toHaveBeenCalledWith('search', true);
-
-    await controller.findAllOwners(undefined, undefined);
+    const mockUser = {
+      userId: 'sub1',
+      email: 'sub@test.com',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
+    await controller.findAllOwners('search', 'true', mockUser);
     expect(userService.findAllOwners).toHaveBeenCalledWith(
+      'search',
+      true,
+      mockUser,
+    );
+
+    await controller.findAllOwners(undefined, undefined, undefined);
+    expect(userService.findAllOwners).toHaveBeenCalledWith(
+      undefined,
       undefined,
       undefined,
     );
   });
 
-  it('findOwnerById() should delegate to userService', async () => {
+  it('findOwnerById() should delegate to userService with currentUser', async () => {
     userService.findOwnerById.mockResolvedValue({ id: '1' } as any);
-    const res = await controller.findOwnerById('1');
-    expect(userService.findOwnerById).toHaveBeenCalledWith('1');
+    const mockUser = {
+      userId: 'sub1',
+      email: 'sub@test.com',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
+    const res = await controller.findOwnerById('1', mockUser);
+    expect(userService.findOwnerById).toHaveBeenCalledWith('1', mockUser);
     expect(res).toEqual({ id: '1' });
   });
 
@@ -93,15 +111,21 @@ describe('OwnersController', () => {
     expect(res).toEqual({ message: 'ok' });
   });
 
-  it('assignBinsToOwner() should delegate to userService', async () => {
+  it('assignBinsToOwner() should delegate to userService with user context', async () => {
     const dto = { binIds: ['b1'] };
+    const user = {
+      userId: 'sub1',
+      email: 'sub@test.com',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
     userService.assignBinsToOwner.mockResolvedValue({
       message: 'ok',
       assignedCount: 1,
       bins: [],
     });
-    const res = await controller.assignBinsToOwner('1', dto);
-    expect(userService.assignBinsToOwner).toHaveBeenCalledWith('1', dto);
+    const res = await controller.assignBinsToOwner('1', dto, user);
+    expect(userService.assignBinsToOwner).toHaveBeenCalledWith('1', dto, user);
     expect(res.assignedCount).toBe(1);
   });
 

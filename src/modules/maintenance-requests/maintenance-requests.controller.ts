@@ -51,21 +51,33 @@ export class MaintenanceRequestsController {
 
   @Get()
   @UseGuards(RolesGuard)
-  @Roles(UserRole.OWNER, UserRole.SUPER_ADMIN)
+  @Roles(
+    UserRole.OWNER,
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+  )
   @ApiOperation({
-    summary: 'List maintenance requests (owner/super_admin only)',
+    summary:
+      'List maintenance requests (Owner, Super Admin, Sub-Admin, Technician)',
   })
   @ApiResponse({ status: 200, description: 'List of maintenance requests' })
   findAll(
     @Query() query: QueryMaintenanceRequestDto,
-    @CurrentUser() user: { userId: string; role: string },
+    @CurrentUser()
+    user: { userId: string; role: UserRole; district?: string | null },
   ) {
     return this.maintenanceService.findAll(query, user);
   }
 
   @Get(':id')
   @UseGuards(RolesGuard)
-  @Roles(UserRole.OWNER, UserRole.SUPER_ADMIN)
+  @Roles(
+    UserRole.OWNER,
+    UserRole.SUPER_ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.TECHNICIAN,
+  )
   @ApiOperation({ summary: 'Get a single maintenance request by ID' })
   @ApiParam({ name: 'id', description: 'Maintenance request UUID' })
   @ApiResponse({ status: 200, description: 'Maintenance request found' })
@@ -74,15 +86,19 @@ export class MaintenanceRequestsController {
   @ApiResponse({ status: 404, description: 'Not found' })
   findOne(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: { userId: string; role: string },
+    @CurrentUser()
+    user: { userId: string; role: UserRole; district?: string | null },
   ) {
     return this.maintenanceService.findOne(id, user);
   }
 
   @Patch(':id')
   @UseGuards(RolesGuard)
-  @Roles(UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Update request status/details (Super Admin only)' })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN, UserRole.TECHNICIAN)
+  @ApiOperation({
+    summary:
+      'Update request status/details (Super Admin, Sub-Admin in district, Technician)',
+  })
   @ApiParam({ name: 'id', description: 'Maintenance request UUID' })
   @ApiResponse({ status: 200, description: 'Updated successfully' })
   @ApiResponse({
@@ -93,7 +109,9 @@ export class MaintenanceRequestsController {
   update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateMaintenanceRequestDto,
+    @CurrentUser()
+    user: { userId: string; role: UserRole; district?: string | null },
   ) {
-    return this.maintenanceService.update(id, dto);
+    return this.maintenanceService.update(id, dto, user);
   }
 }

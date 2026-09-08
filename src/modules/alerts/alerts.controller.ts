@@ -21,7 +21,10 @@ import {
 import { Response } from 'express';
 import { AlertsService, RequestUser } from './alerts.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { UserRole } from '../users/entities/user.entity';
 import { QueryAlertsDto } from './dto/query-alerts.dto';
 import { CreateAlertDto } from './dto/create-alert.dto';
 import { ResolveAlertDto } from './dto/resolve-alert.dto';
@@ -33,7 +36,13 @@ import { ExportAlertsDto, ExportFormat } from './dto/export-alerts.dto';
 @ApiTags('Alerts')
 @ApiBearerAuth('JWT-auth')
 @Controller('alerts')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(
+  UserRole.SUPER_ADMIN,
+  UserRole.SUB_ADMIN,
+  UserRole.TECHNICIAN,
+  UserRole.OWNER,
+)
 export class AlertsController {
   constructor(private readonly alertsService: AlertsService) {}
 

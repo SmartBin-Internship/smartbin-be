@@ -39,10 +39,12 @@ export class AuthService {
     }
 
     // JWT Payload
+    const userDistrict = user.district || user.location || null;
     const payload = {
       sub: user.id,
       email: user.email,
       role: user.role,
+      district: userDistrict,
     };
 
     // Generate Access Token
@@ -55,6 +57,7 @@ export class AuthService {
         name: user.name,
         email: user.email,
         role: user.role,
+        district: userDistrict,
       },
     };
   }

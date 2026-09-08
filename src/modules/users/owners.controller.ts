@@ -25,6 +25,8 @@ import { AssignBinsDto } from './dto/assign-bins.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { RequestUserWithDistrict } from '../../common/utils/district-jurisdiction.util';
 import { UserRole } from './entities/user.entity';
 
 /**
@@ -34,7 +36,6 @@ import { UserRole } from './entities/user.entity';
 @ApiBearerAuth('JWT-auth')
 @Controller('owners')
 @UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.SUPER_ADMIN)
 export class OwnersController {
   constructor(private readonly usersService: UserService) {}
 
@@ -44,16 +45,18 @@ export class OwnersController {
   @ApiOperation({
     summary: '1. Register a new Owner account (Super Admin only)',
   })
+  @Roles(UserRole.SUPER_ADMIN)
   @Post()
   async createOwner(@Body() createOwnerDto: CreateOwnerDto) {
     return this.usersService.createOwner(createOwnerDto);
   }
 
   /**
-   * List all owners with assigned SmartBin stats (Super Admin only)
+   * List all owners with assigned SmartBin stats (Super Admin and Sub-Admin)
    */
   @ApiOperation({
-    summary: '2. List all Owner accounts with filters (Super Admin only)',
+    summary:
+      '2. List all Owner accounts with filters (Super Admin and Sub-Admin)',
   })
   @ApiQuery({
     name: 'search',
@@ -66,34 +69,39 @@ export class OwnersController {
     type: Boolean,
     description: 'Filter by active status',
   })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @Get()
   async findAllOwners(
     @Query('search') search?: string,
     @Query('isActive') isActive?: string,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
   ): Promise<OwnerDetailsResponse[]> {
     const activeFilter =
       isActive !== undefined ? isActive === 'true' : undefined;
-    return this.usersService.findAllOwners(search, activeFilter);
+    return this.usersService.findAllOwners(search, activeFilter, currentUser);
   }
 
   /**
-   * Get specific Owner details by ID (Super Admin only)
+   * Get specific Owner details by ID (Super Admin and Sub-Admin)
    */
   @ApiOperation({
     summary:
-      '3. Get single Owner details and assigned SmartBins (Super Admin only)',
+      '3. Get single Owner details and assigned SmartBins (Super Admin and Sub-Admin)',
   })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @Get(':id')
   async findOwnerById(
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
   ): Promise<OwnerDetailsResponse> {
-    return this.usersService.findOwnerById(id);
+    return this.usersService.findOwnerById(id, currentUser);
   }
 
   /**
    * Update Owner details (Super Admin only)
    */
   @ApiOperation({ summary: '4. Update Owner details (Super Admin only)' })
+  @Roles(UserRole.SUPER_ADMIN)
   @Patch(':id')
   async updateOwner(
     @Param('id', ParseUUIDPipe) id: string,
@@ -108,6 +116,7 @@ export class OwnersController {
   @ApiOperation({
     summary: '5. Activate or deactivate Owner account (Super Admin only)',
   })
+  @Roles(UserRole.SUPER_ADMIN)
   @Patch(':id/status')
   async toggleOwnerStatus(
     @Param('id', ParseUUIDPipe) id: string,
@@ -120,6 +129,7 @@ export class OwnersController {
    * Reset Owner password (Super Admin only)
    */
   @ApiOperation({ summary: '6. Reset Owner password (Super Admin only)' })
+  @Roles(UserRole.SUPER_ADMIN)
   @Post(':id/reset-password')
   async resetOwnerPassword(
     @Param('id', ParseUUIDPipe) id: string,
@@ -129,23 +139,27 @@ export class OwnersController {
   }
 
   /**
-   * Assign SmartBins to Owner (Super Admin only)
+   * Assign SmartBins to Owner (Super Admin and Sub-Admin)
    */
   @ApiOperation({
-    summary: '7. Assign or reassign SmartBins to an Owner (Super Admin only)',
+    summary:
+      '7. Assign or reassign SmartBins to an Owner (Super Admin and Sub-Admin)',
   })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @Post(':id/bins')
   async assignBinsToOwner(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() assignBinsDto: AssignBinsDto,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
   ) {
-    return this.usersService.assignBinsToOwner(id, assignBinsDto);
+    return this.usersService.assignBinsToOwner(id, assignBinsDto, currentUser);
   }
 
   /**
    * Delete Owner account (Super Admin only)
    */
   @ApiOperation({ summary: '8. Delete Owner account (Super Admin only)' })
+  @Roles(UserRole.SUPER_ADMIN)
   @Delete(':id')
   async deleteOwner(@Param('id', ParseUUIDPipe) id: string) {
     return this.usersService.deleteOwner(id);

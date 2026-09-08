@@ -12,6 +12,14 @@ export class QueryGatewaysDto {
   search?: string;
 
   @ApiPropertyOptional({
+    description: 'Filter gateways by municipal district',
+    example: 'Daun Penh',
+  })
+  @IsOptional()
+  @IsString()
+  district?: string;
+
+  @ApiPropertyOptional({
     description: 'Filter gateways by online / offline connectivity status',
     example: true,
   })

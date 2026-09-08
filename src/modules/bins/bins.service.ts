@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
@@ -17,17 +18,24 @@ import {
   AlertType,
   getDefaultSeverityForType,
 } from '../alerts/entities/alert.entity';
+import {
+  assertDistrictJurisdiction,
+  isMatchingDistrict,
+  buildDistrictWhereClause,
+} from '../../common/utils/district-jurisdiction.util';
 
 export interface RequestUser {
   userId: string;
   email: string;
   role: UserRole;
+  district?: string | null;
 }
 
 export interface BinQueryFilters {
   search?: string;
   ownerId?: string;
   status?: BinStatusEnum;
+  district?: string;
 }
 
 export interface BinStats {
@@ -114,7 +122,19 @@ export class BinsService {
     throw error;
   }
 
-  async create(dto: CreateBinDto): Promise<SmartBin> {
+  async create(dto: CreateBinDto, user?: RequestUser): Promise<SmartBin> {
+    if (user?.role === UserRole.SUB_ADMIN) {
+      if (!dto.district && user.district) {
+        dto.district = user.district;
+      }
+      assertDistrictJurisdiction(
+        user,
+        dto.district,
+        dto.locationName,
+        'register smart bin',
+      );
+    }
+
     await this.validateOwner(dto.ownerId);
     await this.assertDeviceEuiAvailable(dto.deviceEui);
 
@@ -138,6 +158,7 @@ export class BinsService {
             binId: savedBin.id,
             fillLevelPct: 0,
             status: BinStatusEnum.AVAILABLE,
+            recordedAt: new Date(),
           });
           await transactionalEntityManager.save(initialStatus);
 
@@ -161,11 +182,30 @@ export class BinsService {
       .leftJoinAndSelect('bin.owner', 'owner')
       .leftJoinAndSelect('bin.gateway', 'gateway');
 
-    // Role scope
-    if (user.role !== UserRole.SUPER_ADMIN) {
+    // Role scope:
+    // - OWNER is restricted to own bins.
+    // - SUB_ADMIN is restricted to bins within their assigned district.
+    // - SUPER_ADMIN and TECHNICIAN have platform-wide visibility across all districts.
+    if (user.role === UserRole.OWNER) {
       query.andWhere('bin.ownerId = :userOwnerId', {
         userOwnerId: user.userId,
       });
+    } else if (user.role === UserRole.SUB_ADMIN) {
+      const clause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (clause) {
+        query.andWhere(clause.sql, clause.params);
+      } else {
+        query.andWhere('1 = 0');
+      }
+      if (filters?.ownerId) {
+        query.andWhere('bin.ownerId = :filterOwnerId', {
+          filterOwnerId: filters.ownerId,
+        });
+      }
     } else if (filters?.ownerId) {
       query.andWhere('bin.ownerId = :filterOwnerId', {
         filterOwnerId: filters.ownerId,
@@ -189,20 +229,55 @@ export class BinsService {
       });
     }
 
+    // District filter
+    if (filters?.district && filters.district !== 'all') {
+      const filterClause = buildDistrictWhereClause(
+        'bin.district',
+        'filterDist',
+        filters.district,
+      );
+      if (filterClause) {
+        query.andWhere(filterClause.sql, filterClause.params);
+      }
+    }
+
     query.orderBy('bin.createdAt', 'DESC');
 
     return query.getMany();
   }
 
-  async getStatsForUser(user: RequestUser): Promise<BinStats> {
+  async getStatsForUser(
+    user: RequestUser,
+    district?: string,
+  ): Promise<BinStats> {
     const query = this.binRepository
       .createQueryBuilder('bin')
       .leftJoinAndSelect('bin.status', 'status');
 
-    if (user.role !== UserRole.SUPER_ADMIN) {
+    if (user.role === UserRole.OWNER) {
       query.andWhere('bin.ownerId = :userOwnerId', {
         userOwnerId: user.userId,
       });
+    } else if (user.role === UserRole.SUB_ADMIN) {
+      const clause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (clause) {
+        query.andWhere(clause.sql, clause.params);
+      } else {
+        query.andWhere('1 = 0');
+      }
+    } else if (district && district !== 'all') {
+      const statsClause = buildDistrictWhereClause(
+        'bin.district',
+        'statsDist',
+        district,
+      );
+      if (statsClause) {
+        query.andWhere(statsClause.sql, statsClause.params);
+      }
     }
 
     const bins = await query.getMany();
@@ -217,17 +292,29 @@ export class BinsService {
     };
 
     for (const bin of bins) {
-      const st = bin.status?.status;
-      if (st === BinStatusEnum.FULL) {
-        stats.full++;
-      } else if (st === BinStatusEnum.WARNING) {
-        stats.warning++;
-      } else if (st === BinStatusEnum.OFFLINE) {
+      const s = bin.status;
+      if (!s || s.status === BinStatusEnum.OFFLINE) {
         stats.offline++;
-      } else if (st === BinStatusEnum.MAINTENANCE) {
+      } else if (s.status === BinStatusEnum.MAINTENANCE) {
         stats.maintenance++;
       } else {
-        stats.available++;
+        const warning = bin.warningThreshold ?? DEFAULT_WARNING_THRESHOLD;
+        const critical = bin.criticalThreshold ?? DEFAULT_CRITICAL_THRESHOLD;
+        const fill = s.fillLevelPct;
+
+        if (
+          s.status === BinStatusEnum.FULL ||
+          (fill != null && fill >= critical)
+        ) {
+          stats.full++;
+        } else if (
+          s.status === BinStatusEnum.WARNING ||
+          (fill != null && fill >= warning)
+        ) {
+          stats.warning++;
+        } else {
+          stats.available++;
+        }
       }
     }
 
@@ -248,17 +335,45 @@ export class BinsService {
   async findOneForUser(id: string, user: RequestUser): Promise<SmartBin> {
     const bin = await this.findOneById(id);
 
-    if (user.role !== UserRole.SUPER_ADMIN && bin.ownerId !== user.userId) {
+    if (user.role === UserRole.OWNER && bin.ownerId !== user.userId) {
       throw new NotFoundException(`Bin with id "${id}" not found`);
+    }
+
+    if (user.role === UserRole.SUB_ADMIN) {
+      if (!isMatchingDistrict(user.district, bin.district, bin.locationName)) {
+        throw new NotFoundException(`Bin with id "${id}" not found`);
+      }
     }
 
     return bin;
   }
 
-  async update(id: string, dto: UpdateBinDto): Promise<SmartBin> {
+  async update(
+    id: string,
+    dto: UpdateBinDto,
+    user?: RequestUser,
+  ): Promise<SmartBin> {
     const bin = await this.binRepository.findOne({ where: { id } });
     if (!bin) {
       throw new NotFoundException(`Bin with id "${id}" not found`);
+    }
+
+    if (user) {
+      assertDistrictJurisdiction(
+        user,
+        bin.district,
+        bin.locationName,
+        'update smart bin',
+      );
+      if (
+        user.role === UserRole.SUB_ADMIN &&
+        dto.district &&
+        !isMatchingDistrict(user.district, dto.district, dto.locationName)
+      ) {
+        throw new ForbiddenException(
+          `Forbidden: You cannot transfer smart bin to a district outside your designated jurisdiction (${user.district})`,
+        );
+      }
     }
 
     if (dto.ownerId) {
@@ -284,8 +399,21 @@ export class BinsService {
     return this.findOneById(id);
   }
 
-  async updateStatus(id: string, newStatus: BinStatusEnum): Promise<SmartBin> {
-    await this.findOneById(id);
+  async updateStatus(
+    id: string,
+    newStatus: BinStatusEnum,
+    user?: RequestUser,
+  ): Promise<SmartBin> {
+    const bin = await this.findOneById(id);
+
+    if (user) {
+      assertDistrictJurisdiction(
+        user,
+        bin.district,
+        bin.locationName,
+        'change status of smart bin',
+      );
+    }
 
     let binStatus = await this.binStatusRepository.findOne({
       where: { binId: id },
@@ -309,11 +437,24 @@ export class BinsService {
     return this.findOneById(id);
   }
 
-  async assignOwner(binId: string, ownerId: string): Promise<SmartBin> {
+  async assignOwner(
+    binId: string,
+    ownerId: string,
+    user?: RequestUser,
+  ): Promise<SmartBin> {
     await this.validateOwner(ownerId);
     const bin = await this.binRepository.findOne({ where: { id: binId } });
     if (!bin) {
       throw new NotFoundException(`Bin with id "${binId}" not found`);
+    }
+
+    if (user) {
+      assertDistrictJurisdiction(
+        user,
+        bin.district,
+        bin.locationName,
+        'assign owner to smart bin',
+      );
     }
 
     bin.ownerId = ownerId;
@@ -321,11 +462,21 @@ export class BinsService {
     return this.findOneById(binId);
   }
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, user?: RequestUser): Promise<void> {
     const bin = await this.binRepository.findOne({ where: { id } });
     if (!bin) {
       throw new NotFoundException(`Bin with id "${id}" not found`);
     }
+
+    if (user) {
+      assertDistrictJurisdiction(
+        user,
+        bin.district,
+        bin.locationName,
+        'delete smart bin',
+      );
+    }
+
     await this.binRepository.softDelete(id);
   }
 
@@ -356,14 +507,22 @@ export class BinsService {
       throw new NotFoundException(`Bin with id "${binId}" not found`);
     }
 
-    // 1a. Ownership check — mirrors findOneForUser. Non-admins can only
-    // simulate readings for bins they own. 404 (not 403) so ownership
-    // of an unowned bin ID can't be probed for.
-    if (user.role !== UserRole.SUPER_ADMIN && bin.ownerId !== user.userId) {
+    // 1a. Ownership check — mirrors findOneForUser. Only OWNER is restricted to own bins.
+    if (user.role === UserRole.OWNER && bin.ownerId !== user.userId) {
       throw new NotFoundException(`Bin with id "${binId}" not found`);
     }
 
-    // 1b. Administratively-set states are off-limits to the simulator.
+    // 1b. District jurisdiction check — Sub-Admins may only simulate bins within their designated district
+    if (user) {
+      assertDistrictJurisdiction(
+        user,
+        bin.district,
+        bin.locationName,
+        'simulate sensor reading for smart bin',
+      );
+    }
+
+    // 1c. Administratively-set states are off-limits to the simulator.
     // A super admin explicitly disabled or is servicing this bin — a
     // simulated reading must not silently reactivate it.
     const existingStatus = bin.status?.status;
@@ -444,12 +603,48 @@ export class BinsService {
 
         await manager.save(binStatus);
 
-        // 4.3 Create Alert if status changed to WARNING or FULL
-        if (
+        // 4.3 Manage capacity alerts (Warning / Full) lifecycle
+        if (newStatus === BinStatusEnum.AVAILABLE) {
+          // Bin is emptied or returned to normal level: auto-resolve open capacity alerts
+          const openCapacityAlerts = await manager
+            .createQueryBuilder(Alert, 'a')
+            .where('a.binId = :binId', { binId })
+            .andWhere('a.type IN (:...capacityTypes)', {
+              capacityTypes: [AlertType.BIN_WARNING, AlertType.BIN_FULL],
+            })
+            .andWhere('a.isResolved = false')
+            .getMany();
+
+          for (const alertToResolve of openCapacityAlerts) {
+            alertToResolve.isResolved = true;
+            alertToResolve.resolvedAt = now;
+            alertToResolve.resolutionNotes = `Auto-resolved: bin fill level returned to normal (${fill}%).`;
+            await manager.save(alertToResolve);
+          }
+        } else if (
           (newStatus === BinStatusEnum.WARNING ||
             newStatus === BinStatusEnum.FULL) &&
           newStatus !== previousStatus
         ) {
+          // If escalated to FULL, auto-resolve any prior open BIN_WARNING alerts as superseded
+          if (newStatus === BinStatusEnum.FULL) {
+            const priorWarningAlerts = await manager
+              .createQueryBuilder(Alert, 'a')
+              .where('a.binId = :binId', { binId })
+              .andWhere('a.type = :warnType', {
+                warnType: AlertType.BIN_WARNING,
+              })
+              .andWhere('a.isResolved = false')
+              .getMany();
+
+            for (const warnAlert of priorWarningAlerts) {
+              warnAlert.isResolved = true;
+              warnAlert.resolvedAt = now;
+              warnAlert.resolutionNotes = `Superseded: bin reached critical capacity (${fill}%).`;
+              await manager.save(warnAlert);
+            }
+          }
+
           const alertType =
             newStatus === BinStatusEnum.FULL
               ? AlertType.BIN_FULL
@@ -460,8 +655,6 @@ export class BinsService {
               : `Bin "${bin.name}" is in WARNING state (${fill}%)`;
 
           // Check if there is already an unresolved alert of the same type.
-          // Using the Alert entity here too (not a raw table name) keeps
-          // property names typo-safe and consistent with the insert below.
           const existingAlert = await manager
             .createQueryBuilder(Alert, 'a')
             .select('a.id')
@@ -471,8 +664,6 @@ export class BinsService {
             .getOne();
 
           if (!existingAlert) {
-            // Insert into alerts — same rule applies: entity class +
-            // camelCase property names, not raw table name + snake_case.
             await manager.insert(Alert, {
               binId: binId,
               type: alertType,

@@ -11,8 +11,10 @@ import { ApiHideProperty } from '@nestjs/swagger';
 
 export enum UserRole {
   SUPER_ADMIN = 'super_admin',
+  SUB_ADMIN = 'sub_admin',
   OWNER = 'owner',
   COLLECTOR = 'collector',
+  TECHNICIAN = 'technician',
 }
 
 @Entity('users')
@@ -48,6 +50,10 @@ export class User {
   /** Assigned location or route */
   @Column({ type: 'varchar', length: 255, nullable: true })
   location?: string | null;
+
+  /** Assigned municipal district jurisdiction (e.g. for Sub-Admin) */
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  district?: string | null;
 
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date;

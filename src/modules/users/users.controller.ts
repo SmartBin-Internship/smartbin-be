@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseUUIDPipe,
@@ -11,6 +12,7 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { UserService } from './users.service';
 import { CreateUserDto } from './dto/create-user.dto';
+import { UpdateUserDto } from './dto/update-user.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -97,5 +99,38 @@ export class UsersController {
   @Roles(UserRole.SUPER_ADMIN)
   async findOne(@Param('id', ParseUUIDPipe) id: string) {
     return this.usersService.findOne(id);
+  }
+
+  /**
+   * Update specific user details (Super Admin only)
+   */
+  @ApiOperation({
+    summary: 'Update specific user details (Super Admin only)',
+  })
+  @Patch(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN)
+  async updateUser(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() updateUserDto: UpdateUserDto,
+    @CurrentUser('userId') currentUserId: string,
+  ) {
+    return this.usersService.updateUser(id, updateUserDto, currentUserId);
+  }
+
+  /**
+   * Delete specific user (Super Admin only)
+   */
+  @ApiOperation({
+    summary: 'Delete specific user (Super Admin only)',
+  })
+  @Delete(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN)
+  async deleteUser(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser('userId') currentUserId: string,
+  ) {
+    return this.usersService.deleteUser(id, currentUserId);
   }
 }

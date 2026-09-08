@@ -12,6 +12,8 @@ describe('UsersController', () => {
     changePassword: jest.Mock;
     findAll: jest.Mock;
     findOne: jest.Mock;
+    updateUser: jest.Mock;
+    deleteUser: jest.Mock;
   };
 
   beforeEach(async () => {
@@ -22,6 +24,8 @@ describe('UsersController', () => {
       changePassword: jest.fn(),
       findAll: jest.fn(),
       findOne: jest.fn(),
+      updateUser: jest.fn(),
+      deleteUser: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -87,5 +91,20 @@ describe('UsersController', () => {
     const res = await controller.findOne('u1');
     expect(userService.findOne).toHaveBeenCalledWith('u1');
     expect(res).toEqual({ id: 'u1' });
+  });
+
+  it('updateUser() should call service.updateUser', async () => {
+    const dto = { name: 'Admin Updated', district: 'Sen Sok' };
+    userService.updateUser.mockResolvedValue({ id: 'u1', ...dto } as any);
+    const res = await controller.updateUser('u1', dto, 'admin-id');
+    expect(userService.updateUser).toHaveBeenCalledWith('u1', dto, 'admin-id');
+    expect(res).toHaveProperty('district', 'Sen Sok');
+  });
+
+  it('deleteUser() should call service.deleteUser', async () => {
+    userService.deleteUser.mockResolvedValue({ message: 'deleted' });
+    const res = await controller.deleteUser('u1', 'admin-id');
+    expect(userService.deleteUser).toHaveBeenCalledWith('u1', 'admin-id');
+    expect(res).toEqual({ message: 'deleted' });
   });
 });

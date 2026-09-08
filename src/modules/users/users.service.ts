@@ -9,6 +9,7 @@ import { FindOptionsSelect, In, Repository } from 'typeorm';
 import { User, UserRole } from './entities/user.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { CreateUserDto } from './dto/create-user.dto';
+import { UpdateUserDto } from './dto/update-user.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { CreateOwnerDto } from './dto/create-owner.dto';
@@ -17,6 +18,12 @@ import { ResetOwnerPasswordDto } from './dto/reset-owner-password.dto';
 import { ToggleOwnerStatusDto } from './dto/toggle-owner-status.dto';
 import { AssignBinsDto } from './dto/assign-bins.dto';
 import * as bcrypt from 'bcrypt';
+import {
+  assertDistrictJurisdiction,
+  buildDistrictWhereClause,
+  RequestUserWithDistrict,
+} from '../../common/utils/district-jurisdiction.util';
+import { UserRole as CommonUserRole } from '../../common/enums/role.enum';
 
 const SAFE_FIELDS: FindOptionsSelect<User> = {
   id: true,
@@ -29,6 +36,7 @@ const SAFE_FIELDS: FindOptionsSelect<User> = {
   avatar_url: true,
   phone: true,
   location: true,
+  district: true,
 };
 
 export interface OwnerDetailsResponse {
@@ -73,6 +81,16 @@ export class UserService {
       throw new ConflictException('Email is already registered');
     }
 
+    if (createUserDto.role === UserRole.SUB_ADMIN) {
+      const assignedDistrict =
+        createUserDto.district?.trim() || createUserDto.location?.trim();
+      if (!assignedDistrict) {
+        throw new BadRequestException(
+          'A designated municipal district jurisdiction (e.g. Daun Penh, Chamkar Mon) is required when creating a Sub-Administrator',
+        );
+      }
+    }
+
     const hashedPassword = await bcrypt.hash(createUserDto.password, 10);
 
     const user = this.userRepository.create({
@@ -80,7 +98,10 @@ export class UserService {
       email,
       passwordHash: hashedPassword,
       role: createUserDto.role,
+      phone: createUserDto.phone || null,
+      avatar_url: createUserDto.avatar_url || null,
       location: createUserDto.location || null,
+      district: createUserDto.district || createUserDto.location || null,
     });
 
     const savedUser = await this.userRepository.save(user);
@@ -118,6 +139,8 @@ export class UserService {
         role: true,
         isActive: true,
         passwordHash: true,
+        district: true,
+        location: true,
       },
     });
   }
@@ -241,16 +264,40 @@ export class UserService {
   }
 
   /**
-   * List all Owners with assigned bin counts and details (Super Admin only)
+   * List all Owners with assigned bin counts and details (Super Admin and Sub-Admin)
    */
   async findAllOwners(
     search?: string,
     isActive?: boolean,
+    currentUser?: RequestUserWithDistrict,
   ): Promise<OwnerDetailsResponse[]> {
     const query = this.userRepository
       .createQueryBuilder('user')
-      .leftJoinAndSelect('user.smartBins', 'bin', 'bin.deletedAt IS NULL')
       .where('user.role = :role', { role: UserRole.OWNER });
+
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      const clause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminBinDist',
+        currentUser.district,
+      );
+      if (clause) {
+        query.leftJoinAndSelect(
+          'user.smartBins',
+          'bin',
+          `bin.deletedAt IS NULL AND ${clause.sql}`,
+          clause.params,
+        );
+      } else {
+        query.leftJoinAndSelect(
+          'user.smartBins',
+          'bin',
+          'bin.deletedAt IS NULL AND 1 = 0',
+        );
+      }
+    } else {
+      query.leftJoinAndSelect('user.smartBins', 'bin', 'bin.deletedAt IS NULL');
+    }
 
     if (isActive !== undefined) {
       query.andWhere('user.isActive = :isActive', { isActive });
@@ -291,17 +338,44 @@ export class UserService {
   }
 
   /**
-   * Get specific Owner details including full assigned SmartBins list (Super Admin only)
+   * Get specific Owner details including full assigned SmartBins list (Super Admin and Sub-Admin)
    */
-  async findOwnerById(id: string): Promise<OwnerDetailsResponse> {
-    const owner = await this.userRepository
+  async findOwnerById(
+    id: string,
+    currentUser?: RequestUserWithDistrict,
+  ): Promise<OwnerDetailsResponse> {
+    const query = this.userRepository
       .createQueryBuilder('user')
-      .leftJoinAndSelect('user.smartBins', 'bin', 'bin.deletedAt IS NULL')
       .where('user.id = :id AND user.role = :role', {
         id,
         role: UserRole.OWNER,
-      })
-      .getOne();
+      });
+
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      const clause = buildDistrictWhereClause(
+        'bin.district',
+        'subAdminBinDist',
+        currentUser.district,
+      );
+      if (clause) {
+        query.leftJoinAndSelect(
+          'user.smartBins',
+          'bin',
+          `bin.deletedAt IS NULL AND ${clause.sql}`,
+          clause.params,
+        );
+      } else {
+        query.leftJoinAndSelect(
+          'user.smartBins',
+          'bin',
+          'bin.deletedAt IS NULL AND 1 = 0',
+        );
+      }
+    } else {
+      query.leftJoinAndSelect('user.smartBins', 'bin', 'bin.deletedAt IS NULL');
+    }
+
+    const owner = await query.getOne();
 
     if (!owner) {
       throw new NotFoundException(`Owner with ID "${id}" not found`);
@@ -411,11 +485,12 @@ export class UserService {
   }
 
   /**
-   * Assign or reassign SmartBins to an Owner (Super Admin only)
+   * Assign or reassign SmartBins to an Owner (Super Admin and Sub-Admin)
    */
   async assignBinsToOwner(
     ownerId: string,
     dto: AssignBinsDto,
+    currentUser?: RequestUserWithDistrict,
   ): Promise<{ message: string; assignedCount: number; bins: any[] }> {
     const owner = await this.userRepository.findOne({
       where: { id: ownerId, role: UserRole.OWNER },
@@ -433,12 +508,20 @@ export class UserService {
         );
       }
       for (const bin of bins) {
+        if (currentUser) {
+          assertDistrictJurisdiction(
+            currentUser,
+            bin.district,
+            bin.locationName,
+            'reassign smart bin',
+          );
+        }
         bin.ownerId = ownerId;
       }
       await this.binRepository.save(bins);
     }
 
-    const updatedOwner = await this.findOwnerById(ownerId);
+    const updatedOwner = await this.findOwnerById(ownerId, currentUser);
     return {
       message: `Successfully assigned ${dto.binIds.length} SmartBin(s) to ${owner.name}`,
       assignedCount: dto.binIds.length,
@@ -484,5 +567,158 @@ export class UserService {
         };
       },
     );
+  }
+
+  /**
+   * Update user details (Super Admin only)
+   */
+  async updateUser(
+    id: string,
+    dto: UpdateUserDto,
+    currentUserId?: string,
+  ): Promise<User> {
+    return this.userRepository.manager.transaction(async (manager) => {
+      const user = await manager.findOne(User, {
+        where: { id },
+      });
+      if (!user) {
+        throw new NotFoundException(`User with ID "${id}" not found`);
+      }
+
+      if (
+        dto.email &&
+        dto.email.trim().toLowerCase() !== user.email.toLowerCase()
+      ) {
+        const existing = await manager.findOne(User, {
+          where: { email: dto.email.trim().toLowerCase() },
+        });
+        if (existing && existing.id !== id) {
+          throw new ConflictException(
+            'Email is already in use by another account',
+          );
+        }
+        user.email = dto.email.trim().toLowerCase();
+      }
+
+      if (dto.name !== undefined) user.name = dto.name.trim();
+      if (dto.phone !== undefined)
+        user.phone = dto.phone ? dto.phone.trim() : null;
+      if (dto.avatar_url !== undefined) user.avatar_url = dto.avatar_url;
+      if (dto.location !== undefined)
+        user.location = dto.location ? dto.location.trim() : null;
+      if (dto.district !== undefined)
+        user.district = dto.district ? dto.district.trim() : null;
+
+      if (dto.isActive !== undefined) {
+        if (dto.isActive === false && user.isActive) {
+          if (currentUserId && user.id === currentUserId) {
+            throw new BadRequestException(
+              'You cannot deactivate your own user account',
+            );
+          }
+
+          if (user.role === UserRole.SUPER_ADMIN) {
+            // Pessimistic write lock serialized by user.id to prevent concurrent
+            // requests from deactivating all active Super Admins simultaneously
+            const superAdmins = await manager
+              .createQueryBuilder(User, 'user')
+              .setLock('pessimistic_write')
+              .where('user.role = :role', { role: UserRole.SUPER_ADMIN })
+              .orderBy('user.id', 'ASC')
+              .getMany();
+
+            const activeSuperAdmins = superAdmins.filter(
+              (admin) => admin.isActive,
+            );
+            const isTargetActive = activeSuperAdmins.some(
+              (admin) => admin.id === user.id,
+            );
+
+            if (isTargetActive && activeSuperAdmins.length <= 1) {
+              throw new BadRequestException(
+                'Cannot deactivate the last remaining active Super Admin',
+              );
+            }
+          }
+        }
+        user.isActive = dto.isActive;
+      }
+
+      await manager.save(user);
+
+      return manager.findOne(User, {
+        where: { id },
+        select: SAFE_FIELDS,
+      }) as Promise<User>;
+    });
+  }
+
+  /**
+   * Delete user account (Super Admin only)
+   */
+  async deleteUser(
+    id: string,
+    currentUserId?: string,
+  ): Promise<{ message: string }> {
+    return this.userRepository.manager.transaction(async (manager) => {
+      const user = await manager.findOne(User, {
+        where: { id },
+      });
+      if (!user) {
+        throw new NotFoundException(`User with ID "${id}" not found`);
+      }
+
+      if (currentUserId && user.id === currentUserId) {
+        throw new BadRequestException(
+          'You cannot delete your own user account',
+        );
+      }
+
+      if (user.role === UserRole.SUPER_ADMIN) {
+        // Pessimistic write lock serialized by user.id to prevent concurrent
+        // requests from deleting all Super Admins simultaneously
+        const superAdmins = await manager
+          .createQueryBuilder(User, 'user')
+          .setLock('pessimistic_write')
+          .where('user.role = :role', { role: UserRole.SUPER_ADMIN })
+          .orderBy('user.id', 'ASC')
+          .getMany();
+
+        if (superAdmins.length <= 1) {
+          throw new BadRequestException(
+            'Cannot delete the last remaining Super Admin',
+          );
+        }
+
+        const activeSuperAdmins = superAdmins.filter((admin) => admin.isActive);
+        const isTargetActive = activeSuperAdmins.some(
+          (admin) => admin.id === user.id,
+        );
+
+        if (isTargetActive && activeSuperAdmins.length <= 1) {
+          throw new BadRequestException(
+            'Cannot delete the last remaining active Super Admin',
+          );
+        }
+      }
+
+      if (user.role === UserRole.OWNER) {
+        const assignedBinCount = await manager.count(SmartBin, {
+          where: { ownerId: id },
+          withDeleted: true,
+        });
+        if (assignedBinCount > 0) {
+          throw new BadRequestException(
+            `Cannot delete owner. Reassign or delete their ${assignedBinCount} assigned SmartBin(s) first.`,
+          );
+        }
+      }
+
+      await manager.remove(user);
+
+      return {
+        message: `User account "${user.name}" deleted successfully`,
+      };
+    });
   }
 }

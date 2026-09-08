@@ -26,7 +26,7 @@ import { UserRole } from '../users/entities/user.entity';
 @ApiBearerAuth('JWT-auth')
 @Controller('analytics')
 @UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.SUPER_ADMIN, UserRole.OWNER)
+@Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN, UserRole.OWNER)
 export class AnalyticsController {
   constructor(private readonly analyticsService: AnalyticsService) {}
 

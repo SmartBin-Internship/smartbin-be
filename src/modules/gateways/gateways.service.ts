@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  ForbiddenException,
   Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -15,6 +16,12 @@ import { UpdateGatewayDto } from './dto/update-gateway.dto';
 import { QueryGatewaysDto } from './dto/query-gateways.dto';
 import { GatewayHeartbeatDto } from './dto/gateway-heartbeat.dto';
 import { UserRole } from '../users/entities/user.entity';
+import {
+  assertDistrictJurisdiction,
+  isMatchingDistrict,
+  buildDistrictWhereClause,
+  getCanonicalDistrictVariants,
+} from '../../common/utils/district-jurisdiction.util';
 
 export const DEFAULT_GATEWAY_HEARTBEAT_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -22,6 +29,7 @@ export interface RequestUser {
   userId: string;
   email: string;
   role: UserRole;
+  district?: string | null;
 }
 
 @Injectable()
@@ -99,7 +107,19 @@ export class GatewaysService {
   /**
    * Register a new gateway
    */
-  async create(dto: CreateGatewayDto): Promise<Gateway> {
+  async create(dto: CreateGatewayDto, user?: RequestUser): Promise<Gateway> {
+    if (user?.role === UserRole.SUB_ADMIN) {
+      if (!dto.district && user.district) {
+        dto.district = user.district;
+      }
+      assertDistrictJurisdiction(
+        user,
+        dto.district,
+        dto.locationName,
+        'register gateway',
+      );
+    }
+
     const existing = await this.gatewayRepository.findOne({
       where: { eui: dto.eui },
       withDeleted: true,
@@ -107,6 +127,24 @@ export class GatewaysService {
 
     if (existing) {
       if (existing.deletedAt) {
+        if (user) {
+          assertDistrictJurisdiction(
+            user,
+            existing.district,
+            existing.locationName,
+            'restore gateway',
+          );
+          if (
+            user.role === UserRole.SUB_ADMIN &&
+            dto.district &&
+            !isMatchingDistrict(user.district, dto.district, dto.locationName)
+          ) {
+            throw new ForbiddenException(
+              `Forbidden: You cannot transfer gateway to a district outside your designated jurisdiction (${user.district})`,
+            );
+          }
+        }
+
         // Restore soft-deleted gateway atomically in a single transaction
         try {
           const restoredGateway = await this.dataSource.transaction(
@@ -141,10 +179,94 @@ export class GatewaysService {
   /**
    * Gateway statistics (Total, Online, Offline, Total Connected Bins)
    */
-  async getStats(user?: RequestUser) {
+  async getStats(user?: RequestUser, district?: string) {
     const threshold = this.getHeartbeatThreshold();
 
-    if (!user || user.role === UserRole.SUPER_ADMIN) {
+    if (user?.role === UserRole.SUB_ADMIN) {
+      const gwClause = buildDistrictWhereClause(
+        'gateway.district',
+        'dist',
+        user.district,
+      );
+      const binClause = buildDistrictWhereClause(
+        'bin.district',
+        'dist',
+        user.district,
+      );
+      if (!gwClause || !binClause) {
+        return { total: 0, online: 0, offline: 0, totalConnectedBins: 0 };
+      }
+      const [total, online, totalConnectedBins] = await Promise.all([
+        this.gatewayRepository
+          .createQueryBuilder('gateway')
+          .where(gwClause.sql, gwClause.params)
+          .getCount(),
+        this.gatewayRepository
+          .createQueryBuilder('gateway')
+          .where('gateway.isOnline = :isOnline', { isOnline: true })
+          .andWhere('gateway.lastSeenAt IS NOT NULL')
+          .andWhere('gateway.lastSeenAt >= :threshold', { threshold })
+          .andWhere(gwClause.sql, gwClause.params)
+          .getCount(),
+        this.binRepository
+          .createQueryBuilder('bin')
+          .where('bin.gateway_id IS NOT NULL')
+          .andWhere(binClause.sql, binClause.params)
+          .getCount(),
+      ]);
+
+      const offline = Math.max(0, total - online);
+
+      return {
+        total,
+        online,
+        offline,
+        totalConnectedBins,
+      };
+    }
+
+    // SUPER_ADMIN and TECHNICIAN have visibility across all gateways (with optional district filter)
+    if (!user || user.role !== UserRole.OWNER) {
+      if (district && district.trim() && district.toLowerCase() !== 'all') {
+        const gwClause2 = buildDistrictWhereClause(
+          'gateway.district',
+          'dist',
+          district,
+        );
+        const binClause2 = buildDistrictWhereClause(
+          'bin.district',
+          'dist',
+          district,
+        );
+        const [total, online, totalConnectedBins] = await Promise.all([
+          this.gatewayRepository
+            .createQueryBuilder('gateway')
+            .where(gwClause2!.sql, gwClause2!.params)
+            .getCount(),
+          this.gatewayRepository
+            .createQueryBuilder('gateway')
+            .where('gateway.isOnline = :isOnline', { isOnline: true })
+            .andWhere('gateway.lastSeenAt IS NOT NULL')
+            .andWhere('gateway.lastSeenAt >= :threshold', { threshold })
+            .andWhere(gwClause2!.sql, gwClause2!.params)
+            .getCount(),
+          this.binRepository
+            .createQueryBuilder('bin')
+            .where('bin.gateway_id IS NOT NULL')
+            .andWhere(binClause2!.sql, binClause2!.params)
+            .getCount(),
+        ]);
+
+        const offline = Math.max(0, total - online);
+
+        return {
+          total,
+          online,
+          offline,
+          totalConnectedBins,
+        };
+      }
+
       const [total, online, totalConnectedBins] = await Promise.all([
         this.gatewayRepository.count(),
         this.gatewayRepository
@@ -224,7 +346,7 @@ export class GatewaysService {
       .createQueryBuilder('gateway')
       .orderBy('gateway.createdAt', 'DESC');
 
-    if (user && user.role !== UserRole.SUPER_ADMIN) {
+    if (user && user.role === UserRole.OWNER) {
       qb.andWhere(
         'EXISTS (SELECT 1 FROM smart_bins sb WHERE sb.gateway_id = gateway.id AND sb.owner_id = :ownerId AND sb.deleted_at IS NULL)',
         { ownerId: user.userId },
@@ -235,7 +357,40 @@ export class GatewaysService {
         'bin.ownerId = :ownerId AND bin.deletedAt IS NULL',
         { ownerId: user.userId },
       );
+    } else if (user && user.role === UserRole.SUB_ADMIN) {
+      const gwClause = buildDistrictWhereClause(
+        'gateway.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (gwClause) {
+        qb.andWhere(gwClause.sql, gwClause.params);
+        const binVariants = getCanonicalDistrictVariants(user.district);
+        qb.leftJoinAndSelect(
+          'gateway.bins',
+          'bin',
+          'bin.deletedAt IS NULL AND LOWER(TRIM(bin.district)) IN (:...subAdminBinDist)',
+          { subAdminBinDist: binVariants },
+        );
+      } else {
+        qb.andWhere('1 = 0');
+        qb.leftJoinAndSelect('gateway.bins', 'bin');
+      }
     } else {
+      if (
+        query.district &&
+        query.district.trim() &&
+        query.district.toLowerCase() !== 'all'
+      ) {
+        const queryClause = buildDistrictWhereClause(
+          'gateway.district',
+          'queryDist',
+          query.district,
+        );
+        if (queryClause) {
+          qb.andWhere(queryClause.sql, queryClause.params);
+        }
+      }
       qb.leftJoinAndSelect('gateway.bins', 'bin');
     }
 
@@ -281,7 +436,7 @@ export class GatewaysService {
       .createQueryBuilder('gateway')
       .where('gateway.id = :id', { id });
 
-    if (user && user.role !== UserRole.SUPER_ADMIN) {
+    if (user && user.role === UserRole.OWNER) {
       qb.andWhere(
         'EXISTS (SELECT 1 FROM smart_bins sb WHERE sb.gateway_id = gateway.id AND sb.owner_id = :ownerId AND sb.deleted_at IS NULL)',
         { ownerId: user.userId },
@@ -292,6 +447,25 @@ export class GatewaysService {
         'bin.ownerId = :ownerId AND bin.deletedAt IS NULL',
         { ownerId: user.userId },
       );
+    } else if (user && user.role === UserRole.SUB_ADMIN) {
+      const gwClause = buildDistrictWhereClause(
+        'gateway.district',
+        'subAdminDist',
+        user.district,
+      );
+      if (gwClause) {
+        qb.andWhere(gwClause.sql, gwClause.params);
+        const binVariants = getCanonicalDistrictVariants(user.district);
+        qb.leftJoinAndSelect(
+          'gateway.bins',
+          'bin',
+          'bin.deletedAt IS NULL AND LOWER(TRIM(bin.district)) IN (:...subAdminBinDist)',
+          { subAdminBinDist: binVariants },
+        );
+      } else {
+        qb.andWhere('1 = 0');
+        qb.leftJoinAndSelect('gateway.bins', 'bin');
+      }
     } else {
       qb.leftJoinAndSelect('gateway.bins', 'bin');
     }
@@ -315,11 +489,33 @@ export class GatewaysService {
   /**
    * Update gateway details
    */
-  async update(id: string, dto: UpdateGatewayDto): Promise<Gateway> {
+  async update(
+    id: string,
+    dto: UpdateGatewayDto,
+    user?: RequestUser,
+  ): Promise<Gateway> {
     const gateway = await this.gatewayRepository.findOne({ where: { id } });
 
     if (!gateway) {
       throw new NotFoundException(`Gateway with ID '${id}' not found`);
+    }
+
+    if (user) {
+      assertDistrictJurisdiction(
+        user,
+        gateway.district,
+        gateway.locationName,
+        'update gateway',
+      );
+      if (
+        user.role === UserRole.SUB_ADMIN &&
+        dto.district &&
+        !isMatchingDistrict(user.district, dto.district, dto.locationName)
+      ) {
+        throw new ForbiddenException(
+          `Forbidden: You cannot transfer gateway to a district outside your designated jurisdiction (${user.district})`,
+        );
+      }
     }
 
     if (dto.eui && dto.eui !== gateway.eui) {
@@ -346,15 +542,24 @@ export class GatewaysService {
   /**
    * Soft-delete a gateway and unassign all connected bins
    */
-  async remove(id: string): Promise<void> {
+  async remove(id: string, user?: RequestUser): Promise<void> {
     await this.dataSource.transaction(async (manager) => {
-      const gateway = await manager.findOne(Gateway, {
+      const lockedGateway = await manager.findOne(Gateway, {
         where: { id },
         lock: { mode: 'pessimistic_write' },
       });
 
-      if (!gateway) {
+      if (!lockedGateway) {
         throw new NotFoundException(`Gateway with ID '${id}' not found`);
+      }
+
+      if (user) {
+        assertDistrictJurisdiction(
+          user,
+          lockedGateway.district,
+          lockedGateway.locationName,
+          'delete gateway',
+        );
       }
 
       // Unassign all bins linked to this gateway
@@ -371,7 +576,11 @@ export class GatewaysService {
   /**
    * Assign smart bins to a gateway
    */
-  async assignBins(id: string, binIds: string[]): Promise<Gateway> {
+  async assignBins(
+    id: string,
+    binIds: string[],
+    user?: RequestUser,
+  ): Promise<Gateway> {
     if (!binIds || binIds.length === 0) {
       throw new BadRequestException('At least one bin ID must be provided');
     }
@@ -386,6 +595,15 @@ export class GatewaysService {
         throw new NotFoundException(`Gateway with ID '${id}' not found`);
       }
 
+      if (user) {
+        assertDistrictJurisdiction(
+          user,
+          gateway.district,
+          gateway.locationName,
+          'assign bins to gateway',
+        );
+      }
+
       const bins = await manager.findBy(SmartBin, { id: In(binIds) });
 
       if (bins.length !== binIds.length) {
@@ -396,16 +614,31 @@ export class GatewaysService {
         );
       }
 
+      if (user && user.role === UserRole.SUB_ADMIN) {
+        for (const bin of bins) {
+          assertDistrictJurisdiction(
+            user,
+            bin.district,
+            bin.locationName,
+            'assign bin to gateway',
+          );
+        }
+      }
+
       await manager.update(SmartBin, { id: In(binIds) }, { gatewayId: id });
     });
 
-    return this.findOne(id);
+    return this.findOne(id, user);
   }
 
   /**
    * Unassign a single bin from a gateway
    */
-  async unassignBin(id: string, binId: string): Promise<{ message: string }> {
+  async unassignBin(
+    id: string,
+    binId: string,
+    user?: RequestUser,
+  ): Promise<{ message: string }> {
     return await this.dataSource.transaction(async (manager) => {
       const gateway = await manager.findOne(Gateway, {
         where: { id },
@@ -414,6 +647,15 @@ export class GatewaysService {
 
       if (!gateway) {
         throw new NotFoundException(`Gateway with ID '${id}' not found`);
+      }
+
+      if (user) {
+        assertDistrictJurisdiction(
+          user,
+          gateway.district,
+          gateway.locationName,
+          'unassign bin from gateway',
+        );
       }
 
       const bin = await manager.findOne(SmartBin, {
@@ -499,11 +741,24 @@ export class GatewaysService {
   /**
    * Manually update gateway online status
    */
-  async updateStatus(id: string, isOnline: boolean): Promise<Gateway> {
+  async updateStatus(
+    id: string,
+    isOnline: boolean,
+    user?: RequestUser,
+  ): Promise<Gateway> {
     const gateway = await this.gatewayRepository.findOne({ where: { id } });
 
     if (!gateway) {
       throw new NotFoundException(`Gateway with ID '${id}' not found`);
+    }
+
+    if (user) {
+      assertDistrictJurisdiction(
+        user,
+        gateway.district,
+        gateway.locationName,
+        'update status of gateway',
+      );
     }
 
     gateway.isOnline = isOnline;

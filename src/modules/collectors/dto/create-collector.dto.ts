@@ -48,4 +48,10 @@ export class CreateCollectorDto {
   @IsString()
   @MaxLength(255)
   location?: string;
+
+  @ApiProperty({ example: 'Daun Penh', required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  district?: string;
 }
