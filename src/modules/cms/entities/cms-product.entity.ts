@@ -7,11 +7,11 @@ import {
   UpdateDateColumn,
 } from 'typeorm';
 
-export enum CmsProductCategory {
-  SMART_BINS = 'Smart Bins',
-  WASTE_ANALYTICS = 'Waste Analytics',
-  COLLECTIONS = 'Collections',
-  SENSORS = 'Sensors',
+export enum CmsProductCapacity {
+  L5 = '5L',
+  L10 = '10L',
+  L20 = '20L',
+  L50 = '50L',
 }
 
 export enum CmsProductStatus {
@@ -21,7 +21,7 @@ export enum CmsProductStatus {
 }
 
 @Entity('cms_products')
-@Index(['category', 'status'])
+@Index(['capacity', 'status'])
 export class CmsProduct {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
@@ -29,8 +29,8 @@ export class CmsProduct {
   @Column({ type: 'varchar', length: 255 })
   name!: string;
 
-  @Column({ type: 'enum', enum: CmsProductCategory })
-  category!: CmsProductCategory;
+  @Column({ type: 'enum', enum: CmsProductCapacity })
+  capacity!: CmsProductCapacity;
 
   @Column({ type: 'varchar', length: 255 })
   tagline!: string;

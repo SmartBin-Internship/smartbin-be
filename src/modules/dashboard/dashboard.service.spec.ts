@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DashboardService } from './dashboard.service';
 import { SmartBin } from '../bins/entities/bin.entity';
-import { BinStatus } from '../bins/entities/bin-status.entity';
+import { BinStatus, BinStatusEnum } from '../bins/entities/bin-status.entity';
 import { Alert } from '../alerts/entities/alert.entity';
 import { User, UserRole } from '../users/entities/user.entity';
 import { SensorReading } from '../sensor-readings/entities/sensor-reading.entity';
@@ -24,6 +24,7 @@ describe('DashboardService', () => {
     addOrderBy: jest.fn().mockReturnThis(),
     take: jest.fn().mockReturnThis(),
     limit: jest.fn().mockReturnThis(),
+    withDeleted: jest.fn().mockReturnThis(),
     setParameters: jest.fn().mockReturnThis(),
     getRawOne: jest.fn(),
     getRawMany: jest.fn(),
@@ -440,35 +441,43 @@ describe('DashboardService', () => {
     });
 
     it('should prorate expected heartbeat slots based on firstReadingAt when bin was provisioned recently', async () => {
-      const now = new Date();
-      // Bin was created 30 days ago, but first reading was sent today
-      const firstReadingAt = new Date(now.getTime() - 2 * 60 * 60 * 1000); // 2 hours ago
+      // Pin "now" to mid-day UTC: "2 hours ago" would otherwise land in the
+      // previous UTC day whenever the suite runs in the first two hours after
+      // midnight, giving that day non-zero expected slots and failing below.
+      jest.useFakeTimers().setSystemTime(new Date('2026-09-09T12:00:00.000Z'));
+      try {
+        const now = new Date();
+        // Bin was created 30 days ago, but first reading was sent today
+        const firstReadingAt = new Date(now.getTime() - 2 * 60 * 60 * 1000); // 2 hours ago
 
-      mockSensorReadingQB.getRawMany
-        .mockResolvedValueOnce([])
-        .mockResolvedValueOnce([])
-        .mockResolvedValueOnce([
+        mockSensorReadingQB.getRawMany
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([
+            {
+              binId: 'newly-provisioned',
+              firstReadingAt: firstReadingAt.toISOString(),
+            },
+          ]);
+
+        mockUserRepo.find.mockResolvedValue([]);
+        mockBinRepo.find.mockResolvedValue([
           {
-            binId: 'newly-provisioned',
-            firstReadingAt: firstReadingAt.toISOString(),
+            id: 'newly-provisioned',
+            createdAt: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000), // 30 days ago
+            deletedAt: null,
+            status: { recordedAt: firstReadingAt },
           },
         ]);
 
-      mockUserRepo.find.mockResolvedValue([]);
-      mockBinRepo.find.mockResolvedValue([
-        {
-          id: 'newly-provisioned',
-          createdAt: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000), // 30 days ago
-          deletedAt: null,
-          status: { recordedAt: firstReadingAt },
-        },
-      ]);
+        const analytics = await service.getAnalytics();
 
-      const analytics = await service.getAnalytics();
-
-      // Previous days (days 0-5 in loop, i.e. 6 to 1 days ago) should have 0 expected slots (uptimePct = null)
-      for (let i = 0; i < 6; i++) {
-        expect(analytics.networkUptime[i].uptimePct).toBeNull();
+        // Previous days (days 0-5 in loop, i.e. 6 to 1 days ago) should have 0 expected slots (uptimePct = null)
+        for (let i = 0; i < 6; i++) {
+          expect(analytics.networkUptime[i].uptimePct).toBeNull();
+        }
+      } finally {
+        jest.useRealTimers();
       }
     });
 
@@ -514,6 +523,288 @@ describe('DashboardService', () => {
       const intermediateMonths = growthMonths.slice(0, -1);
       const monthsWithDevice = intermediateMonths.filter((m) => m.devices > 0);
       expect(monthsWithDevice.length).toBeGreaterThan(0);
+    });
+  });
+
+  // ===========================================================================
+  // Extra coverage: status classification, signal metrics, alerts, 7d/30d ranges
+  // ===========================================================================
+
+  describe('getStats — bin classification and signal metrics', () => {
+    it('classifies every bin state and averages RSSI/SNR across provisioned bins', async () => {
+      mockBinQB.getMany.mockResolvedValue([
+        { id: 'u', status: null },
+        {
+          id: 'm',
+          status: { status: BinStatusEnum.MAINTENANCE, fillLevelPct: 0 },
+        },
+        {
+          id: 'o',
+          status: { status: BinStatusEnum.OFFLINE, fillLevelPct: 0 },
+        },
+        {
+          id: 'f',
+          status: {
+            status: BinStatusEnum.AVAILABLE,
+            fillLevelPct: 96,
+            rssi: -70,
+            snr: 9,
+          },
+          criticalThreshold: 90,
+        },
+        {
+          id: 'w',
+          status: {
+            status: BinStatusEnum.AVAILABLE,
+            fillLevelPct: 82,
+            rssi: -80,
+            snr: 7,
+          },
+          warningThreshold: 80,
+        },
+        {
+          id: 'a',
+          status: { status: BinStatusEnum.AVAILABLE, fillLevelPct: 12 },
+        },
+      ]);
+      mockUserRepo.count.mockResolvedValue(1);
+      mockAlertQB.getCount.mockResolvedValue(2);
+      mockGatewayRepo.count.mockResolvedValue(3);
+      mockBinQB.getRawOne.mockResolvedValue({ expectedSlots: '100' });
+      mockSensorReadingQB.getRawOne.mockResolvedValue({ activeSlots: '75' });
+
+      const stats = await service.getStats();
+
+      expect(stats).toMatchObject({
+        totalBins: 6,
+        unprovisionedCount: 1,
+        maintenanceCount: 1,
+        offlineCount: 1,
+        fullCount: 1,
+        warningCount: 1,
+        availableCount: 1,
+        activeAlerts: 2,
+        totalGateways: 3,
+      });
+      expect(stats.rssiAvg).toBe('-75 dBm');
+      expect(stats.snrAvg).toBe('8 dB');
+      expect(stats.signalAvg).toBe('-75 dBm');
+      expect(stats.systemUptime).toBe('75%');
+      expect(stats.onlinePercentage).toMatch(/%$/);
+    });
+
+    it('falls back to SNR-only signal text and null uptime when no RSSI and no expected slots', async () => {
+      mockBinQB.getMany.mockResolvedValue([
+        {
+          id: 'snr-only',
+          status: { status: BinStatusEnum.AVAILABLE, fillLevelPct: 5, snr: 6 },
+        },
+      ]);
+      mockUserRepo.count.mockResolvedValue(0);
+      mockAlertQB.getCount.mockResolvedValue(0);
+      mockGatewayRepo.count.mockResolvedValue(0);
+      mockBinQB.getRawOne.mockResolvedValue({ expectedSlots: '0' });
+      mockSensorReadingQB.getRawOne.mockResolvedValue({ activeSlots: '0' });
+
+      const stats = await service.getStats();
+
+      expect(stats.rssiAvg).toBeNull();
+      expect(stats.snrAvg).toBe('6 dB');
+      expect(stats.signalAvg).toBe('6 dB');
+      expect(stats.systemUptime).toBeNull();
+    });
+  });
+
+  describe('getMapBins — derived status and field fallbacks', () => {
+    it('maps each status bucket and fills defaults for missing fields', async () => {
+      mockBinQB.getMany.mockResolvedValue([
+        { id: 'x1', status: null, latitude: null, longitude: null },
+        {
+          id: 'x2',
+          locationName: null,
+          gateway: { name: 'GW-1', district: 'Toul Kork' },
+          status: { status: BinStatusEnum.MAINTENANCE, fillLevelPct: 0 },
+        },
+        {
+          id: 'x3',
+          status: { status: BinStatusEnum.OFFLINE, fillLevelPct: 0 },
+        },
+        {
+          id: 'x4',
+          criticalThreshold: 90,
+          status: { status: BinStatusEnum.AVAILABLE, fillLevelPct: 95 },
+        },
+        {
+          id: 'x5',
+          warningThreshold: 80,
+          status: { status: BinStatusEnum.AVAILABLE, fillLevelPct: 85 },
+        },
+        {
+          id: 'x6',
+          status: { status: BinStatusEnum.AVAILABLE, fillLevelPct: 3 },
+        },
+      ]);
+
+      const result = await service.getMapBins();
+
+      expect(result.map((b) => b.status)).toEqual([
+        'unprovisioned',
+        'maintenance',
+        'offline',
+        'full',
+        'warning',
+        'available',
+      ]);
+      expect(result[0].latitude).toBeNull();
+      expect(result[1].locationName).toBe('Unspecified Location');
+      expect(result[1].district).toBe('Toul Kork');
+      expect(result[1].gatewayName).toBe('GW-1');
+    });
+  });
+
+  describe('getActiveAlerts', () => {
+    it('projects alert rows and defaults missing bin details', async () => {
+      mockAlertQB.getMany.mockResolvedValue([
+        {
+          id: 'a1',
+          binId: 'b1',
+          type: 'bin_full',
+          message: 'full',
+          triggeredAt: new Date(),
+          bin: {
+            name: 'Bin 1',
+            locationName: null,
+            district: null,
+            gateway: { district: 'Daun Penh' },
+            gatewayId: 'g1',
+          },
+        },
+        {
+          id: 'a2',
+          binId: 'b2',
+          type: 'battery_low',
+          message: 'low',
+          triggeredAt: new Date(),
+          bin: null,
+        },
+      ]);
+
+      const alerts = await service.getActiveAlerts(5);
+
+      expect(mockAlertQB.take).toHaveBeenCalledWith(5);
+      expect(alerts[0]).toMatchObject({
+        binName: 'Bin 1',
+        locationName: 'Unknown Location',
+        district: 'Daun Penh',
+        gatewayId: 'g1',
+      });
+      expect(alerts[1]).toMatchObject({
+        binName: 'Unknown Bin',
+        locationName: 'Unknown Location',
+        district: null,
+        gatewayId: null,
+      });
+    });
+
+    it('fails closed for a Sub-Admin with no district', async () => {
+      mockAlertQB.getMany.mockResolvedValue([]);
+
+      await service.getActiveAlerts(10, {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      });
+
+      expect(mockAlertQB.andWhere).toHaveBeenCalledWith('1 = 0');
+    });
+
+    it('scopes to the Sub-Admin district when one is set', async () => {
+      mockAlertQB.getMany.mockResolvedValue([]);
+
+      await service.getActiveAlerts(10, {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      });
+
+      expect(mockAlertQB.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+        { subAdminDistVariants: ['daun penh'] },
+      );
+    });
+  });
+
+  describe('getRecentActivities — Sub-Admin scoping', () => {
+    it('fails closed with no district', async () => {
+      mockAlertQB.getMany.mockResolvedValue([]);
+      await service.getRecentActivities(10, {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      });
+      expect(mockAlertQB.andWhere).toHaveBeenCalledWith('1 = 0');
+    });
+  });
+
+  describe('getAnalytics — 7d and 30d ranges', () => {
+    const emptySensorRuns = () => {
+      mockSensorReadingQB.getRawMany
+        .mockResolvedValueOnce([{ dayKey: '2020-01-01', count: '3' }]) // traffic
+        .mockResolvedValueOnce([]) // daily stats
+        .mockResolvedValueOnce([]); // first readings
+      mockUserRepo.find.mockResolvedValue([]);
+      mockBinRepo.find.mockResolvedValue([]);
+      mockGatewayRepo.count.mockResolvedValue(2);
+    };
+
+    it('builds a 7-day telemetry series', async () => {
+      emptySensorRuns();
+      const analytics = await service.getAnalytics('7d');
+      expect(analytics.telemetryTraffic).toHaveLength(7);
+      expect(analytics.platformGrowth).toHaveLength(6);
+      expect(analytics.networkUptime).toHaveLength(7);
+      expect(analytics.telemetryTraffic[0].gatewayLoadPct).not.toBeUndefined();
+    });
+
+    it('builds a 30-day telemetry series and nulls gateway load when there are no gateways', async () => {
+      mockSensorReadingQB.getRawMany
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([]);
+      mockUserRepo.find.mockResolvedValue([]);
+      mockBinRepo.find.mockResolvedValue([]);
+      mockGatewayRepo.count.mockResolvedValue(0);
+
+      const analytics = await service.getAnalytics('30d');
+
+      expect(analytics.telemetryTraffic).toHaveLength(7);
+      expect(
+        analytics.telemetryTraffic.every((t) => t.gatewayLoadPct === null),
+      ).toBe(true);
+    });
+
+    it('applies Sub-Admin district scoping for the 7d range', async () => {
+      emptySensorRuns();
+      const userQB = createMockQueryBuilder();
+      userQB.getMany.mockResolvedValue([]);
+      mockUserRepo.createQueryBuilder = jest.fn().mockReturnValue(userQB);
+      const gatewayQB = createMockQueryBuilder();
+      gatewayQB.getCount.mockResolvedValue(1);
+      mockGatewayRepo.createQueryBuilder = jest.fn().mockReturnValue(gatewayQB);
+      const binQB2 = createMockQueryBuilder();
+      binQB2.getMany.mockResolvedValue([]);
+      mockBinRepo.createQueryBuilder = jest.fn().mockReturnValue(binQB2);
+
+      await service.getAnalytics('7d', {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      });
+
+      expect(mockSensorReadingQB.andWhere).toHaveBeenCalledWith(
+        'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
+        { subAdminDistVariants: ['daun penh'] },
+      );
     });
   });
 });
