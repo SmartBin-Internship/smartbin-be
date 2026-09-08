@@ -21,6 +21,7 @@ import {
   assertDistrictJurisdiction,
   buildDistrictWhereClause,
   isMatchingDistrict,
+  toCanonicalDistrictId,
 } from '../../common/utils/district-jurisdiction.util';
 
 export interface RequestUser {
@@ -66,6 +67,11 @@ export class CollectorsService {
       dto.district?.trim() || extractDistrictFromLocation(dto.location);
 
     if (user?.role === UserRole.SUB_ADMIN) {
+      if (dto.district === null) {
+        throw new ForbiddenException(
+          'Forbidden: Sub-Administrators cannot set district to null',
+        );
+      }
       if (!effectiveDistrict && user.district) {
         effectiveDistrict = user.district.trim();
       }
@@ -120,13 +126,17 @@ export class CollectorsService {
       .where('user.role = :role', { role: UserRole.COLLECTOR });
 
     if (user?.role === UserRole.SUB_ADMIN) {
+      const canonicalDistrict = toCanonicalDistrictId(user.district);
       const clause = buildDistrictWhereClause(
         'user.district',
         'subAdminDist',
         user.district,
       );
-      if (clause) {
-        query.andWhere(clause.sql, clause.params);
+      if (clause && canonicalDistrict) {
+        query.andWhere(
+          `(${clause.sql} OR ((user.district IS NULL OR TRIM(user.district) = '') AND LOWER(TRIM(user.location)) IN (:...subAdminDist)))`,
+          clause.params,
+        );
       } else {
         query.andWhere('1 = 0');
       }
@@ -188,14 +198,15 @@ export class CollectorsService {
         'update collector',
       );
 
-      if (
-        user.role === UserRole.SUB_ADMIN &&
-        dto.district &&
-        !isMatchingDistrict(user.district, dto.district)
-      ) {
-        throw new ForbiddenException(
-          `Forbidden: You cannot transfer collector to a district outside your designated jurisdiction (${user.district})`,
-        );
+      if (user.role === UserRole.SUB_ADMIN && dto.district !== undefined) {
+        if (
+          dto.district === null ||
+          !isMatchingDistrict(user.district, dto.district)
+        ) {
+          throw new ForbiddenException(
+            `Forbidden: You cannot transfer collector to a district outside your designated jurisdiction (${user.district})`,
+          );
+        }
       }
     }
 

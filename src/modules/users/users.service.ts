@@ -3,9 +3,17 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { FindOptionsSelect, In, Repository } from 'typeorm';
+import {
+  FindOptionsSelect,
+  In,
+  Repository,
+  DataSource,
+  EntityManager,
+} from 'typeorm';
 import { User, UserRole } from './entities/user.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { CreateUserDto } from './dto/create-user.dto';
@@ -21,6 +29,9 @@ import * as bcrypt from 'bcrypt';
 import {
   assertDistrictJurisdiction,
   buildDistrictWhereClause,
+  getCanonicalDistrictVariants,
+  isMatchingDistrict,
+  toCanonicalDistrictId,
   RequestUserWithDistrict,
 } from '../../common/utils/district-jurisdiction.util';
 import { UserRole as CommonUserRole } from '../../common/enums/role.enum';
@@ -48,6 +59,7 @@ export interface OwnerDetailsResponse {
   isActive: boolean;
   avatar_url?: string | null;
   location?: string | null;
+  district?: string | null;
   createdAt: Date;
   updatedAt: Date;
   smartBinCount: number;
@@ -69,6 +81,9 @@ export class UserService {
 
     @InjectRepository(SmartBin)
     private readonly binRepository: Repository<SmartBin>,
+
+    @Optional()
+    private readonly dataSource?: DataSource,
   ) {}
 
   async create(createUserDto: CreateUserDto): Promise<User> {
@@ -112,13 +127,85 @@ export class UserService {
     }) as Promise<User>;
   }
 
-  async findAll(): Promise<User[]> {
+  /**
+   * Helper to verify if a user/owner belongs to a Sub-Admin's district jurisdiction
+   */
+  async isUserInSubAdminDistrict(
+    userId: string,
+    subAdminDistrict?: string | null,
+  ): Promise<boolean> {
+    const canonical = toCanonicalDistrictId(subAdminDistrict);
+    if (!canonical) return false;
+    const variants = getCanonicalDistrictVariants(subAdminDistrict);
+
+    const user = await this.userRepository.findOne({
+      where: { id: userId },
+      relations: { smartBins: true },
+    });
+    if (!user) return false;
+    if (
+      user.role === UserRole.SUPER_ADMIN ||
+      user.role === UserRole.SUB_ADMIN
+    ) {
+      return false;
+    }
+
+    const userDist = toCanonicalDistrictId(user.district);
+    if (userDist) {
+      // If the owner has an explicitly assigned district, it strictly governs jurisdiction.
+      // An in-district SmartBin must not override an owner's explicitly different district.
+      return variants.includes(userDist);
+    }
+
+    const userLoc = toCanonicalDistrictId(user.location);
+    if (userLoc && variants.includes(userLoc)) {
+      return true;
+    }
+
+    if (
+      user.smartBins &&
+      user.smartBins.some(
+        (b) =>
+          !b.deletedAt &&
+          toCanonicalDistrictId(b.district) &&
+          variants.includes(toCanonicalDistrictId(b.district)!),
+      )
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  async findAll(currentUser?: RequestUserWithDistrict): Promise<User[]> {
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      const canonicalDistrict = toCanonicalDistrictId(currentUser.district);
+      if (!canonicalDistrict) {
+        return [];
+      }
+      const variants = getCanonicalDistrictVariants(currentUser.district);
+      const query = this.userRepository
+        .createQueryBuilder('user')
+        .where('user.role NOT IN (:...excludedRoles)', {
+          excludedRoles: [UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN],
+        })
+        .andWhere(
+          "(LOWER(TRIM(user.district)) IN (:...variants) OR ((user.district IS NULL OR TRIM(user.district) = '') AND (LOWER(TRIM(user.location)) IN (:...variants) OR EXISTS (SELECT 1 FROM smart_bins sb WHERE sb.owner_id = user.id AND sb.deleted_at IS NULL AND LOWER(TRIM(sb.district)) IN (:...variants)))))",
+          { variants },
+        )
+        .select(Object.keys(SAFE_FIELDS).map((col) => `user.${col}`));
+      return query.getMany();
+    }
+
     return this.userRepository.find({
       select: SAFE_FIELDS,
     });
   }
 
-  async findOne(id: string): Promise<User> {
+  async findOne(
+    id: string,
+    currentUser?: RequestUserWithDistrict,
+  ): Promise<User> {
     const user = await this.userRepository.findOne({
       where: { id },
       select: SAFE_FIELDS,
@@ -126,6 +213,27 @@ export class UserService {
     if (!user) {
       throw new NotFoundException(`User ID "${id}" not found`);
     }
+
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      if (
+        user.role === UserRole.SUPER_ADMIN ||
+        (user.role === UserRole.SUB_ADMIN && user.id !== currentUser.userId)
+      ) {
+        throw new NotFoundException(`User ID "${id}" not found`);
+      }
+      if (user.id !== currentUser.userId) {
+        const inDistrict = await this.isUserInSubAdminDistrict(
+          id,
+          currentUser.district,
+        );
+        if (!inDistrict) {
+          throw new ForbiddenException(
+            `Forbidden: You do not have permission to view users outside your designated district (${currentUser.district})`,
+          );
+        }
+      }
+    }
+
     return user;
   }
 
@@ -234,9 +342,12 @@ export class UserService {
   // ==========================================
 
   /**
-   * Register a new Owner account (Super Admin only)
+   * Register a new Owner account (Super Admin or Sub-Admin within district)
    */
-  async createOwner(dto: CreateOwnerDto): Promise<User> {
+  async createOwner(
+    dto: CreateOwnerDto,
+    currentUser?: RequestUserWithDistrict,
+  ): Promise<User> {
     const email = dto.email.trim().toLowerCase();
 
     const existingUser = await this.userRepository.findOne({
@@ -244,6 +355,33 @@ export class UserService {
     });
     if (existingUser) {
       throw new ConflictException('Email is already registered');
+    }
+
+    let effectiveLocation = dto.location?.trim() || null;
+    let effectiveDistrict = dto.district?.trim() || effectiveLocation;
+
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      if (dto.district === null) {
+        throw new ForbiddenException(
+          'Forbidden: Sub-Administrators cannot set district to null',
+        );
+      }
+      const subAdminDistrict = currentUser.district?.trim();
+      if (!subAdminDistrict) {
+        throw new ForbiddenException(
+          'Sub-Administrator does not have an assigned district jurisdiction',
+        );
+      }
+      if (
+        effectiveDistrict &&
+        !isMatchingDistrict(subAdminDistrict, effectiveDistrict)
+      ) {
+        throw new ForbiddenException(
+          `Forbidden: You do not have permission to create an owner outside your designated district (${subAdminDistrict})`,
+        );
+      }
+      effectiveDistrict = subAdminDistrict;
+      effectiveLocation = effectiveLocation || subAdminDistrict;
     }
 
     const hashedPassword = await bcrypt.hash(dto.password, 10);
@@ -255,12 +393,13 @@ export class UserService {
       role: UserRole.OWNER,
       phone: dto.phone || null,
       avatar_url: dto.avatar_url || null,
-      location: dto.location || null,
+      location: effectiveLocation,
+      district: effectiveDistrict,
       isActive: true,
     });
 
     const savedOwner = await this.userRepository.save(owner);
-    return this.findOne(savedOwner.id);
+    return this.findOne(savedOwner.id, currentUser);
   }
 
   /**
@@ -276,17 +415,25 @@ export class UserService {
       .where('user.role = :role', { role: UserRole.OWNER });
 
     if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      const canonicalDistrict = toCanonicalDistrictId(currentUser.district);
+      const variants = getCanonicalDistrictVariants(currentUser.district);
       const clause = buildDistrictWhereClause(
         'bin.district',
         'subAdminBinDist',
         currentUser.district,
       );
-      if (clause) {
+      if (clause && canonicalDistrict) {
         query.leftJoinAndSelect(
           'user.smartBins',
           'bin',
           `bin.deletedAt IS NULL AND ${clause.sql}`,
           clause.params,
+        );
+        query.andWhere(
+          "(LOWER(TRIM(user.district)) IN (:...subAdminDist) OR ((user.district IS NULL OR TRIM(user.district) = '') AND (LOWER(TRIM(user.location)) IN (:...subAdminDist) OR EXISTS (SELECT 1 FROM smart_bins sb WHERE sb.owner_id = user.id AND sb.deleted_at IS NULL AND LOWER(TRIM(sb.district)) IN (:...subAdminDist)))))",
+          {
+            subAdminDist: variants,
+          },
         );
       } else {
         query.leftJoinAndSelect(
@@ -294,6 +441,7 @@ export class UserService {
           'bin',
           'bin.deletedAt IS NULL AND 1 = 0',
         );
+        query.andWhere('1 = 0');
       }
     } else {
       query.leftJoinAndSelect('user.smartBins', 'bin', 'bin.deletedAt IS NULL');
@@ -323,6 +471,7 @@ export class UserService {
       isActive: owner.isActive,
       avatar_url: owner.avatar_url,
       location: owner.location,
+      district: owner.district || null,
       createdAt: owner.createdAt,
       updatedAt: owner.updatedAt,
       smartBinCount: owner.smartBins ? owner.smartBins.length : 0,
@@ -344,6 +493,43 @@ export class UserService {
     id: string,
     currentUser?: RequestUserWithDistrict,
   ): Promise<OwnerDetailsResponse> {
+    const rawOwner = await this.userRepository.findOne({
+      where: { id, role: UserRole.OWNER },
+      relations: { smartBins: true },
+    });
+
+    if (!rawOwner) {
+      throw new NotFoundException(`Owner with ID "${id}" not found`);
+    }
+
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      const variants = getCanonicalDistrictVariants(currentUser.district);
+      const ownerDist = toCanonicalDistrictId(rawOwner.district);
+      const ownerLoc = toCanonicalDistrictId(rawOwner.location);
+      const hasBinInDistrict =
+        rawOwner.smartBins &&
+        rawOwner.smartBins.some(
+          (b) =>
+            !b.deletedAt &&
+            toCanonicalDistrictId(b.district) &&
+            variants.includes(toCanonicalDistrictId(b.district)!),
+        );
+      const inDistrict = ownerDist
+        ? variants.includes(ownerDist)
+        : (ownerLoc && variants.includes(ownerLoc)) || hasBinInDistrict;
+
+      if (
+        !inDistrict &&
+        (rawOwner.district ||
+          rawOwner.location ||
+          (rawOwner.smartBins && rawOwner.smartBins.length > 0))
+      ) {
+        throw new ForbiddenException(
+          `Forbidden: You do not have permission to view owners outside your designated district (${currentUser.district})`,
+        );
+      }
+    }
+
     const query = this.userRepository
       .createQueryBuilder('user')
       .where('user.id = :id AND user.role = :role', {
@@ -390,6 +576,7 @@ export class UserService {
       isActive: owner.isActive,
       avatar_url: owner.avatar_url,
       location: owner.location,
+      district: owner.district || null,
       createdAt: owner.createdAt,
       updatedAt: owner.updatedAt,
       smartBinCount: owner.smartBins ? owner.smartBins.length : 0,
@@ -407,15 +594,41 @@ export class UserService {
   }
 
   /**
-   * Update Owner details (Super Admin only)
+   * Update Owner details (Super Admin or Sub-Admin within district)
    */
-  async updateOwner(id: string, dto: UpdateOwnerDto): Promise<User> {
+  async updateOwner(
+    id: string,
+    dto: UpdateOwnerDto,
+    currentUser?: RequestUserWithDistrict,
+  ): Promise<User> {
     const owner = await this.userRepository.findOne({
       where: { id, role: UserRole.OWNER },
     });
 
     if (!owner) {
       throw new NotFoundException(`Owner with ID "${id}" not found`);
+    }
+
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      const inDistrict = await this.isUserInSubAdminDistrict(
+        id,
+        currentUser.district,
+      );
+      if (!inDistrict) {
+        throw new ForbiddenException(
+          `Forbidden: You do not have permission to modify owners outside your designated district (${currentUser.district})`,
+        );
+      }
+      if (dto.location !== undefined) {
+        if (
+          dto.location === null ||
+          !isMatchingDistrict(currentUser.district, dto.location)
+        ) {
+          throw new ForbiddenException(
+            `Forbidden: You do not have permission to move an owner outside your designated district (${currentUser.district})`,
+          );
+        }
+      }
     }
 
     if (dto.email) {
@@ -436,19 +649,25 @@ export class UserService {
     if (dto.name !== undefined) owner.name = dto.name.trim();
     if (dto.phone !== undefined) owner.phone = dto.phone || null;
     if (dto.avatar_url !== undefined) owner.avatar_url = dto.avatar_url || null;
-    if (dto.location !== undefined) owner.location = dto.location || null;
+    if (dto.location !== undefined) {
+      owner.location = dto.location || null;
+      if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+        owner.district = currentUser.district || null;
+      }
+    }
     if (dto.isActive !== undefined) owner.isActive = dto.isActive;
 
     await this.userRepository.save(owner);
-    return this.findOne(id);
+    return this.findOne(id, currentUser);
   }
 
   /**
-   * Activate or deactivate an Owner account (Super Admin only)
+   * Activate or deactivate an Owner account (Super Admin or Sub-Admin within district)
    */
   async toggleOwnerStatus(
     id: string,
     dto: ToggleOwnerStatusDto,
+    currentUser?: RequestUserWithDistrict,
   ): Promise<User> {
     const owner = await this.userRepository.findOne({
       where: { id, role: UserRole.OWNER },
@@ -458,9 +677,21 @@ export class UserService {
       throw new NotFoundException(`Owner with ID "${id}" not found`);
     }
 
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      const inDistrict = await this.isUserInSubAdminDistrict(
+        id,
+        currentUser.district,
+      );
+      if (!inDistrict) {
+        throw new ForbiddenException(
+          `Forbidden: You do not have permission to modify owners outside your designated district (${currentUser.district})`,
+        );
+      }
+    }
+
     owner.isActive = dto.isActive;
     await this.userRepository.save(owner);
-    return this.findOne(id);
+    return this.findOne(id, currentUser);
   }
 
   /**
@@ -500,25 +731,49 @@ export class UserService {
       throw new NotFoundException(`Owner with ID "${ownerId}" not found`);
     }
 
-    if (dto.binIds.length > 0) {
-      const bins = await this.binRepository.findBy({ id: In(dto.binIds) });
-      if (bins.length !== dto.binIds.length) {
-        throw new BadRequestException(
-          'One or more SmartBin IDs were not found in the database',
+    if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+      const inDistrict = await this.isUserInSubAdminDistrict(
+        ownerId,
+        currentUser.district,
+      );
+      if (!inDistrict) {
+        throw new ForbiddenException(
+          `Forbidden: You do not have permission to assign bins to owners outside your designated district (${currentUser.district})`,
         );
       }
-      for (const bin of bins) {
-        if (currentUser) {
-          assertDistrictJurisdiction(
-            currentUser,
-            bin.district,
-            bin.locationName,
-            'reassign smart bin',
+    }
+
+    if (dto.binIds.length > 0) {
+      const executeTransaction = this.dataSource
+        ? (cb: (manager: EntityManager) => Promise<void>) =>
+            this.dataSource!.transaction(cb)
+        : (cb: (manager: EntityManager) => Promise<void>) =>
+            this.userRepository.manager.transaction(cb);
+
+      await executeTransaction(async (manager: EntityManager) => {
+        const bins: SmartBin[] = await manager.findBy(SmartBin, {
+          id: In(dto.binIds),
+        });
+        if (bins.length !== dto.binIds.length) {
+          const foundIds = new Set(bins.map((b) => b.id));
+          const missing = dto.binIds.filter((bid) => !foundIds.has(bid));
+          throw new BadRequestException(
+            `One or more SmartBin IDs were not found in the database: ${missing.join(', ')}`,
           );
         }
-        bin.ownerId = ownerId;
-      }
-      await this.binRepository.save(bins);
+        for (const bin of bins) {
+          if (currentUser) {
+            assertDistrictJurisdiction(
+              currentUser,
+              bin.district,
+              bin.locationName,
+              'reassign smart bin',
+            );
+          }
+          bin.ownerId = ownerId;
+        }
+        await manager.save(SmartBin, bins);
+      });
     }
 
     const updatedOwner = await this.findOwnerById(ownerId, currentUser);
@@ -530,10 +785,13 @@ export class UserService {
   }
 
   /**
-   * Delete Owner account (Super Admin only)
+   * Delete Owner account (Super Admin or Sub-Admin within district)
    * Unassigns all SmartBins linked to this owner before deletion.
    */
-  async deleteOwner(id: string): Promise<{ message: string }> {
+  async deleteOwner(
+    id: string,
+    currentUser?: RequestUserWithDistrict,
+  ): Promise<{ message: string }> {
     return this.userRepository.manager.transaction(
       async (transactionalEntityManager) => {
         const owner = await this.userRepository.findOne({
@@ -542,6 +800,18 @@ export class UserService {
 
         if (!owner) {
           throw new NotFoundException(`Owner with ID "${id}" not found`);
+        }
+
+        if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+          const inDistrict = await this.isUserInSubAdminDistrict(
+            id,
+            currentUser.district,
+          );
+          if (!inDistrict) {
+            throw new ForbiddenException(
+              `Forbidden: You do not have permission to delete owners outside your designated district (${currentUser.district})`,
+            );
+          }
         }
 
         // Check if owner has assigned bins
@@ -570,12 +840,13 @@ export class UserService {
   }
 
   /**
-   * Update user details (Super Admin only)
+   * Update user details (Super Admin or Sub-Admin within district)
    */
   async updateUser(
     id: string,
     dto: UpdateUserDto,
     currentUserId?: string,
+    currentUser?: RequestUserWithDistrict,
   ): Promise<User> {
     return this.userRepository.manager.transaction(async (manager) => {
       const user = await manager.findOne(User, {
@@ -583,6 +854,46 @@ export class UserService {
       });
       if (!user) {
         throw new NotFoundException(`User with ID "${id}" not found`);
+      }
+
+      if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+        if (
+          user.role === UserRole.SUPER_ADMIN ||
+          user.role === UserRole.SUB_ADMIN
+        ) {
+          throw new ForbiddenException(
+            'Forbidden: Sub-Administrators cannot modify administrator accounts',
+          );
+        }
+        const inDistrict = await this.isUserInSubAdminDistrict(
+          id,
+          currentUser.district,
+        );
+        if (!inDistrict) {
+          throw new ForbiddenException(
+            `Forbidden: You do not have permission to update users outside your designated district (${currentUser.district})`,
+          );
+        }
+        if (dto.district !== undefined) {
+          if (
+            dto.district === null ||
+            !isMatchingDistrict(currentUser.district, dto.district)
+          ) {
+            throw new ForbiddenException(
+              `Forbidden: You cannot change a user's district outside your designated district (${currentUser.district})`,
+            );
+          }
+        }
+        if (dto.location !== undefined) {
+          if (
+            dto.location === null ||
+            !isMatchingDistrict(currentUser.district, dto.location)
+          ) {
+            throw new ForbiddenException(
+              `Forbidden: You cannot change a user's location outside your designated district (${currentUser.district})`,
+            );
+          }
+        }
       }
 
       if (
@@ -654,11 +965,12 @@ export class UserService {
   }
 
   /**
-   * Delete user account (Super Admin only)
+   * Delete user account (Super Admin or Sub-Admin within district)
    */
   async deleteUser(
     id: string,
     currentUserId?: string,
+    currentUser?: RequestUserWithDistrict,
   ): Promise<{ message: string }> {
     return this.userRepository.manager.transaction(async (manager) => {
       const user = await manager.findOne(User, {
@@ -666,6 +978,26 @@ export class UserService {
       });
       if (!user) {
         throw new NotFoundException(`User with ID "${id}" not found`);
+      }
+
+      if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
+        if (
+          user.role === UserRole.SUPER_ADMIN ||
+          user.role === UserRole.SUB_ADMIN
+        ) {
+          throw new ForbiddenException(
+            'Forbidden: Sub-Administrators cannot delete administrator accounts',
+          );
+        }
+        const inDistrict = await this.isUserInSubAdminDistrict(
+          id,
+          currentUser.district,
+        );
+        if (!inDistrict) {
+          throw new ForbiddenException(
+            `Forbidden: You do not have permission to delete users outside your designated district (${currentUser.district})`,
+          );
+        }
       }
 
       if (currentUserId && user.id === currentUserId) {

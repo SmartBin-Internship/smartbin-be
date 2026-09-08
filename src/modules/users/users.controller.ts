@@ -20,6 +20,7 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from './entities/user.entity';
+import { RequestUserWithDistrict } from '../../common/utils/district-jurisdiction.util';
 
 /**
  * General user profile & account management operations
@@ -78,59 +79,73 @@ export class UsersController {
   }
 
   /**
-   * List all users (Super Admin only)
+   * List all users (Super Admin or Sub-Admin scoped to district)
    */
-  @ApiOperation({ summary: 'List all users (Super Admin only)' })
+  @ApiOperation({
+    summary: 'List all users (Super Admin or Sub-Admin scoped to district)',
+  })
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.SUPER_ADMIN)
-  async findAll() {
-    return this.usersService.findAll();
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  async findAll(@CurrentUser() currentUser?: RequestUserWithDistrict) {
+    return this.usersService.findAll(currentUser);
   }
 
   /**
-   * Get specific user by ID (Super Admin only)
+   * Get specific user by ID (Super Admin or Sub-Admin scoped to district)
    */
   @ApiOperation({
-    summary: 'Get specific user details by ID (Super Admin only)',
+    summary:
+      'Get specific user details by ID (Super Admin or Sub-Admin scoped to district)',
   })
   @Get(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.SUPER_ADMIN)
-  async findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.usersService.findOne(id);
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  async findOne(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
+  ) {
+    return this.usersService.findOne(id, currentUser);
   }
 
   /**
-   * Update specific user details (Super Admin only)
+   * Update specific user details (Super Admin or Sub-Admin within district)
    */
   @ApiOperation({
-    summary: 'Update specific user details (Super Admin only)',
+    summary:
+      'Update specific user details (Super Admin or Sub-Admin within district)',
   })
   @Patch(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   async updateUser(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateUserDto: UpdateUserDto,
     @CurrentUser('userId') currentUserId: string,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
   ) {
-    return this.usersService.updateUser(id, updateUserDto, currentUserId);
+    return this.usersService.updateUser(
+      id,
+      updateUserDto,
+      currentUserId,
+      currentUser,
+    );
   }
 
   /**
-   * Delete specific user (Super Admin only)
+   * Delete specific user (Super Admin or Sub-Admin within district)
    */
   @ApiOperation({
-    summary: 'Delete specific user (Super Admin only)',
+    summary: 'Delete specific user (Super Admin or Sub-Admin within district)',
   })
   @Delete(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   async deleteUser(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser('userId') currentUserId: string,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
   ) {
-    return this.usersService.deleteUser(id, currentUserId);
+    return this.usersService.deleteUser(id, currentUserId, currentUser);
   }
 }

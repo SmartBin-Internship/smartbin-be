@@ -195,8 +195,8 @@ describe('CollectorsService', () => {
         subAdmin,
       );
       expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
-        expect.stringContaining('LOWER(TRIM(user.district))'),
-        expect.any(Object),
+        "(LOWER(TRIM(user.district)) IN (:...subAdminDist) OR ((user.district IS NULL OR TRIM(user.district) = '') AND LOWER(TRIM(user.location)) IN (:...subAdminDist)))",
+        { subAdminDist: ['daun penh'] },
       );
       expect(res).toHaveLength(1);
     });

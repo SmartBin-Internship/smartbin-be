@@ -6,6 +6,7 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { DataSource } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { UserService } from './users.service';
 import { User, UserRole } from './entities/user.entity';
@@ -21,23 +22,11 @@ describe('UserService', () => {
     where: jest.fn().mockReturnThis(),
     andWhere: jest.fn().mockReturnThis(),
     orderBy: jest.fn().mockReturnThis(),
+    select: jest.fn().mockReturnThis(),
     addSelect: jest.fn().mockReturnThis(),
     setLock: jest.fn().mockReturnThis(),
     getMany: jest.fn(),
     getOne: jest.fn(),
-  };
-
-  const mockUserRepo = {
-    findOne: jest.fn(),
-    find: jest.fn(),
-    count: jest.fn(),
-    create: jest.fn(),
-    save: jest.fn(),
-    remove: jest.fn(),
-    createQueryBuilder: jest.fn().mockReturnValue(mockUserQueryBuilder),
-    manager: {
-      transaction: jest.fn(),
-    },
   };
 
   const mockBinRepo = {
@@ -46,10 +35,47 @@ describe('UserService', () => {
     save: jest.fn(),
   };
 
+  const mockUserRepo: any = {
+    findOne: jest.fn(),
+    find: jest.fn(),
+    findBy: jest
+      .fn()
+      .mockImplementation((...args: any[]) => mockBinRepo.findBy(...args)),
+    count: jest.fn(),
+    create: jest.fn(),
+    save: jest.fn().mockImplementation((...args: any[]) => {
+      if (args[0] === SmartBin) {
+        return mockBinRepo.save(args[1]);
+      }
+      return args[0];
+    }),
+    remove: jest.fn(),
+    createQueryBuilder: jest.fn().mockReturnValue(mockUserQueryBuilder),
+    manager: {
+      transaction: jest.fn(),
+    },
+  };
+
+  const mockDataSource = {
+    transaction: jest
+      .fn()
+      .mockImplementation(async (cb: any) => cb(mockUserRepo)),
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockUserRepo.findOne = jest.fn();
+    mockUserRepo.save = jest.fn().mockImplementation((...args: any[]) => {
+      if (args[0] === SmartBin) {
+        return mockBinRepo.save(args[1]);
+      }
+      return Promise.resolve(args[0]);
+    });
     mockUserRepo.createQueryBuilder.mockReturnValue(mockUserQueryBuilder);
     mockUserRepo.manager.transaction.mockImplementation(async (cb: any) => {
+      return cb(mockUserRepo);
+    });
+    mockDataSource.transaction.mockImplementation(async (cb: any) => {
       return cb(mockUserRepo);
     });
 
@@ -63,6 +89,10 @@ describe('UserService', () => {
         {
           provide: getRepositoryToken(SmartBin),
           useValue: mockBinRepo,
+        },
+        {
+          provide: DataSource,
+          useValue: mockDataSource,
         },
       ],
     }).compile();
@@ -150,11 +180,175 @@ describe('UserService', () => {
     });
   });
 
+  describe('isUserInSubAdminDistrict', () => {
+    it('should return false if subAdminDistrict is null or empty', async () => {
+      expect(await service.isUserInSubAdminDistrict('u1', null)).toBe(false);
+      expect(await service.isUserInSubAdminDistrict('u1', '')).toBe(false);
+    });
+
+    it('should return false if user does not exist', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+      expect(await service.isUserInSubAdminDistrict('none', 'Daun Penh')).toBe(
+        false,
+      );
+    });
+
+    it('should return false if user is SUPER_ADMIN or SUB_ADMIN', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'admin1',
+        role: UserRole.SUPER_ADMIN,
+        district: 'Daun Penh',
+      });
+      expect(
+        await service.isUserInSubAdminDistrict('admin1', 'Daun Penh'),
+      ).toBe(false);
+
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'sub1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      });
+      expect(await service.isUserInSubAdminDistrict('sub1', 'Daun Penh')).toBe(
+        false,
+      );
+    });
+
+    it('should return true if owner has explicit district matching Sub-Admin district', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: 'Daun Penh',
+      });
+      expect(await service.isUserInSubAdminDistrict('o1', 'Daun Penh')).toBe(
+        true,
+      );
+    });
+
+    it('should return false if owner has explicitly different district, even with an in-district SmartBin', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: 'Chamkar Mon',
+        smartBins: [
+          {
+            id: 'b1',
+            district: 'Daun Penh',
+            deletedAt: null,
+          },
+        ],
+      });
+      const res = await service.isUserInSubAdminDistrict('o1', 'Daun Penh');
+      expect(res).toBe(false);
+    });
+
+    it('should return true if owner has no district but location matches Sub-Admin district', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: null,
+        location: 'Daun Penh',
+      });
+      expect(await service.isUserInSubAdminDistrict('o1', 'Daun Penh')).toBe(
+        true,
+      );
+    });
+
+    it('should return false if owner location contains Sub-Admin district as a substring', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: null,
+        location: 'Stueng Mean Chey',
+      });
+      expect(await service.isUserInSubAdminDistrict('o1', 'Mean Chey')).toBe(
+        false,
+      );
+    });
+
+    it('should return true if owner has no district and no location, but owns an in-district SmartBin', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: null,
+        location: null,
+        smartBins: [
+          {
+            id: 'b1',
+            district: 'Daun Penh',
+            deletedAt: null,
+          },
+        ],
+      });
+      expect(await service.isUserInSubAdminDistrict('o1', 'Daun Penh')).toBe(
+        true,
+      );
+    });
+
+    it('should return false if owner has no district and in-district SmartBin is soft-deleted', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: null,
+        location: null,
+        smartBins: [
+          {
+            id: 'b1',
+            district: 'Daun Penh',
+            deletedAt: new Date(),
+          },
+        ],
+      });
+      expect(await service.isUserInSubAdminDistrict('o1', 'Daun Penh')).toBe(
+        false,
+      );
+    });
+  });
+
   describe('findAll', () => {
-    it('should return list of users', async () => {
+    it('should return list of users for Super Admin', async () => {
       mockUserRepo.find.mockResolvedValue([{ id: '1' }]);
       const result = await service.findAll();
       expect(result).toEqual([{ id: '1' }]);
+    });
+
+    it('should filter users by district and exclude admin roles for Sub-Admin', async () => {
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      mockUserQueryBuilder.getMany.mockResolvedValue([
+        { id: 'u1', district: 'Daun Penh' },
+      ]);
+
+      const result = await service.findAll(subAdmin);
+
+      expect(mockUserQueryBuilder.where).toHaveBeenCalledWith(
+        'user.role NOT IN (:...excludedRoles)',
+        {
+          excludedRoles: [UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN],
+        },
+      );
+      expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
+        "(LOWER(TRIM(user.district)) IN (:...variants) OR ((user.district IS NULL OR TRIM(user.district) = '') AND (LOWER(TRIM(user.location)) IN (:...variants) OR EXISTS (SELECT 1 FROM smart_bins sb WHERE sb.owner_id = user.id AND sb.deleted_at IS NULL AND LOWER(TRIM(sb.district)) IN (:...variants)))))",
+        expect.objectContaining({
+          variants: ['daun penh'],
+        }),
+      );
+      expect(result).toEqual([{ id: 'u1', district: 'Daun Penh' }]);
+    });
+
+    it('should return empty array if Sub-Admin has no assigned district', async () => {
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@smartbin.io',
+        role: UserRole.SUB_ADMIN,
+        district: null,
+      };
+
+      const result = await service.findAll(subAdmin);
+      expect(result).toEqual([]);
     });
   });
 
@@ -419,6 +613,10 @@ describe('UserService', () => {
         'bin.deletedAt IS NULL AND LOWER(TRIM(bin.district)) IN (:...subAdminBinDist)',
         { subAdminBinDist: ['daun penh'] },
       );
+      expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
+        "(LOWER(TRIM(user.district)) IN (:...subAdminDist) OR ((user.district IS NULL OR TRIM(user.district) = '') AND (LOWER(TRIM(user.location)) IN (:...subAdminDist) OR EXISTS (SELECT 1 FROM smart_bins sb WHERE sb.owner_id = user.id AND sb.deleted_at IS NULL AND LOWER(TRIM(sb.district)) IN (:...subAdminDist)))))",
+        { subAdminDist: ['daun penh'] },
+      );
     });
 
     it('should join with 1 = 0 if Sub-Admin has no assigned district in findAllOwners', async () => {
@@ -439,6 +637,12 @@ describe('UserService', () => {
   });
 
   describe('findOwnerById', () => {
+    beforeEach(() => {
+      mockUserRepo.findOne.mockImplementation(async () =>
+        mockUserQueryBuilder.getOne(),
+      );
+    });
+
     it('should return single owner details', async () => {
       const owner = {
         id: 'o1',
@@ -520,6 +724,53 @@ describe('UserService', () => {
       );
     });
 
+    it('should throw ForbiddenException if Sub-Admin attempts to view owner whose location is a substring match for district', async () => {
+      const owner = {
+        id: 'o1',
+        name: 'Owner 1',
+        email: 'o1@test.com',
+        role: UserRole.OWNER,
+        isActive: true,
+        district: null,
+        location: 'Stueng Mean Chey',
+        smartBins: [],
+      };
+      mockUserQueryBuilder.getOne.mockResolvedValue(owner);
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Mean Chey',
+      };
+
+      await expect(service.findOwnerById('o1', subAdmin)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to view owner whose bins are only in another district (auth leak prevention)', async () => {
+      const owner = {
+        id: 'o1',
+        name: 'Owner 1',
+        email: 'o1@test.com',
+        role: UserRole.OWNER,
+        district: null,
+        location: null,
+        smartBins: [{ id: 'b1', district: 'Chamkar Mon' }],
+      };
+      mockUserQueryBuilder.getOne.mockResolvedValue(owner);
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+
+      await expect(service.findOwnerById('o1', subAdmin)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
     it('should throw NotFoundException if owner not found', async () => {
       mockUserQueryBuilder.getOne.mockResolvedValue(null);
       await expect(service.findOwnerById('none')).rejects.toThrow(
@@ -562,6 +813,28 @@ describe('UserService', () => {
         service.updateOwner('o1', { email: 'new@test.com' }),
       ).rejects.toThrow(ConflictException);
     });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to update owner in different district with in-district bin', async () => {
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      const owner = {
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: 'Chamkar Mon',
+        smartBins: [{ id: 'b1', district: 'Daun Penh', deletedAt: null }],
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce(owner)
+        .mockResolvedValueOnce(owner);
+
+      await expect(
+        service.updateOwner('o1', { name: 'New Name' }, subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
   });
 
   describe('toggleOwnerStatus', () => {
@@ -574,6 +847,28 @@ describe('UserService', () => {
 
       const res = await service.toggleOwnerStatus('o1', { isActive: false });
       expect(res).toBeDefined();
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to toggle status of owner in different district with in-district bin', async () => {
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      const owner = {
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: 'Chamkar Mon',
+        smartBins: [{ id: 'b1', district: 'Daun Penh', deletedAt: null }],
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce(owner)
+        .mockResolvedValueOnce(owner);
+
+      await expect(
+        service.toggleOwnerStatus('o1', { isActive: false }, subAdmin),
+      ).rejects.toThrow(ForbiddenException);
     });
 
     it('should throw NotFoundException if owner not found', async () => {
@@ -640,14 +935,19 @@ describe('UserService', () => {
     });
 
     it('should allow Sub-Admin to assign bins within their designated district', async () => {
-      const owner = { id: 'o1', name: 'Owner', role: UserRole.OWNER };
+      const owner = {
+        id: 'o1',
+        name: 'Owner',
+        role: UserRole.OWNER,
+        district: 'Daun Penh',
+      };
       const subAdmin = {
         userId: 'sub1',
         email: 'sub@test.com',
         role: UserRole.SUB_ADMIN,
         district: 'Daun Penh',
       };
-      mockUserRepo.findOne.mockResolvedValueOnce(owner);
+      mockUserRepo.findOne.mockResolvedValue(owner);
       mockBinRepo.findBy.mockResolvedValueOnce([
         { id: 'b1', district: 'Daun Penh', locationName: 'Central Market' },
       ]);
@@ -666,15 +966,40 @@ describe('UserService', () => {
       expect(mockBinRepo.save).toHaveBeenCalled();
     });
 
-    it('should throw ForbiddenException if Sub-Admin attempts to assign bin outside their designated district', async () => {
-      const owner = { id: 'o1', name: 'Owner', role: UserRole.OWNER };
+    it('should throw ForbiddenException if Sub-Admin attempts to assign bins to owner outside their designated district', async () => {
+      const owner = {
+        id: 'o1',
+        name: 'Owner',
+        role: UserRole.OWNER,
+        district: 'Chamkar Mon',
+      };
       const subAdmin = {
         userId: 'sub1',
         email: 'sub@test.com',
         role: UserRole.SUB_ADMIN,
         district: 'Daun Penh',
       };
-      mockUserRepo.findOne.mockResolvedValueOnce(owner);
+      mockUserRepo.findOne.mockResolvedValue(owner);
+
+      await expect(
+        service.assignBinsToOwner('o1', { binIds: ['b1'] }, subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to assign bin outside their designated district', async () => {
+      const owner = {
+        id: 'o1',
+        name: 'Owner',
+        role: UserRole.OWNER,
+        district: 'Daun Penh',
+      };
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      mockUserRepo.findOne.mockResolvedValue(owner);
       mockBinRepo.findBy.mockResolvedValueOnce([
         { id: 'b1', district: 'Chamkar Mon', locationName: 'Boeung Keng Kang' },
       ]);
@@ -685,14 +1010,19 @@ describe('UserService', () => {
     });
 
     it('should throw ForbiddenException if Sub-Admin attempts to assign bin with substring matching district', async () => {
-      const owner = { id: 'o1', name: 'Owner', role: UserRole.OWNER };
+      const owner = {
+        id: 'o1',
+        name: 'Owner',
+        role: UserRole.OWNER,
+        district: 'Mean Chey',
+      };
       const subAdmin = {
         userId: 'sub1',
         email: 'sub@test.com',
         role: UserRole.SUB_ADMIN,
         district: 'Mean Chey',
       };
-      mockUserRepo.findOne.mockResolvedValueOnce(owner);
+      mockUserRepo.findOne.mockResolvedValue(owner);
       mockBinRepo.findBy.mockResolvedValueOnce([
         {
           id: 'b1',
@@ -781,6 +1111,31 @@ describe('UserService', () => {
 
       await expect(service.deleteOwner('o1')).rejects.toThrow(
         BadRequestException,
+      );
+    });
+
+    it('should throw ForbiddenException if Sub-Admin attempts to delete owner in different district with in-district bin', async () => {
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      const owner = {
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: 'Chamkar Mon',
+        smartBins: [{ id: 'b1', district: 'Daun Penh', deletedAt: null }],
+      };
+      mockUserRepo.manager.transaction.mockImplementation(async (cb: any) => {
+        mockUserRepo.findOne
+          .mockResolvedValueOnce(owner)
+          .mockResolvedValueOnce(owner);
+        return cb({ count: jest.fn().mockResolvedValue(0) });
+      });
+
+      await expect(service.deleteOwner('o1', subAdmin)).rejects.toThrow(
+        ForbiddenException,
       );
     });
   });

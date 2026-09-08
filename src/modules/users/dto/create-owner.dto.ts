@@ -68,4 +68,14 @@ export class CreateOwnerDto {
   @IsString()
   @MaxLength(255, { message: 'Location cannot exceed 255 characters' })
   location?: string;
+
+  /** Assigned municipal district jurisdiction @example Daun Penh */
+  @ApiPropertyOptional({
+    description: 'Assigned municipal district jurisdiction',
+    example: 'Daun Penh',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100, { message: 'District cannot exceed 100 characters' })
+  district?: string;
 }

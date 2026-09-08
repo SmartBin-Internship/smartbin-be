@@ -40,15 +40,19 @@ export class OwnersController {
   constructor(private readonly usersService: UserService) {}
 
   /**
-   * Register new owner account (Super Admin only)
+   * Register new owner account (Super Admin or Sub-Admin in district)
    */
   @ApiOperation({
-    summary: '1. Register a new Owner account (Super Admin only)',
+    summary:
+      '1. Register a new Owner account (Super Admin or Sub-Admin in district)',
   })
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @Post()
-  async createOwner(@Body() createOwnerDto: CreateOwnerDto) {
-    return this.usersService.createOwner(createOwnerDto);
+  async createOwner(
+    @Body() createOwnerDto: CreateOwnerDto,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
+  ) {
+    return this.usersService.createOwner(createOwnerDto, currentUser);
   }
 
   /**
@@ -98,31 +102,41 @@ export class OwnersController {
   }
 
   /**
-   * Update Owner details (Super Admin only)
+   * Update Owner details (Super Admin or Sub-Admin within district)
    */
-  @ApiOperation({ summary: '4. Update Owner details (Super Admin only)' })
-  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary:
+      '4. Update Owner details (Super Admin or Sub-Admin within district)',
+  })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @Patch(':id')
   async updateOwner(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateOwnerDto: UpdateOwnerDto,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
   ) {
-    return this.usersService.updateOwner(id, updateOwnerDto);
+    return this.usersService.updateOwner(id, updateOwnerDto, currentUser);
   }
 
   /**
-   * Activate or deactivate Owner account (Super Admin only)
+   * Activate or deactivate Owner account (Super Admin or Sub-Admin within district)
    */
   @ApiOperation({
-    summary: '5. Activate or deactivate Owner account (Super Admin only)',
+    summary:
+      '5. Activate or deactivate Owner account (Super Admin or Sub-Admin within district)',
   })
-  @Roles(UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @Patch(':id/status')
   async toggleOwnerStatus(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() toggleOwnerStatusDto: ToggleOwnerStatusDto,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
   ) {
-    return this.usersService.toggleOwnerStatus(id, toggleOwnerStatusDto);
+    return this.usersService.toggleOwnerStatus(
+      id,
+      toggleOwnerStatusDto,
+      currentUser,
+    );
   }
 
   /**
@@ -156,12 +170,18 @@ export class OwnersController {
   }
 
   /**
-   * Delete Owner account (Super Admin only)
+   * Delete Owner account (Super Admin or Sub-Admin within district)
    */
-  @ApiOperation({ summary: '8. Delete Owner account (Super Admin only)' })
-  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary:
+      '8. Delete Owner account (Super Admin or Sub-Admin within district)',
+  })
+  @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
   @Delete(':id')
-  async deleteOwner(@Param('id', ParseUUIDPipe) id: string) {
-    return this.usersService.deleteOwner(id);
+  async deleteOwner(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() currentUser?: RequestUserWithDistrict,
+  ) {
+    return this.usersService.deleteOwner(id, currentUser);
   }
 }

@@ -124,7 +124,12 @@ export class BinsService {
 
   async create(dto: CreateBinDto, user?: RequestUser): Promise<SmartBin> {
     if (user?.role === UserRole.SUB_ADMIN) {
-      if (!dto.district && user.district) {
+      if (dto.district === null) {
+        throw new ForbiddenException(
+          'Forbidden: Sub-Administrators cannot set district to null',
+        );
+      }
+      if (dto.district === undefined && user.district) {
         dto.district = user.district;
       }
       assertDistrictJurisdiction(
@@ -365,14 +370,15 @@ export class BinsService {
         bin.locationName,
         'update smart bin',
       );
-      if (
-        user.role === UserRole.SUB_ADMIN &&
-        dto.district &&
-        !isMatchingDistrict(user.district, dto.district, dto.locationName)
-      ) {
-        throw new ForbiddenException(
-          `Forbidden: You cannot transfer smart bin to a district outside your designated jurisdiction (${user.district})`,
-        );
+      if (user.role === UserRole.SUB_ADMIN && dto.district !== undefined) {
+        if (
+          dto.district === null ||
+          !isMatchingDistrict(user.district, dto.district, dto.locationName)
+        ) {
+          throw new ForbiddenException(
+            `Forbidden: You cannot transfer smart bin to a district outside your designated jurisdiction (${user.district})`,
+          );
+        }
       }
     }
 
