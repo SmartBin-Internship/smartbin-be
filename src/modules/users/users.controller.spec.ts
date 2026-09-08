@@ -79,32 +79,61 @@ describe('UsersController', () => {
     expect(res).toEqual({ message: 'ok' });
   });
 
-  it('findAll() should call service.findAll', async () => {
+  it('findAll() should call service.findAll with currentUser', async () => {
     userService.findAll.mockResolvedValue([{ id: '1' }] as any);
-    const res = await controller.findAll();
-    expect(userService.findAll).toHaveBeenCalled();
+    const mockUser = {
+      userId: 'u1',
+      email: 'admin@smartbin.com',
+      role: UserRole.SUPER_ADMIN,
+    };
+    const res = await controller.findAll(mockUser);
+    expect(userService.findAll).toHaveBeenCalledWith(mockUser);
     expect(res).toEqual([{ id: '1' }]);
   });
 
-  it('findOne() should call service.findOne', async () => {
+  it('findOne() should call service.findOne with currentUser', async () => {
     userService.findOne.mockResolvedValue({ id: 'u1' } as any);
-    const res = await controller.findOne('u1');
-    expect(userService.findOne).toHaveBeenCalledWith('u1');
+    const mockUser = {
+      userId: 'u1',
+      email: 'admin@smartbin.com',
+      role: UserRole.SUPER_ADMIN,
+    };
+    const res = await controller.findOne('u1', mockUser);
+    expect(userService.findOne).toHaveBeenCalledWith('u1', mockUser);
     expect(res).toEqual({ id: 'u1' });
   });
 
-  it('updateUser() should call service.updateUser', async () => {
+  it('updateUser() should call service.updateUser with currentUser', async () => {
     const dto = { name: 'Admin Updated', district: 'Sen Sok' };
+    const mockUser = {
+      userId: 'admin-id',
+      email: 'admin@smartbin.com',
+      role: UserRole.SUPER_ADMIN,
+    };
     userService.updateUser.mockResolvedValue({ id: 'u1', ...dto } as any);
-    const res = await controller.updateUser('u1', dto, 'admin-id');
-    expect(userService.updateUser).toHaveBeenCalledWith('u1', dto, 'admin-id');
+    const res = await controller.updateUser('u1', dto, 'admin-id', mockUser);
+    expect(userService.updateUser).toHaveBeenCalledWith(
+      'u1',
+      dto,
+      'admin-id',
+      mockUser,
+    );
     expect(res).toHaveProperty('district', 'Sen Sok');
   });
 
-  it('deleteUser() should call service.deleteUser', async () => {
+  it('deleteUser() should call service.deleteUser with currentUser', async () => {
     userService.deleteUser.mockResolvedValue({ message: 'deleted' });
-    const res = await controller.deleteUser('u1', 'admin-id');
-    expect(userService.deleteUser).toHaveBeenCalledWith('u1', 'admin-id');
+    const mockUser = {
+      userId: 'admin-id',
+      email: 'admin@smartbin.com',
+      role: UserRole.SUPER_ADMIN,
+    };
+    const res = await controller.deleteUser('u1', 'admin-id', mockUser);
+    expect(userService.deleteUser).toHaveBeenCalledWith(
+      'u1',
+      'admin-id',
+      mockUser,
+    );
     expect(res).toEqual({ message: 'deleted' });
   });
 });

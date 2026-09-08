@@ -40,11 +40,17 @@ describe('OwnersController', () => {
     expect(controller).toBeDefined();
   });
 
-  it('createOwner() should delegate to userService', async () => {
+  it('createOwner() should delegate to userService with currentUser', async () => {
     const dto = { name: 'O', email: 'o@test.com', password: '123' };
+    const mockUser = {
+      userId: 'sub1',
+      email: 'sub@test.com',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
     userService.createOwner.mockResolvedValue({ id: '1', ...dto } as any);
-    const res = await controller.createOwner(dto);
-    expect(userService.createOwner).toHaveBeenCalledWith(dto);
+    const res = await controller.createOwner(dto, mockUser);
+    expect(userService.createOwner).toHaveBeenCalledWith(dto, mockUser);
     expect(res).toHaveProperty('id', '1');
   });
 
@@ -84,22 +90,38 @@ describe('OwnersController', () => {
     expect(res).toEqual({ id: '1' });
   });
 
-  it('updateOwner() should delegate to userService', async () => {
+  it('updateOwner() should delegate to userService with currentUser', async () => {
     const dto = { name: 'New' };
+    const mockUser = {
+      userId: 'sub1',
+      email: 'sub@test.com',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
     userService.updateOwner.mockResolvedValue({ id: '1' } as any);
-    const res = await controller.updateOwner('1', dto);
-    expect(userService.updateOwner).toHaveBeenCalledWith('1', dto);
+    const res = await controller.updateOwner('1', dto, mockUser);
+    expect(userService.updateOwner).toHaveBeenCalledWith('1', dto, mockUser);
     expect(res).toEqual({ id: '1' });
   });
 
-  it('toggleOwnerStatus() should delegate to userService', async () => {
+  it('toggleOwnerStatus() should delegate to userService with currentUser', async () => {
     const dto = { isActive: false };
+    const mockUser = {
+      userId: 'sub1',
+      email: 'sub@test.com',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
     userService.toggleOwnerStatus.mockResolvedValue({
       id: '1',
       isActive: false,
     } as any);
-    const res = await controller.toggleOwnerStatus('1', dto);
-    expect(userService.toggleOwnerStatus).toHaveBeenCalledWith('1', dto);
+    const res = await controller.toggleOwnerStatus('1', dto, mockUser);
+    expect(userService.toggleOwnerStatus).toHaveBeenCalledWith(
+      '1',
+      dto,
+      mockUser,
+    );
     expect(res).toEqual({ id: '1', isActive: false });
   });
 
@@ -129,10 +151,16 @@ describe('OwnersController', () => {
     expect(res.assignedCount).toBe(1);
   });
 
-  it('deleteOwner() should delegate to userService', async () => {
+  it('deleteOwner() should delegate to userService with currentUser', async () => {
+    const mockUser = {
+      userId: 'sub1',
+      email: 'sub@test.com',
+      role: UserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
     userService.deleteOwner.mockResolvedValue({ message: 'deleted' });
-    const res = await controller.deleteOwner('1');
-    expect(userService.deleteOwner).toHaveBeenCalledWith('1');
+    const res = await controller.deleteOwner('1', mockUser);
+    expect(userService.deleteOwner).toHaveBeenCalledWith('1', mockUser);
     expect(res).toEqual({ message: 'deleted' });
   });
 });
