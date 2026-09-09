@@ -846,6 +846,605 @@ describe('AuditLogInterceptor', () => {
     });
   });
 
+  // ---------------------------------------------------------------------------
+  // Additional coverage: single-target DB district resolution, permission gates,
+  // error-path multi-target logging, no-dataSource fallbacks and catch blocks.
+  // ---------------------------------------------------------------------------
+
+  const makeContext = (mockRequest: any): ExecutionContext =>
+    ({
+      getHandler: jest.fn(),
+      switchToHttp: () =>
+        ({
+          getRequest: () => mockRequest,
+        }) as any,
+    }) as any;
+
+  const run = (
+    intc: AuditLogInterceptor,
+    ctx: ExecutionContext,
+    handler: CallHandler,
+  ) =>
+    new Promise<{ value?: unknown; error?: unknown }>((resolve) => {
+      intc.intercept(ctx, handler).subscribe({
+        next: (value) => resolve({ value }),
+        error: (error) => resolve({ error }),
+      });
+    });
+
+  const baseRequest = (overrides: Record<string, unknown> = {}) => ({
+    user: { userId: 'admin-1', role: UserRole.SUPER_ADMIN },
+    headers: {},
+    method: 'PATCH',
+    originalUrl: '/x',
+    params: {},
+    query: {},
+    body: {},
+    ...overrides,
+  });
+
+  it('resolves district via DB lookup for BINS when response/body carry none', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockResolvedValue([{ district: 'Daun Penh' }]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.UPDATE,
+      details: 'Updated bin',
+    });
+
+    const ctx = makeContext(baseRequest({ params: { id: 'bin-1' } }));
+    await run(intc, ctx, { handle: () => of({}) });
+
+    expect(mockDataSource.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM smart_bins'),
+      ['bin-1'],
+    );
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ resourceId: 'bin-1', district: 'Daun Penh' }),
+    );
+  });
+
+  it('resolves district via DB lookup for GATEWAYS', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockResolvedValue([{ district: 'Sen Sok' }]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.GATEWAYS,
+      action: ActivityAction.UPDATE,
+    });
+
+    await run(intc, makeContext(baseRequest({ params: { id: 'gw-1' } })), {
+      handle: () => of({}),
+    });
+
+    expect(mockDataSource.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM gateways'),
+      ['gw-1'],
+    );
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ resourceId: 'gw-1', district: 'Sen Sok' }),
+    );
+  });
+
+  it('resolves district via DB join for ALERTS single-target', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockResolvedValue([{ district: 'Chamkar Mon' }]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.RESOLVE,
+    });
+
+    await run(intc, makeContext(baseRequest({ params: { id: 'alert-1' } })), {
+      handle: () => of({ id: 'alert-1' }),
+    });
+
+    expect(mockDataSource.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM alerts a LEFT JOIN smart_bins'),
+      ['alert-1'],
+    );
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ district: 'Chamkar Mon' }),
+    );
+  });
+
+  it('swallows DB errors during single-target district lookup and logs with null district', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockRejectedValue(new Error('connection reset')),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.UPDATE,
+    });
+
+    await run(intc, makeContext(baseRequest({ params: { id: 'bin-1' } })), {
+      handle: () => of({}),
+    });
+
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ resourceId: 'bin-1', district: null }),
+    );
+  });
+
+  it('does not log when a sub-admin acts on a resource outside their district', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockResolvedValue([{ district: 'Chamkar Mon' }]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.UPDATE,
+    });
+
+    const req = baseRequest({
+      user: {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      },
+      params: { id: 'bin-1' },
+    });
+    await run(intc, makeContext(req), { handle: () => of({}) });
+
+    expect(mockLogsService.log).not.toHaveBeenCalled();
+  });
+
+  it('redacts sensitive body fields and derives district from the request body', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.CREATE,
+    });
+
+    const req = baseRequest({
+      method: 'POST',
+      body: {
+        name: 'Bin-1',
+        district: 'Daun Penh',
+        password: 'super-secret',
+        nested: { apiKey: 'abc123' },
+      },
+    });
+    await run(interceptor, makeContext(req), { handle: () => of({}) });
+
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        district: 'Daun Penh',
+        metadata: expect.objectContaining({
+          body: expect.objectContaining({
+            password: '***REDACTED***',
+            nested: { apiKey: '***REDACTED***' },
+          }),
+        }),
+      }),
+    );
+  });
+
+  it('derives district from response.gateway.district', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.GATEWAYS,
+      action: ActivityAction.UPDATE,
+    });
+
+    await run(interceptor, makeContext(baseRequest()), {
+      handle: () => of({ gateway: { district: 'Sen Sok' } }),
+    });
+
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ district: 'Sen Sok' }),
+    );
+  });
+
+  it('uses auditOptions.extractDistrict / extractResourceId when provided', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.UPDATE,
+      extractResourceId: () => 'custom-id',
+      extractDistrict: () => 'Custom District',
+    });
+
+    await run(interceptor, makeContext(baseRequest()), {
+      handle: () => of({}),
+    });
+
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resourceId: 'custom-id',
+        district: 'Custom District',
+      }),
+    );
+  });
+
+  it('batch-ack falls back to slicing ids by count when no dataSource is injected', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BATCH_ACK,
+    });
+
+    const req = baseRequest({
+      method: 'POST',
+      body: { ids: ['a1', 'a2', 'a3'] },
+    });
+    await run(interceptor, makeContext(req), {
+      handle: () => of({ count: 2 }),
+    });
+
+    expect(mockLogsService.log).toHaveBeenCalledTimes(2);
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ resourceId: 'a1' }),
+    );
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ resourceId: 'a2' }),
+    );
+  });
+
+  it('batch-ack with count 0 and no dataSource emits nothing', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BATCH_ACK,
+    });
+
+    await run(
+      interceptor,
+      makeContext(baseRequest({ method: 'POST', body: { ids: ['a1'] } })),
+      { handle: () => of({ count: 0 }) },
+    );
+
+    expect(mockLogsService.log).not.toHaveBeenCalled();
+  });
+
+  it('bulk-resolve (alertIds) falls back to slicing by resolvedCount without dataSource', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BULK_RESOLVE,
+    });
+
+    await run(
+      interceptor,
+      makeContext(baseRequest({ body: { alertIds: ['r1', 'r2', 'r3'] } })),
+      { handle: () => of({ resolvedCount: 2 }) },
+    );
+
+    expect(mockLogsService.log).toHaveBeenCalledTimes(2);
+  });
+
+  it('bulk-resolve (alertIds) with resolvedCount 0 emits nothing', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BULK_RESOLVE,
+    });
+
+    await run(
+      interceptor,
+      makeContext(baseRequest({ body: { alertIds: ['r1'] } })),
+      { handle: () => of({ resolvedCount: 0 }) },
+    );
+
+    expect(mockLogsService.log).not.toHaveBeenCalled();
+  });
+
+  it('bulk-resolve (alertIds) applies sub-admin district variant restriction in SQL', async () => {
+    let capturedSql = '';
+    const mockDataSource = {
+      query: jest.fn().mockImplementation((sql: string) => {
+        capturedSql = sql;
+        return Promise.resolve([
+          { id: 'r1', district: 'Daun Penh', bin_id: 'b1' },
+        ]);
+      }),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BULK_RESOLVE,
+    });
+
+    const req = baseRequest({
+      user: {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      },
+      body: { alertIds: ['r1', 'r2'] },
+    });
+    await run(intc, makeContext(req), {
+      handle: () => of({ resolvedCount: 1 }),
+    });
+
+    expect(capturedSql).toContain('LOWER(TRIM(b.district))');
+    expect(mockLogsService.log).toHaveBeenCalledTimes(1);
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ resourceId: 'r1', district: 'Daun Penh' }),
+    );
+  });
+
+  it('bulk-resolve (alertIds) DB path filters out foreign-owner and maintenance rows for OWNER', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockResolvedValue([
+        {
+          id: 'r1',
+          district: 'Daun Penh',
+          bin_id: 'b1',
+          owner_id: 'owner-1',
+          type: AlertType.BIN_FULL,
+        },
+        {
+          id: 'r2',
+          district: 'Daun Penh',
+          bin_id: 'b2',
+          owner_id: 'someone-else',
+          type: AlertType.BIN_FULL,
+        },
+        {
+          id: 'r3',
+          district: 'Daun Penh',
+          bin_id: 'b3',
+          owner_id: 'owner-1',
+          type: AlertType.MAINTENANCE_REQUESTED,
+        },
+      ]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BULK_RESOLVE,
+    });
+
+    const req = baseRequest({
+      user: { userId: 'owner-1', role: UserRole.OWNER },
+      body: { alertIds: ['r1', 'r2', 'r3'] },
+    });
+    await run(intc, makeContext(req), {
+      handle: () => of({ resolvedCount: 3 }),
+    });
+
+    expect(mockLogsService.log).toHaveBeenCalledTimes(1);
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({ resourceId: 'r1' }),
+    );
+  });
+
+  it('Case C: bulk resolve by binId with resolvedCount 0 emits nothing', async () => {
+    const mockDataSource = { query: jest.fn() };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BULK_RESOLVE,
+    });
+
+    await run(intc, makeContext(baseRequest({ body: { binId: 'bin-1' } })), {
+      handle: () => of({ resolvedCount: 0 }),
+    });
+
+    expect(mockLogsService.log).not.toHaveBeenCalled();
+  });
+
+  it('Case C: bulk resolve by binId rejects a foreign district for a sub-admin', async () => {
+    const mockDataSource = {
+      query: jest
+        .fn()
+        .mockResolvedValue([{ district: 'Chamkar Mon', owner_id: null }]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BULK_RESOLVE,
+    });
+
+    const req = baseRequest({
+      user: {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      },
+      body: { binId: 'bin-1' },
+    });
+    await run(intc, makeContext(req), {
+      handle: () => of({ resolvedCount: 3 }),
+    });
+
+    expect(mockLogsService.log).not.toHaveBeenCalled();
+  });
+
+  it('Case C: bulk resolve by binId logs a single record for a super-admin', async () => {
+    const mockDataSource = {
+      query: jest
+        .fn()
+        .mockResolvedValue([{ district: 'Daun Penh', owner_id: 'owner-9' }]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BULK_RESOLVE,
+    });
+
+    await run(intc, makeContext(baseRequest({ body: { binId: 'bin-1' } })), {
+      handle: () => of({ resolvedCount: 3 }),
+    });
+
+    expect(mockLogsService.log).toHaveBeenCalledTimes(1);
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resourceId: 'bin-1',
+        district: 'Daun Penh',
+        status: ActivityStatus.SUCCESS,
+      }),
+    );
+  });
+
+  it('error path: emits per-target FAILED logs for a batch operation', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockResolvedValue([
+        { id: 'a1', district: 'Daun Penh', bin_id: 'b1' },
+        { id: 'a2', district: 'Chamkar Mon', bin_id: 'b2' },
+      ]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.ALERTS,
+      action: ActivityAction.BATCH_ACK,
+    });
+
+    const req = baseRequest({
+      method: 'POST',
+      body: { ids: ['a1', 'a2'] },
+    });
+    const result = await run(intc, makeContext(req), {
+      handle: () => throwError(() => new Error('batch failed')),
+    });
+
+    expect((result.error as Error).message).toBe('batch failed');
+    expect(mockLogsService.log).toHaveBeenCalledTimes(2);
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resourceId: 'a1',
+        status: ActivityStatus.FAILED,
+        errorMessage: 'batch failed',
+      }),
+    );
+  });
+
+  it('error path: skips FAILED single-target log when sub-admin is out of district', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockResolvedValue([{ district: 'Chamkar Mon' }]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.DELETE,
+    });
+
+    const req = baseRequest({
+      method: 'DELETE',
+      user: {
+        userId: 'sub-1',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      },
+      params: { id: 'bin-1' },
+    });
+    const result = await run(intc, makeContext(req), {
+      handle: () => throwError(() => new Error('nope')),
+    });
+
+    expect((result.error as Error).message).toBe('nope');
+    expect(mockLogsService.log).not.toHaveBeenCalled();
+  });
+
+  it('error path: logs FAILED with DB-resolved district for a super-admin', async () => {
+    const mockDataSource = {
+      query: jest.fn().mockResolvedValue([{ district: 'Daun Penh' }]),
+    };
+    const intc = new AuditLogInterceptor(
+      reflector,
+      activityLogsService,
+      mockDataSource as any,
+    );
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.DELETE,
+    });
+
+    const req = baseRequest({ method: 'DELETE', params: { id: 'bin-1' } });
+    const result = await run(intc, makeContext(req), {
+      handle: () => throwError(() => new Error('boom')),
+    });
+
+    expect((result.error as Error).message).toBe('boom');
+    expect(mockLogsService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resourceId: 'bin-1',
+        district: 'Daun Penh',
+        status: ActivityStatus.FAILED,
+      }),
+    );
+  });
+
+  it('success path: a throwing activityLogsService is caught and the response still emits', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.UPDATE,
+    });
+    mockLogsService.log.mockRejectedValueOnce(new Error('logs table down'));
+
+    const result = await run(
+      interceptor,
+      makeContext(baseRequest({ params: { id: 'bin-1' } })),
+      { handle: () => of({ id: 'bin-1', ok: true }) },
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.value).toEqual({ id: 'bin-1', ok: true });
+  });
+
+  it('error path: a throwing activityLogsService is caught and the original error propagates', async () => {
+    mockReflector.get.mockReturnValue({
+      resource: ActivityResource.BINS,
+      action: ActivityAction.DELETE,
+    });
+    mockLogsService.log.mockRejectedValueOnce(new Error('logs table down'));
+
+    const result = await run(
+      interceptor,
+      makeContext(baseRequest({ method: 'DELETE', params: { id: 'bin-1' } })),
+      { handle: () => throwError(() => new Error('original failure')) },
+    );
+
+    expect((result.error as Error).message).toBe('original failure');
+  });
+
   it('Case C: Bulk resolve by binId should reject foreign bin for Owner role', async () => {
     const mockDataSource = {
       query: jest

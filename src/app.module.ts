@@ -26,6 +26,8 @@ import { CmsFaq } from './modules/cms/entities/cms-faq.entity';
 import { CmsProduct } from './modules/cms/entities/cms-product.entity';
 import { PublicModule } from './modules/public/public.module';
 import { MediaModule } from './modules/media/media.module';
+import { ActivityLogsModule } from './modules/activity-logs/activity-logs.module';
+import { ActivityLog } from './modules/activity-logs/entities/activity-log.entity';
 
 @Module({
   imports: [
@@ -42,6 +44,7 @@ import { MediaModule } from './modules/media/media.module';
     CmsModule,
     PublicModule,
     MediaModule,
+    ActivityLogsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
