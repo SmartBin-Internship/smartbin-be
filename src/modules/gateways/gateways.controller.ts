@@ -9,6 +9,7 @@ import {
   Query,
   ParseUUIDPipe,
   UseGuards,
+  UseInterceptors,
   HttpCode,
   HttpStatus,
   BadRequestException,
@@ -37,6 +38,12 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from '../users/entities/user.entity';
+import { AuditLog } from '../activity-logs/decorators/audit-log.decorator';
+import { AuditLogInterceptor } from '../activity-logs/interceptors/audit-log.interceptor';
+import {
+  ActivityAction,
+  ActivityResource,
+} from '../activity-logs/enums/activity-action.enum';
 
 @ApiTags('Gateways')
 @ApiBearerAuth('JWT-auth') // means that the client must provide a JWT token in the Authorization header, e.g., Authorization: Bearer <token>
@@ -47,6 +54,12 @@ export class GatewaysController {
 
   @Post()
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.GATEWAYS,
+    action: ActivityAction.CREATE,
+    details: 'Registered a new network gateway',
+  })
   @ApiOperation({
     summary: 'Register a new Gateway (Super Admin or Sub-Admin in district)',
   })
@@ -146,6 +159,12 @@ export class GatewaysController {
 
   @Patch(':id')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.GATEWAYS,
+    action: ActivityAction.UPDATE,
+    details: 'Updated network gateway configuration',
+  })
   @ApiOperation({
     summary: 'Update gateway details (Super Admin or Sub-Admin in district)',
   })
@@ -166,6 +185,12 @@ export class GatewaysController {
 
   @Delete(':id')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.GATEWAYS,
+    action: ActivityAction.DELETE,
+    details: 'Soft-deleted a network gateway',
+  })
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
     summary:
@@ -183,6 +208,12 @@ export class GatewaysController {
 
   @Post(':id/bins')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.GATEWAYS,
+    action: ActivityAction.ASSIGN,
+    details: 'Assigned smart bins to gateway',
+  })
   @ApiOperation({
     summary:
       'Assign one or more SmartBins to a Gateway (Super Admin or Sub-Admin in district)',
@@ -203,6 +234,12 @@ export class GatewaysController {
 
   @Delete(':id/bins/:binId')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.GATEWAYS,
+    action: ActivityAction.UNASSIGN,
+    details: 'Unassigned smart bin from gateway',
+  })
   @ApiOperation({
     summary:
       'Unassign a SmartBin from a Gateway (Super Admin or Sub-Admin in district)',
@@ -289,6 +326,12 @@ export class GatewaysController {
 
   @Patch(':id/status')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.GATEWAYS,
+    action: ActivityAction.STATUS_CHANGE,
+    details: 'Toggled network gateway operating status',
+  })
   @ApiOperation({
     summary:
       'Manually toggle gateway online/offline status (Super Admin or Sub-Admin in district)',

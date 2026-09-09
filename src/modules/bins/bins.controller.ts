@@ -9,6 +9,7 @@ import {
   Query,
   ParseUUIDPipe,
   UseGuards,
+  UseInterceptors,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
@@ -33,6 +34,12 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from '../users/entities/user.entity';
 import { SimulateSensorDto } from './dto/simulate-sensor.dto';
+import { AuditLog } from '../activity-logs/decorators/audit-log.decorator';
+import { AuditLogInterceptor } from '../activity-logs/interceptors/audit-log.interceptor';
+import {
+  ActivityAction,
+  ActivityResource,
+} from '../activity-logs/enums/activity-action.enum';
 
 @ApiTags('Bins')
 @ApiBearerAuth('JWT-auth')
@@ -163,6 +170,12 @@ export class BinsController {
 
   @Post()
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.BINS,
+    action: ActivityAction.CREATE,
+    details: 'Registered a new smart bin',
+  })
   @ApiOperation({
     summary: 'Register a new smart bin (Super Admin or Sub-Admin in district)',
   })
@@ -177,6 +190,12 @@ export class BinsController {
 
   @Patch(':id')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.BINS,
+    action: ActivityAction.UPDATE,
+    details: 'Updated smart bin configuration',
+  })
   @ApiOperation({
     summary: 'Update a smart bin (Super Admin or Sub-Admin in district)',
   })
@@ -192,6 +211,12 @@ export class BinsController {
 
   @Patch(':id/status')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.BINS,
+    action: ActivityAction.STATUS_CHANGE,
+    details: 'Changed smart bin operating status',
+  })
   @ApiOperation({
     summary:
       'Enable, disable (offline), or set maintenance mode on a smart bin (Super Admin or Sub-Admin in district)',
@@ -208,6 +233,12 @@ export class BinsController {
 
   @Post(':id/assign')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.BINS,
+    action: ActivityAction.ASSIGN,
+    details: 'Assigned smart bin to owner',
+  })
   @ApiOperation({
     summary:
       'Assign or reassign a smart bin to an Owner (Super Admin or Sub-Admin in district)',
@@ -224,6 +255,12 @@ export class BinsController {
 
   @Delete(':id')
   @Roles(UserRole.SUPER_ADMIN, UserRole.SUB_ADMIN)
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.BINS,
+    action: ActivityAction.DELETE,
+    details: 'Soft-deleted a smart bin',
+  })
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
     summary: 'Soft-delete a smart bin (Super Admin or Sub-Admin in district)',

@@ -13,10 +13,21 @@ export interface JwtPayload {
 
 export interface ValidatedUser {
   userId: string;
+  name?: string;
   email: string;
   role: UserRole;
   district?: string | null;
 }
+
+export const extractJwtRobustly = (req: unknown): string | null => {
+  if (!req || typeof req !== 'object') return null;
+  const headers = (req as { headers?: Record<string, unknown> }).headers;
+  if (!headers || typeof headers !== 'object') return null;
+  const authHeader = headers.authorization ?? headers.Authorization;
+  if (typeof authHeader !== 'string') return null;
+  const token = authHeader.replace(/^(Bearer\s+)+/i, '').trim();
+  return token || null;
+};
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -25,7 +36,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     private readonly userService: UserService,
   ) {
     super({
-      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
+      jwtFromRequest: ExtractJwt.fromExtractors([
+        extractJwtRobustly,
+        ExtractJwt.fromAuthHeaderAsBearerToken(),
+      ]),
       ignoreExpiration: false,
       secretOrKey: configService.getOrThrow<string>('JWT_SECRET'),
     });
@@ -43,6 +57,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     return {
       userId: payload.sub,
+      name: user.name,
       email: payload.email,
       role: payload.role,
       district: user.district || user.location || payload.district || null,

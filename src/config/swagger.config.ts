@@ -13,7 +13,8 @@ export const swaggerConfig = new DocumentBuilder()
       scheme: 'bearer',
       bearerFormat: 'JWT',
       name: 'Authorization',
-      description: 'Enter JWT token in format: Bearer <token>',
+      description:
+        'Paste your JWT token (Bearer prefix is added automatically)',
     },
     'JWT-auth',
   )
@@ -40,4 +41,5 @@ export const swaggerConfig = new DocumentBuilder()
     'LoRaWAN and SmartBin Gateway management, assignments, and heartbeat monitoring',
   )
   .addTag('Alerts', 'System-generated notifications')
+  .addTag('Activity Logs', 'Audit trail, action tracking, and compliance logs')
   .build();
