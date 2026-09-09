@@ -63,6 +63,7 @@ import { MediaModule } from './modules/media/media.module';
           CmsContent,
           CmsFaq,
           CmsProduct,
+          ActivityLog,
         ],
         autoLoadEntities: false,
         synchronize: config.get<string>('DB_SYNCHRONIZE', 'false') === 'true',

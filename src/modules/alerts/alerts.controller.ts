@@ -11,6 +11,7 @@ import {
   Query,
   Res,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -32,6 +33,12 @@ import { BulkResolveAlertsDto } from './dto/bulk-resolve-alerts.dto';
 import { AcknowledgeAlertDto } from './dto/acknowledge-alert.dto';
 import { BatchAcknowledgeAlertsDto } from './dto/batch-acknowledge-alerts.dto';
 import { ExportAlertsDto, ExportFormat } from './dto/export-alerts.dto';
+import { AuditLog } from '../activity-logs/decorators/audit-log.decorator';
+import { AuditLogInterceptor } from '../activity-logs/interceptors/audit-log.interceptor';
+import {
+  ActivityAction,
+  ActivityResource,
+} from '../activity-logs/enums/activity-action.enum';
 
 @ApiTags('Alerts')
 @ApiBearerAuth('JWT-auth')
@@ -119,6 +126,12 @@ export class AlertsController {
   }
 
   @Post('batch-ack')
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.ALERTS,
+    action: ActivityAction.BATCH_ACK,
+    details: 'Batch acknowledged alerts',
+  })
   @ApiOperation({
     summary: 'Batch acknowledge alerts',
     description: 'Acknowledge multiple alerts at once by IDs.',
@@ -132,6 +145,12 @@ export class AlertsController {
   }
 
   @Post(':id/ack')
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.ALERTS,
+    action: ActivityAction.ACKNOWLEDGE,
+    details: 'Acknowledged an alert',
+  })
   @ApiOperation({
     summary: 'Acknowledge an individual alert',
     description: 'Mark a specific alert as acknowledged by the operator.',
@@ -146,6 +165,12 @@ export class AlertsController {
   }
 
   @Patch('bulk-resolve')
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.ALERTS,
+    action: ActivityAction.BULK_RESOLVE,
+    details: 'Bulk resolved alerts',
+  })
   @ApiOperation({
     summary: 'Bulk resolve alerts',
     description: 'Resolve multiple alerts at once by IDs or for an entire bin.',
@@ -159,6 +184,12 @@ export class AlertsController {
   }
 
   @Patch(':id/resolve')
+  @UseInterceptors(AuditLogInterceptor)
+  @AuditLog({
+    resource: ActivityResource.ALERTS,
+    action: ActivityAction.RESOLVE,
+    details: 'Resolved an alert',
+  })
   @ApiOperation({
     summary: 'Resolve an individual alert',
     description:

@@ -13,7 +13,8 @@ export const swaggerConfig = new DocumentBuilder()
       scheme: 'bearer',
       bearerFormat: 'JWT',
       name: 'Authorization',
-      description: 'Enter JWT token in format: Bearer <token>',
+      description:
+        'Paste your JWT token (Bearer prefix is added automatically)',
     },
     'JWT-auth',
   )
