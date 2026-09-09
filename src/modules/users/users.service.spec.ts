@@ -1364,4 +1364,128 @@ describe('UserService', () => {
       );
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // Extra branch coverage for optional-field / null-fallback paths
+  // ---------------------------------------------------------------------------
+  describe('optional-field handling', () => {
+    it('createOwner() as Super Admin defaults location and district to null when omitted', async () => {
+      mockUserRepo.findOne
+        .mockResolvedValueOnce(null) // email not taken
+        .mockResolvedValueOnce({ id: 'o9', role: UserRole.OWNER }); // findOne tail
+      (bcrypt.hash as jest.Mock).mockResolvedValue('hashed');
+      mockUserRepo.create.mockImplementation((v: any) => v);
+      mockUserRepo.save.mockResolvedValue({ id: 'o9' });
+
+      await service.createOwner({
+        name: '  Nameless  ',
+        email: 'X@Example.com',
+        password: 'pass',
+      });
+
+      expect(mockUserRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'Nameless',
+          email: 'x@example.com',
+          phone: null,
+          avatar_url: null,
+          location: null,
+          district: null,
+        }),
+      );
+    });
+
+    it('createOwner() as Sub-Admin pins the new owner to the Sub-Admin district', async () => {
+      const subAdmin = {
+        userId: 'sub1',
+        email: 'sub@test.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      const owner = { id: 'o8', role: UserRole.OWNER, district: 'Daun Penh' };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce(null) // email not taken
+        .mockResolvedValueOnce(owner) // findOne tail
+        .mockResolvedValueOnce(owner); // isUserInSubAdminDistrict lookup
+      (bcrypt.hash as jest.Mock).mockResolvedValue('hashed');
+      mockUserRepo.create.mockImplementation((v: any) => v);
+      mockUserRepo.save.mockResolvedValue(owner);
+
+      await service.createOwner(
+        {
+          name: 'O',
+          email: 'o8@test.com',
+          password: 'p',
+          district: 'Daun Penh',
+        },
+        subAdmin,
+      );
+
+      expect(mockUserRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          district: 'Daun Penh',
+          location: 'Daun Penh',
+        }),
+      );
+    });
+
+    it('updateOwner() as Super Admin clears phone/avatar when passed empty values', async () => {
+      const owner = {
+        id: 'o1',
+        role: UserRole.OWNER,
+        email: 'o1@test.com',
+        phone: '123',
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce(owner)
+        .mockResolvedValueOnce({ ...owner });
+      mockUserRepo.save.mockResolvedValue(true);
+
+      await service.updateOwner('o1', {
+        name: '  Trimmed  ',
+        phone: '',
+        avatar_url: '',
+      });
+
+      expect(mockUserRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'Trimmed',
+          phone: null,
+          avatar_url: null,
+        }),
+      );
+    });
+
+    it('updateUser() as Super Admin nulls location/district and keeps an active account active', async () => {
+      const user = {
+        id: 'u1',
+        name: 'Old',
+        email: 'old@example.com',
+        role: UserRole.OWNER,
+        district: 'Daun Penh',
+        location: 'Old Loc',
+        isActive: true,
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...user })
+        .mockResolvedValueOnce({ ...user });
+      mockUserRepo.save.mockResolvedValue(true);
+
+      await service.updateUser('u1', {
+        phone: '',
+        location: '',
+        district: '',
+        isActive: true,
+      });
+
+      expect(mockUserRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          phone: null,
+          location: null,
+          district: null,
+          isActive: true,
+        }),
+      );
+    });
+  });
 });

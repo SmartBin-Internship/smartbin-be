@@ -17,17 +17,18 @@
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
     "lint:ci": "eslint \"{src,apps,libs,test}/**/*.ts\" --max-warnings=0",
     "typecheck": "tsc --noEmit",
-    "test": "jest",
-    "test:watch": "jest --watch",
-    "test:cov": "jest --coverage",
-    "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
-    "test:e2e": "jest --config ./test/jest-e2e.json",
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
+    "test:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --watch",
+    "test:cov": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage",
+    "test:debug": "node --experimental-vm-modules --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
+    "test:e2e": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config ./test/jest-e2e.json",
     "migration:create": "typeorm-ts-node-commonjs migration:create",
     "migration:generate": "npm run typeorm migration:generate --",
     "migration:run": "npm run typeorm migration:run --",
     "migration:revert": "npm run typeorm migration:revert --",
     "migration:show": "npm run typeorm migration:show --",
-    "seed:dashboard": "npx ts-node -r tsconfig-paths/register src/database/seed-dashboard.ts"
+    "seed:dashboard": "npx ts-node -r tsconfig-paths/register src/database/seed-dashboard.ts",
+    "seed:cms": "npx ts-node -r tsconfig-paths/register src/database/seed-cms.ts"
   },
   "overrides": {
     "fast-uri": "^3.1.5",
@@ -45,6 +46,7 @@
     "bcrypt": "^6.0.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
+    "minio": "^8.0.7",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
     "pg": "^8.22.0",
@@ -61,6 +63,7 @@
     "@types/bcrypt": "^6.0.0",
     "@types/express": "^5.0.0",
     "@types/jest": "^30.0.0",
+    "@types/multer": "^2.2.0",
     "@types/node": "^22.10.7",
     "@types/passport-jwt": "^4.0.1",
     "@types/supertest": "^6.0.2",
@@ -98,11 +101,27 @@
       "!**/*.dto.ts",
       "!**/*.entity.ts",
       "!**/*.interface.ts",
+      "!**/*.controller.ts",
+      "!**/config/**",
       "!**/migrations/**",
       "!**/database/**",
       "!**/seeds/**"
     ],
     "coverageDirectory": "../coverage",
+    "coverageThreshold": {
+      "global": {
+        "statements": 70,
+        "branches": 70,
+        "functions": 70,
+        "lines": 70
+      },
+      "**/*.ts": {
+        "statements": 70,
+        "branches": 70,
+        "functions": 70,
+        "lines": 70
+      }
+    },
     "testEnvironment": "node"
   }
 }

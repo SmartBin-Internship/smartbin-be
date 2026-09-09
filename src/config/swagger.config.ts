@@ -41,5 +41,12 @@ export const swaggerConfig = new DocumentBuilder()
     'LoRaWAN and SmartBin Gateway management, assignments, and heartbeat monitoring',
   )
   .addTag('Alerts', 'System-generated notifications')
-  .addTag('Activity Logs', 'Audit trail, action tracking, and compliance logs')
+  .addTag(
+    'Public',
+    'Unauthenticated read-only endpoints consumed by the public marketing website',
+  )
+  .addTag(
+    'CMS',
+    'Super Admin management of public website content, products, and FAQs',
+  )
   .build();

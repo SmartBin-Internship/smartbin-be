@@ -24,6 +24,8 @@ import { CmsModule } from './modules/cms/cms.module';
 import { CmsContent } from './modules/cms/entities/cms-content.entity';
 import { CmsFaq } from './modules/cms/entities/cms-faq.entity';
 import { CmsProduct } from './modules/cms/entities/cms-product.entity';
+import { PublicModule } from './modules/public/public.module';
+import { MediaModule } from './modules/media/media.module';
 import { ActivityLogsModule } from './modules/activity-logs/activity-logs.module';
 import { ActivityLog } from './modules/activity-logs/entities/activity-log.entity';
 
@@ -40,6 +42,8 @@ import { ActivityLog } from './modules/activity-logs/entities/activity-log.entit
     GatewaysModule,
     AnalyticsModule,
     CmsModule,
+    PublicModule,
+    MediaModule,
     ActivityLogsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],

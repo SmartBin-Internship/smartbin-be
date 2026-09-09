@@ -1,13 +1,23 @@
 import { of, throwError } from 'rxjs';
 import { LoggingInterceptor } from './logging.interceptor';
-import { ExecutionContext, CallHandler } from '@nestjs/common';
+import { ExecutionContext, CallHandler, Logger } from '@nestjs/common';
 
 describe('LoggingInterceptor', () => {
   let interceptor: LoggingInterceptor;
+  let logSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    // Keep the deliberate success/error paths from writing to the console
+    // during the test run, while still asserting they were invoked.
+    logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
+    errorSpy = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => {});
     interceptor = new LoggingInterceptor();
   });
+
+  afterEach(() => jest.restoreAllMocks());
 
   const createMockContext = (
     method = 'GET',
@@ -36,7 +46,12 @@ describe('LoggingInterceptor', () => {
       next: (val) => {
         expect(val).toEqual({ data: 'ok' });
       },
-      complete: () => done(),
+      complete: () => {
+        expect(logSpy).toHaveBeenCalledWith(
+          expect.stringContaining('GET /api/bins 200'),
+        );
+        done();
+      },
     });
   });
 
@@ -49,6 +64,9 @@ describe('LoggingInterceptor', () => {
     interceptor.intercept(context, next).subscribe({
       error: (err) => {
         expect(err.message).toBe('Server error');
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('POST /api/bins FAILED'),
+        );
         done();
       },
     });
