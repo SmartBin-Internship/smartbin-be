@@ -21,6 +21,8 @@ import {
   isMatchingDistrict,
   buildDistrictWhereClause,
   getCanonicalDistrictVariants,
+  extractDistrictFromLocation,
+  toCanonicalDistrictName,
 } from '../../common/utils/district-jurisdiction.util';
 
 export const DEFAULT_GATEWAY_HEARTBEAT_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
@@ -108,6 +110,17 @@ export class GatewaysService {
    * Register a new gateway
    */
   async create(dto: CreateGatewayDto, user?: RequestUser): Promise<Gateway> {
+    // Auto-derive district if not provided or clean "Khan " prefix
+    if (!dto.district || !dto.district.trim()) {
+      const derived = extractDistrictFromLocation(dto.locationName);
+      if (derived) {
+        dto.district = toCanonicalDistrictName(derived) || derived.trim();
+      }
+    } else {
+      dto.district =
+        toCanonicalDistrictName(dto.district) || dto.district.trim();
+    }
+
     if (user?.role === UserRole.SUB_ADMIN) {
       if (dto.district === null) {
         throw new ForbiddenException(
@@ -504,6 +517,16 @@ export class GatewaysService {
 
     if (!gateway) {
       throw new NotFoundException(`Gateway with ID '${id}' not found`);
+    }
+
+    if (dto.district) {
+      dto.district =
+        toCanonicalDistrictName(dto.district) || dto.district.trim();
+    } else if (dto.locationName && !gateway.district) {
+      const derived = extractDistrictFromLocation(dto.locationName);
+      if (derived) {
+        dto.district = toCanonicalDistrictName(derived) || derived.trim();
+      }
     }
 
     if (user) {

@@ -11,6 +11,7 @@ import { BinsService } from './bins.service';
 import { SmartBin } from './entities/bin.entity';
 import { BinStatus, BinStatusEnum } from './entities/bin-status.entity';
 import { User, UserRole } from '../users/entities/user.entity';
+import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
 describe('BinsService', () => {
   let service: BinsService;
@@ -266,7 +267,7 @@ describe('BinsService', () => {
 
       expect(mockBinQueryBuilder.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...filterDist)',
-        { filterDist: ['chamkar mon'] },
+        { filterDist: getCanonicalDistrictVariants('Chamkar Mon') },
       );
     });
   });
@@ -306,7 +307,7 @@ describe('BinsService', () => {
 
       expect(mockBinQueryBuilder.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...statsDist)',
-        { statsDist: ['chamkar mon'] },
+        { statsDist: getCanonicalDistrictVariants('Chamkar Mon') },
       );
     });
   });
@@ -559,6 +560,130 @@ describe('BinsService', () => {
       expect(result).toBeDefined();
     });
 
+    it('should auto-derive district from locationName when created by SUPER_ADMIN without district', async () => {
+      mockBinRepo.findOne
+        .mockResolvedValueOnce(null) // device_eui check
+        .mockResolvedValueOnce({
+          id: 'bin-uuid-tk',
+          district: 'Toul Kork',
+          locationName: 'Khan Toul Kork • (Street 528)',
+        });
+
+      const superAdminUser = {
+        userId: 'admin-1',
+        email: 'admin@smartbin.com',
+        role: UserRole.SUPER_ADMIN,
+      };
+
+      const result = await service.create(
+        {
+          name: 'TK ng ha',
+          deviceEui: 'EUI-TK-1',
+          ownerId: 'owner-uuid-1',
+          locationName: 'Khan Toul Kork • (Street 528)',
+        },
+        superAdminUser,
+      );
+
+      expect(result).toBeDefined();
+    });
+
+    it('should fall back to owner district when locationName contains non-district text', async () => {
+      mockUserRepo.findOne.mockResolvedValue({
+        id: 'owner-uuid-1',
+        role: UserRole.OWNER,
+        district: 'Daun Penh',
+      });
+      mockBinRepo.findOne
+        .mockResolvedValueOnce(null) // device_eui check
+        .mockResolvedValueOnce({
+          id: 'bin-uuid-rooftop',
+          district: 'Daun Penh',
+          locationName: 'Building A, Rooftop Sector 1',
+        });
+
+      let savedBinEntity: any = null;
+      mockDataSource.transaction.mockImplementationOnce(async (cb: any) => {
+        const em = {
+          create: jest.fn((_, entity) => entity),
+          save: jest.fn(async (entity: any) => {
+            if ('deviceEui' in entity) {
+              savedBinEntity = entity;
+              return { id: 'bin-uuid-rooftop', ...entity };
+            }
+            return { id: 'status-uuid-1', ...entity };
+          }),
+        };
+        return cb(em);
+      });
+
+      const superAdminUser = {
+        userId: 'admin-1',
+        email: 'admin@smartbin.com',
+        role: UserRole.SUPER_ADMIN,
+      };
+
+      await service.create(
+        {
+          name: 'Rooftop Bin',
+          deviceEui: 'EUI-ROOFTOP-1',
+          ownerId: 'owner-uuid-1',
+          locationName: 'Building A, Rooftop Sector 1',
+        },
+        superAdminUser,
+      );
+
+      expect(savedBinEntity).toBeDefined();
+      expect(savedBinEntity.district).toBe('Daun Penh');
+    });
+
+    it('should canonicalize transliteration aliases like Tuol Kork to Toul Kork', async () => {
+      mockUserRepo.findOne.mockResolvedValue({
+        id: 'owner-uuid-1',
+        role: UserRole.OWNER,
+      });
+      mockBinRepo.findOne
+        .mockResolvedValueOnce(null) // device_eui check
+        .mockResolvedValueOnce({
+          id: 'bin-uuid-tk-alias',
+          district: 'Toul Kork',
+        });
+
+      let savedBinEntity: any = null;
+      mockDataSource.transaction.mockImplementationOnce(async (cb: any) => {
+        const em = {
+          create: jest.fn((_, entity) => entity),
+          save: jest.fn(async (entity: any) => {
+            if ('deviceEui' in entity) {
+              savedBinEntity = entity;
+              return { id: 'bin-uuid-tk-alias', ...entity };
+            }
+            return { id: 'status-uuid-1', ...entity };
+          }),
+        };
+        return cb(em);
+      });
+
+      const superAdminUser = {
+        userId: 'admin-1',
+        email: 'admin@smartbin.com',
+        role: UserRole.SUPER_ADMIN,
+      };
+
+      await service.create(
+        {
+          name: 'Tuol Kork Bin',
+          deviceEui: 'EUI-TK-ALIAS-1',
+          ownerId: 'owner-uuid-1',
+          district: 'Tuol Kork',
+        },
+        superAdminUser,
+      );
+
+      expect(savedBinEntity).toBeDefined();
+      expect(savedBinEntity.district).toBe('Toul Kork');
+    });
+
     it('should reject SUB_ADMIN attempting to create bin in another district with 403 Forbidden', async () => {
       await expect(async () => {
         await service.create(
@@ -693,7 +818,7 @@ describe('BinsService', () => {
       expect(result).toHaveLength(1);
       expect(qb.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
-        { subAdminDist: ['daun penh'] },
+        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 
@@ -739,7 +864,7 @@ describe('BinsService', () => {
       expect(stats.available).toBe(1);
       expect(qb.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
-        { subAdminDist: ['daun penh'] },
+        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 

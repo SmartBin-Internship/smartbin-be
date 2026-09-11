@@ -16,6 +16,7 @@ import { CreateMaintenanceRequestDto } from './dto/create-maintenance-request.dt
 import { SmartBin } from '../bins/entities/bin.entity';
 import { Alert } from '../alerts/entities/alert.entity';
 import { UserRole } from '../../common/enums/role.enum';
+import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
 describe('MaintenanceRequestsService', () => {
   let service: MaintenanceRequestsService;
@@ -179,7 +180,7 @@ describe('MaintenanceRequestsService', () => {
       expect(res).toHaveProperty('length', 1);
       expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
-        { subAdminDist: ['district 1'] },
+        { subAdminDist: getCanonicalDistrictVariants('District 1') },
       );
     });
 

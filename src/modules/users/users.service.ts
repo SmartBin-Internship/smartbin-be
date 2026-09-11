@@ -34,6 +34,8 @@ import {
   getCanonicalDistrictVariants,
   isMatchingDistrict,
   toCanonicalDistrictId,
+  extractDistrictFromLocation,
+  toCanonicalDistrictName,
   RequestUserWithDistrict,
 } from '../../common/utils/district-jurisdiction.util';
 import { UserRole as CommonUserRole } from '../../common/enums/role.enum';
@@ -110,6 +112,13 @@ export class UserService {
 
     const hashedPassword = await bcrypt.hash(createUserDto.password, 10);
 
+    let finalDistrict = createUserDto.district?.trim() || null;
+    if (finalDistrict) {
+      finalDistrict = toCanonicalDistrictName(finalDistrict) || finalDistrict;
+    } else if (createUserDto.location) {
+      finalDistrict = extractDistrictFromLocation(createUserDto.location);
+    }
+
     const user = this.userRepository.create({
       name: createUserDto.name,
       email,
@@ -118,7 +127,7 @@ export class UserService {
       phone: createUserDto.phone || null,
       avatar_url: createUserDto.avatar_url || null,
       location: createUserDto.location || null,
-      district: createUserDto.district || createUserDto.location || null,
+      district: finalDistrict,
     });
 
     const savedUser = await this.userRepository.save(user);
@@ -501,7 +510,11 @@ export class UserService {
     }
 
     let effectiveLocation = dto.location?.trim() || null;
-    let effectiveDistrict = dto.district?.trim() || effectiveLocation;
+    const rawDist =
+      dto.district?.trim() || extractDistrictFromLocation(effectiveLocation);
+    let effectiveDistrict = rawDist
+      ? toCanonicalDistrictName(rawDist) || rawDist
+      : null;
 
     if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
       if (dto.district === null) {
@@ -523,7 +536,8 @@ export class UserService {
           `Forbidden: You do not have permission to create an owner outside your designated district (${subAdminDistrict})`,
         );
       }
-      effectiveDistrict = subAdminDistrict;
+      effectiveDistrict =
+        toCanonicalDistrictName(subAdminDistrict) || subAdminDistrict;
       effectiveLocation = effectiveLocation || subAdminDistrict;
     }
 
@@ -795,7 +809,10 @@ export class UserService {
     if (dto.location !== undefined) {
       owner.location = dto.location || null;
       if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
-        owner.district = currentUser.district || null;
+        owner.district =
+          toCanonicalDistrictName(currentUser.district) ||
+          currentUser.district ||
+          null;
       }
     }
     if (dto.isActive !== undefined) owner.isActive = dto.isActive;

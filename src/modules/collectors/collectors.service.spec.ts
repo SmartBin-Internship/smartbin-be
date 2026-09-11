@@ -13,6 +13,7 @@ import { SmartBin } from '../bins/entities/bin.entity';
 import { BinStatus, BinStatusEnum } from '../bins/entities/bin-status.entity';
 import { Alert } from '../alerts/entities/alert.entity';
 import { CollectionLog } from './entities/collection_log.entity';
+import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
 describe('CollectorsService', () => {
   let service: CollectorsService;
@@ -196,7 +197,7 @@ describe('CollectorsService', () => {
       );
       expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
         "(LOWER(TRIM(user.district)) IN (:...subAdminDist) OR ((user.district IS NULL OR TRIM(user.district) = '') AND LOWER(TRIM(user.location)) IN (:...subAdminDist)))",
-        { subAdminDist: ['daun penh'] },
+        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
       expect(res).toHaveLength(1);
     });
@@ -668,7 +669,7 @@ describe('CollectorsService', () => {
       expect(res).toHaveLength(1);
       expect(mockCollectionLogQueryBuilder.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
-        { subAdminDist: ['daun penh'] },
+        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 

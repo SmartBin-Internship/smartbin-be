@@ -22,6 +22,8 @@ import {
   assertDistrictJurisdiction,
   isMatchingDistrict,
   buildDistrictWhereClause,
+  extractDistrictFromLocation,
+  toCanonicalDistrictName,
 } from '../../common/utils/district-jurisdiction.util';
 
 export interface RequestUser {
@@ -140,8 +142,22 @@ export class BinsService {
       );
     }
 
-    await this.validateOwner(dto.ownerId);
+    const owner = await this.validateOwner(dto.ownerId);
     await this.assertDeviceEuiAvailable(dto.deviceEui);
+
+    // Auto-derive district if not provided or empty
+    if (!dto.district || !dto.district.trim()) {
+      const derived =
+        extractDistrictFromLocation(dto.locationName) ||
+        (owner.district ? toCanonicalDistrictName(owner.district) : null) ||
+        extractDistrictFromLocation(owner.location);
+      if (derived) {
+        dto.district = toCanonicalDistrictName(derived) || derived.trim();
+      }
+    } else {
+      dto.district =
+        toCanonicalDistrictName(dto.district) || dto.district.trim();
+    }
 
     const warning = dto.warningThreshold ?? DEFAULT_WARNING_THRESHOLD;
     const critical = dto.criticalThreshold ?? DEFAULT_CRITICAL_THRESHOLD;
@@ -384,6 +400,16 @@ export class BinsService {
 
     if (dto.ownerId) {
       await this.validateOwner(dto.ownerId);
+    }
+
+    if (dto.district) {
+      dto.district =
+        toCanonicalDistrictName(dto.district) || dto.district.trim();
+    } else if (dto.locationName && !bin.district) {
+      const derived = extractDistrictFromLocation(dto.locationName);
+      if (derived) {
+        dto.district = toCanonicalDistrictName(derived) || derived.trim();
+      }
     }
 
     if (dto.deviceEui) {

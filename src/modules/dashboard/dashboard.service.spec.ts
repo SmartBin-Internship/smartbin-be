@@ -7,6 +7,7 @@ import { Alert } from '../alerts/entities/alert.entity';
 import { User, UserRole } from '../users/entities/user.entity';
 import { SensorReading } from '../sensor-readings/entities/sensor-reading.entity';
 import { Gateway } from '../gateways/entities/gateway.entity';
+import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
 describe('DashboardService', () => {
   let service: DashboardService;
@@ -133,7 +134,7 @@ describe('DashboardService', () => {
 
       expect(mockBinQB.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
-        { subAdminDistVariants: ['daun penh'] },
+        { subAdminDistVariants: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 
@@ -271,7 +272,7 @@ describe('DashboardService', () => {
 
       expect(mockBinQB.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
-        { subAdminDistVariants: ['daun penh'] },
+        { subAdminDistVariants: getCanonicalDistrictVariants('Daun Penh') },
       );
       expect(stats.totalBins).toBe(0);
     });
@@ -729,7 +730,7 @@ describe('DashboardService', () => {
 
       expect(mockAlertQB.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
-        { subAdminDistVariants: ['daun penh'] },
+        { subAdminDistVariants: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
   });
@@ -803,7 +804,7 @@ describe('DashboardService', () => {
 
       expect(mockSensorReadingQB.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDistVariants)',
-        { subAdminDistVariants: ['daun penh'] },
+        { subAdminDistVariants: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
   });

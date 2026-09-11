@@ -22,6 +22,8 @@ import {
   buildDistrictWhereClause,
   isMatchingDistrict,
   toCanonicalDistrictId,
+  extractDistrictFromLocation,
+  toCanonicalDistrictName,
 } from '../../common/utils/district-jurisdiction.util';
 
 export interface RequestUser {
@@ -29,15 +31,6 @@ export interface RequestUser {
   email: string;
   role: UserRole;
   district?: string | null;
-}
-
-function extractDistrictFromLocation(location?: string | null): string | null {
-  if (!location) return null;
-  const match = location.match(/\s*-\s*([^,\n]+)$/);
-  if (match && match[1]?.trim()) {
-    return match[1].trim();
-  }
-  return null;
 }
 
 @Injectable()
@@ -65,6 +58,10 @@ export class CollectorsService {
   ): Promise<Omit<User, 'passwordHash'>> {
     let effectiveDistrict =
       dto.district?.trim() || extractDistrictFromLocation(dto.location);
+    if (effectiveDistrict) {
+      effectiveDistrict =
+        toCanonicalDistrictName(effectiveDistrict) || effectiveDistrict;
+    }
 
     if (user?.role === UserRole.SUB_ADMIN) {
       if (dto.district === null) {
@@ -229,7 +226,9 @@ export class CollectorsService {
     if (dto.phone !== undefined) collector.phone = dto.phone;
     if (dto.location !== undefined) collector.location = dto.location || null;
     if (dto.district !== undefined)
-      collector.district = dto.district ? dto.district.trim() : null;
+      collector.district = dto.district
+        ? toCanonicalDistrictName(dto.district) || dto.district.trim()
+        : null;
     if (dto.isActive !== undefined) collector.isActive = dto.isActive;
 
     return this.userRepository.save(collector);
