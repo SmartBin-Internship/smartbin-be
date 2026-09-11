@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
-import * as Minio from 'minio';
+import { BucketItem, Client } from 'minio';
 
 /**
  * Sniff the leading magic bytes of an upload and return the canonical MIME
@@ -84,7 +84,7 @@ export interface StoredMedia extends UploadedMedia {
 @Injectable()
 export class MinioService implements OnModuleInit {
   private readonly logger = new Logger(MinioService.name);
-  private readonly client: Minio.Client;
+  private readonly client: Client;
   private readonly bucket: string;
   private readonly publicUrl: string;
   /**
@@ -109,7 +109,7 @@ export class MinioService implements OnModuleInit {
       'MINIO_INIT_TIMEOUT_MS',
       10_000,
     );
-    this.client = new Minio.Client({
+    this.client = new Client({
       endPoint,
       port,
       useSSL,
@@ -240,17 +240,19 @@ export class MinioService implements OnModuleInit {
   async list(): Promise<StoredMedia[]> {
     await this.ensureBucket();
 
-    const objects: Minio.BucketItem[] = await new Promise((resolve, reject) => {
-      const found: Minio.BucketItem[] = [];
+    const objects: BucketItem[] = await new Promise((resolve, reject) => {
+      const found: BucketItem[] = [];
       const stream = this.client.listObjectsV2(this.bucket, '', true);
       stream.on('data', (obj) => found.push(obj));
       stream.on('end', () => resolve(found));
-      stream.on('error', (error) => reject(error));
+      stream.on('error', (error: unknown) =>
+        reject(error instanceof Error ? error : new Error(String(error))),
+      );
     });
 
     const items = await Promise.all(
       objects
-        .filter((obj): obj is Minio.BucketItem & { name: string } => !!obj.name)
+        .filter((obj): obj is BucketItem & { name: string } => !!obj.name)
         .map(async (obj): Promise<StoredMedia | null> => {
           const stat = await this.client
             .statObject(this.bucket, obj.name)
