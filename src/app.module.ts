@@ -28,6 +28,7 @@ import { PublicModule } from './modules/public/public.module';
 import { MediaModule } from './modules/media/media.module';
 import { ActivityLogsModule } from './modules/activity-logs/activity-logs.module';
 import { ActivityLog } from './modules/activity-logs/entities/activity-log.entity';
+import { SensorReadingsModule } from './modules/sensor-readings/sensor-readings.module';
 
 @Module({
   imports: [
@@ -45,6 +46,7 @@ import { ActivityLog } from './modules/activity-logs/entities/activity-log.entit
     PublicModule,
     MediaModule,
     ActivityLogsModule,
+    SensorReadingsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
