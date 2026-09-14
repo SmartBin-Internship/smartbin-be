@@ -49,4 +49,8 @@ export const swaggerConfig = new DocumentBuilder()
     'CMS',
     'Super Admin management of public website content, products, and FAQs',
   )
+  .addTag(
+    'System Settings',
+    'Super Admin runtime configuration for authentication, notifications, api, and maintenance',
+  )
   .build();

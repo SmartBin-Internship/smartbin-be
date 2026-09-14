@@ -168,6 +168,35 @@ describe('CollectorsService', () => {
         ConflictException,
       );
     });
+
+    it('should validate password against settingsService if injected', async () => {
+      const mockSettings = {
+        validatePassword: jest
+          .fn()
+          .mockRejectedValueOnce(
+            new BadRequestException(
+              'Password must contain at least one special character',
+            ),
+          ),
+      };
+
+      const customService = new CollectorsService(
+        mockDataSource as any,
+        mockUserRepo as any,
+        mockBinRepo as any,
+        mockBinStatusRepo as any,
+        mockAlertRepo as any,
+        mockCollectionLogRepo as any,
+        mockSettings as any,
+      );
+
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+
+      await expect(customService.createCollector(dto)).rejects.toThrow(
+        'Password must contain at least one special character',
+      );
+      expect(mockSettings.validatePassword).toHaveBeenCalledWith('password123');
+    });
   });
 
   describe('findAllCollectors', () => {

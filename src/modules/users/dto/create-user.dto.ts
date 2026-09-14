@@ -4,8 +4,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
-  MinLength,
-  Matches,
+  MaxLength,
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { UserRole } from '../entities/user.entity';
@@ -22,19 +21,17 @@ export class CreateUserDto {
     example: 'daunpenh.admin@smartbin.gov',
     description: 'Email address for login',
   })
-  @IsEmail({}, { message: 'Invalid email format' })
+  @IsEmail({ ignore_max_length: true }, { message: 'Invalid email format' })
+  @MaxLength(255, { message: 'Email cannot exceed 255 characters' })
   email: string;
 
-  /** Password (min 8 chars, uppercase + lowercase + number) @example SecurePass123! */
+  /** Account password (validated against authentication settings) @example SecurePass123! */
   @ApiProperty({
     example: 'SecurePass123!',
-    description: 'Password (min 8 chars, uppercase + lowercase + number)',
+    description: 'Account password (validated against authentication settings)',
   })
   @IsString()
-  @MinLength(8, { message: 'Password must be at least 8 characters long' })
-  @Matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/, {
-    message: 'Password must contain uppercase, lowercase, and number',
-  })
+  @IsNotEmpty({ message: 'Password is required' })
   password: string;
 
   /** User role (provisioned by Super Admin) @example sub_admin */

@@ -6,12 +6,16 @@ import { AppModule } from './app.module';
 import { ResponseInterceptor } from './common/interceptors/response.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { ValidationPipe } from './common/pipes/validation.pipe';
+import { configureTrustProxy } from './config/proxy.config';
 import { swaggerConfig } from './config/swagger.config';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.enableCors({ origin: true });
   app.useGlobalPipes(new ValidationPipe());
+
+  // Configure trusted proxies (if running behind Nginx, Cloudflare, ALB, etc.)
+  configureTrustProxy(app);
 
   app.useGlobalInterceptors(new ResponseInterceptor());
   app.useGlobalInterceptors(new LoggingInterceptor());

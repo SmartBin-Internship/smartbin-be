@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, In } from 'typeorm';
@@ -25,6 +26,7 @@ import {
   extractDistrictFromLocation,
   toCanonicalDistrictName,
 } from '../../common/utils/district-jurisdiction.util';
+import { SystemSettingsService } from '../system-settings/system-settings.service';
 
 export interface RequestUser {
   userId: string;
@@ -47,6 +49,8 @@ export class CollectorsService {
     private readonly alertRepository: Repository<Alert>,
     @InjectRepository(CollectionLog)
     private readonly collectionLogRepository: Repository<CollectionLog>,
+    @Optional()
+    private readonly settingsService?: SystemSettingsService,
   ) {}
 
   /**
@@ -88,6 +92,8 @@ export class CollectorsService {
     if (existing) {
       throw new ConflictException('Email address is already in use');
     }
+
+    await this.settingsService?.validatePassword(dto.password);
 
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(dto.password, salt);

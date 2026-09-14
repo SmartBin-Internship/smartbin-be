@@ -8,10 +8,15 @@ import {
 } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import * as bcrypt from 'bcrypt';
+import { promises as fs } from 'fs';
 import { UserService } from './users.service';
 import { User, UserRole } from './entities/user.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
-import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
+import {
+  getCanonicalDistrictVariants,
+  RequestUserWithDistrict,
+} from '../../common/utils/district-jurisdiction.util';
+import { UserRole as CommonUserRole } from '../../common/enums/role.enum';
 
 jest.mock('bcrypt');
 
@@ -1486,6 +1491,508 @@ describe('UserService', () => {
           district: null,
           isActive: true,
         }),
+      );
+    });
+  });
+
+  describe('uploadAvatar()', () => {
+    const origEnv = process.env.APP_PUBLIC_URL;
+    afterEach(() => {
+      process.env.APP_PUBLIC_URL = origEnv;
+      jest.restoreAllMocks();
+    });
+
+    it('throws BadRequestException if file has no path', async () => {
+      await expect(service.uploadAvatar('u1', {} as any)).rejects.toThrow(
+        new BadRequestException('Avatar file is required'),
+      );
+    });
+
+    it('throws BadRequestException if mimetype is not allowed and removes file', async () => {
+      const unlinkSpy = jest.spyOn(fs, 'unlink').mockResolvedValue();
+      const file = {
+        path: '/tmp/test.pdf',
+        mimetype: 'application/pdf',
+        size: 100,
+      } as any;
+
+      await expect(service.uploadAvatar('u1', file)).rejects.toThrow(
+        new BadRequestException(
+          'Only JPEG, PNG, WebP, or GIF images are allowed',
+        ),
+      );
+      expect(unlinkSpy).toHaveBeenCalledWith('/tmp/test.pdf');
+    });
+
+    it('throws BadRequestException if file size exceeds 2MB', async () => {
+      const unlinkSpy = jest.spyOn(fs, 'unlink').mockResolvedValue();
+      const file = {
+        path: '/tmp/big.png',
+        mimetype: 'image/png',
+        size: 3 * 1024 * 1024,
+      } as any;
+
+      await expect(service.uploadAvatar('u1', file)).rejects.toThrow(
+        new BadRequestException('Avatar must be 2MB or smaller'),
+      );
+      expect(unlinkSpy).toHaveBeenCalledWith('/tmp/big.png');
+    });
+
+    it('throws BadRequestException if magic bytes do not match supported images', async () => {
+      const unlinkSpy = jest.spyOn(fs, 'unlink').mockResolvedValue();
+      const mockHandle = {
+        read: jest.fn().mockImplementation((buf: Buffer) => {
+          buf.fill(0);
+          return Promise.resolve({ bytesRead: 12, buffer: buf });
+        }),
+        close: jest.fn().mockResolvedValue(undefined),
+      };
+      jest.spyOn(fs, 'open').mockResolvedValue(mockHandle as any);
+
+      const file = {
+        path: '/tmp/fake.png',
+        mimetype: 'image/png',
+        size: 1024,
+      } as any;
+
+      await expect(service.uploadAvatar('u1', file)).rejects.toThrow(
+        new BadRequestException(
+          'File content is not a valid JPEG, PNG, WebP, or GIF image',
+        ),
+      );
+      expect(unlinkSpy).toHaveBeenCalledWith('/tmp/fake.png');
+    });
+
+    it('successfully uploads JPEG avatar and saves relative URL', async () => {
+      jest.spyOn(fs, 'unlink').mockResolvedValue();
+      const mockHandle = {
+        read: jest.fn().mockImplementation((buf: Buffer) => {
+          buf[0] = 0xff;
+          buf[1] = 0xd8;
+          buf[2] = 0xff;
+          return Promise.resolve({ bytesRead: 12, buffer: buf });
+        }),
+        close: jest.fn().mockResolvedValue(undefined),
+      };
+      jest.spyOn(fs, 'open').mockResolvedValue(mockHandle as any);
+
+      const user = {
+        id: 'u1',
+        name: 'User 1',
+        avatar_url: null,
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...user })
+        .mockResolvedValueOnce({
+          ...user,
+          avatar_url: '/uploads/avatars/u1-new.jpg',
+        });
+
+      const file = {
+        path: '/tmp/u1-new.jpg',
+        filename: 'u1-new.jpg',
+        mimetype: 'image/jpeg',
+        size: 1024,
+      } as any;
+
+      delete process.env.APP_PUBLIC_URL;
+      const res = await service.uploadAvatar('u1', file);
+      expect(mockUserRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          avatar_url: '/uploads/avatars/u1-new.jpg',
+        }),
+      );
+      expect(res.avatar_url).toBe('/uploads/avatars/u1-new.jpg');
+    });
+
+    it('successfully uploads PNG with APP_PUBLIC_URL set and cleans up old managed avatar', async () => {
+      process.env.APP_PUBLIC_URL = 'https://assets.smartbin.com/';
+      const unlinkSpy = jest.spyOn(fs, 'unlink').mockResolvedValue();
+      const mockHandle = {
+        read: jest.fn().mockImplementation((buf: Buffer) => {
+          buf[0] = 0x89;
+          buf[1] = 0x50;
+          buf[2] = 0x4e;
+          buf[3] = 0x47;
+          return Promise.resolve({ bytesRead: 12, buffer: buf });
+        }),
+        close: jest.fn().mockResolvedValue(undefined),
+      };
+      jest.spyOn(fs, 'open').mockResolvedValue(mockHandle as any);
+
+      const user = {
+        id: 'u1',
+        name: 'User 1',
+        avatar_url: '/uploads/avatars/u1-old.png',
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...user })
+        .mockResolvedValueOnce({
+          ...user,
+          avatar_url: 'https://assets.smartbin.com/uploads/avatars/u1-new.png',
+        });
+
+      const file = {
+        path: '/tmp/u1-new.png',
+        filename: 'u1-new.png',
+        mimetype: 'image/png',
+        size: 1024,
+      } as any;
+
+      await service.uploadAvatar('u1', file);
+      expect(mockUserRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          avatar_url: 'https://assets.smartbin.com/uploads/avatars/u1-new.png',
+        }),
+      );
+      expect(unlinkSpy).toHaveBeenCalledWith(
+        expect.stringContaining('u1-old.png'),
+      );
+    });
+
+    it('successfully uploads GIF and WebP image', async () => {
+      delete process.env.APP_PUBLIC_URL;
+      jest.spyOn(fs, 'unlink').mockResolvedValue();
+
+      // Test GIF
+      let mockHandle = {
+        read: jest.fn().mockImplementation((buf: Buffer) => {
+          buf[0] = 0x47;
+          buf[1] = 0x49;
+          buf[2] = 0x46;
+          buf[3] = 0x38;
+          return Promise.resolve({ bytesRead: 12, buffer: buf });
+        }),
+        close: jest.fn().mockResolvedValue(undefined),
+      };
+      jest.spyOn(fs, 'open').mockResolvedValue(mockHandle as any);
+
+      const user = {
+        id: 'u1',
+        name: 'User 1',
+        avatar_url: 'https://other.com/avatar.jpg',
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...user })
+        .mockResolvedValueOnce({ ...user });
+
+      await service.uploadAvatar('u1', {
+        path: '/tmp/u1-anim.gif',
+        filename: 'u1-anim.gif',
+        mimetype: 'image/gif',
+        size: 1024,
+      } as any);
+
+      // Test WebP
+      mockHandle = {
+        read: jest.fn().mockImplementation((buf: Buffer) => {
+          buf[0] = 0x52;
+          buf[1] = 0x49;
+          buf[2] = 0x46;
+          buf[3] = 0x46;
+          buf[8] = 0x57;
+          buf[9] = 0x45;
+          buf[10] = 0x42;
+          buf[11] = 0x50;
+          return Promise.resolve({ bytesRead: 12, buffer: buf });
+        }),
+        close: jest.fn().mockResolvedValue(undefined),
+      };
+      jest.spyOn(fs, 'open').mockResolvedValue(mockHandle as any);
+
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...user })
+        .mockResolvedValueOnce({ ...user });
+
+      await service.uploadAvatar('u1', {
+        path: '/tmp/u1.webp',
+        filename: 'u1.webp',
+        mimetype: 'image/webp',
+        size: 1024,
+      } as any);
+    });
+
+    it('throws NotFoundException if user is not found', async () => {
+      const unlinkSpy = jest.spyOn(fs, 'unlink').mockResolvedValue();
+      const mockHandle = {
+        read: jest.fn().mockImplementation((buf: Buffer) => {
+          buf[0] = 0xff;
+          buf[1] = 0xd8;
+          buf[2] = 0xff;
+          return Promise.resolve({ bytesRead: 12, buffer: buf });
+        }),
+        close: jest.fn().mockResolvedValue(undefined),
+      };
+      jest.spyOn(fs, 'open').mockResolvedValue(mockHandle as any);
+
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+
+      const file = {
+        path: '/tmp/u1.jpg',
+        filename: 'u1.jpg',
+        mimetype: 'image/jpeg',
+        size: 1024,
+      } as any;
+
+      await expect(service.uploadAvatar('unknown', file)).rejects.toThrow(
+        new NotFoundException('User profile not found'),
+      );
+      expect(unlinkSpy).toHaveBeenCalledWith('/tmp/u1.jpg');
+    });
+
+    it('cleans up uploaded file if save fails and rethrows', async () => {
+      const unlinkSpy = jest.spyOn(fs, 'unlink').mockResolvedValue();
+      const mockHandle = {
+        read: jest.fn().mockImplementation((buf: Buffer) => {
+          buf[0] = 0xff;
+          buf[1] = 0xd8;
+          buf[2] = 0xff;
+          return Promise.resolve({ bytesRead: 12, buffer: buf });
+        }),
+        close: jest.fn().mockResolvedValue(undefined),
+      };
+      jest.spyOn(fs, 'open').mockResolvedValue(mockHandle as any);
+
+      mockUserRepo.findOne.mockResolvedValueOnce({ id: 'u1' });
+      mockUserRepo.save.mockRejectedValueOnce(new Error('DB failure'));
+
+      const file = {
+        path: '/tmp/u1.jpg',
+        filename: 'u1.jpg',
+        mimetype: 'image/jpeg',
+        size: 1024,
+      } as any;
+
+      await expect(service.uploadAvatar('u1', file)).rejects.toThrow(
+        'DB failure',
+      );
+      expect(unlinkSpy).toHaveBeenCalledWith('/tmp/u1.jpg');
+    });
+  });
+
+  describe('updateUser() and deleteUser() sub-admin and owner branches', () => {
+    const subAdmin: RequestUserWithDistrict = {
+      userId: 'sub1',
+      email: 'sub@example.com',
+      role: CommonUserRole.SUB_ADMIN,
+      district: 'Daun Penh',
+    };
+
+    it('updateUser() throws ForbiddenException if sub-admin tries to modify super_admin or sub_admin', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'adm1',
+        role: UserRole.SUPER_ADMIN,
+      });
+
+      await expect(
+        service.updateUser('adm1', { name: 'New' }, 'sub1', subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'sub2',
+        role: UserRole.SUB_ADMIN,
+      });
+
+      await expect(
+        service.updateUser('sub2', { name: 'New' }, 'sub1', subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('updateUser() throws ForbiddenException if target user is outside sub-admin district', async () => {
+      const ownerOutside = {
+        id: 'u2',
+        role: UserRole.OWNER,
+        district: 'Chamkar Mon',
+      };
+      // manager.findOne in updateUser
+      mockUserRepo.findOne.mockResolvedValueOnce({ ...ownerOutside });
+      // isUserInSubAdminDistrict check (findOne in repository)
+      mockUserRepo.findOne.mockResolvedValueOnce({ ...ownerOutside });
+
+      await expect(
+        service.updateUser('u2', { name: 'New' }, 'sub1', subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('updateUser() throws ForbiddenException if sub-admin tries to change user district or location out of district', async () => {
+      const owner = {
+        id: 'o1',
+        role: UserRole.OWNER,
+        district: 'Daun Penh',
+        location: 'Daun Penh',
+      };
+
+      // Changing district to Toul Kork
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...owner })
+        .mockResolvedValueOnce({ ...owner });
+      await expect(
+        service.updateUser('o1', { district: 'Toul Kork' }, 'sub1', subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Changing location to null
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...owner })
+        .mockResolvedValueOnce({ ...owner });
+      await expect(
+        service.updateUser('o1', { location: null as any }, 'sub1', subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('deleteUser() throws ForbiddenException if sub-admin tries to delete administrator or user outside district', async () => {
+      // Trying to delete super admin
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'adm1',
+        role: UserRole.SUPER_ADMIN,
+      });
+      await expect(
+        service.deleteUser('adm1', 'sub1', subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Trying to delete user outside district
+      const ownerOutside = {
+        id: 'o2',
+        role: UserRole.OWNER,
+        district: 'Chamkar Mon',
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce({ ...ownerOutside })
+        .mockResolvedValueOnce({ ...ownerOutside });
+      await expect(service.deleteUser('o2', 'sub1', subAdmin)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('deleteUser() throws BadRequestException if owner has assigned bins', async () => {
+      const owner = {
+        id: 'o1',
+        name: 'Owner 1',
+        role: UserRole.OWNER,
+      };
+      mockUserRepo.findOne.mockResolvedValueOnce({ ...owner });
+      mockUserRepo.count.mockResolvedValueOnce(3); // assignedBinCount
+
+      await expect(service.deleteUser('o1', 'admin1')).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+  });
+
+  describe('dynamic password validation with SystemSettingsService', () => {
+    let serviceWithSettings: UserService;
+    let mockSettingsService: {
+      validatePassword: jest.Mock;
+      resetFailedLogins: jest.Mock;
+    };
+
+    beforeEach(() => {
+      mockSettingsService = {
+        validatePassword: jest.fn().mockResolvedValue(undefined),
+        resetFailedLogins: jest.fn().mockResolvedValue(undefined),
+      };
+
+      serviceWithSettings = new UserService(
+        mockUserRepo,
+        mockBinRepo as any,
+        mockDataSource as any,
+        mockSettingsService as any,
+      );
+    });
+
+    it('create() validates password with settingsService and throws if invalid', async () => {
+      mockSettingsService.validatePassword.mockRejectedValueOnce(
+        new BadRequestException('Password must be at least 10 characters long'),
+      );
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+
+      await expect(
+        serviceWithSettings.create({
+          name: 'New User',
+          email: 'new@example.com',
+          password: 'short',
+          role: UserRole.OWNER,
+        }),
+      ).rejects.toThrow('Password must be at least 10 characters long');
+
+      expect(mockSettingsService.validatePassword).toHaveBeenCalledWith(
+        'short',
+      );
+    });
+
+    it('changePassword() validates newPassword and resets failed logins on success', async () => {
+      const existingUser = {
+        id: 'u1',
+        email: 'user@example.com',
+        passwordHash: '$2b$10$oldhash',
+      };
+      const queryBuilder = {
+        addSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        getOne: jest.fn().mockResolvedValue(existingUser),
+      };
+      mockUserRepo.createQueryBuilder.mockReturnValueOnce(queryBuilder);
+
+      (bcrypt.compare as jest.Mock)
+        .mockResolvedValueOnce(true) // currentPassword match
+        .mockResolvedValueOnce(false); // newPassword distinct
+      (bcrypt.hash as jest.Mock).mockResolvedValueOnce('$2b$10$newhash');
+      mockUserRepo.save.mockResolvedValueOnce({ ...existingUser });
+
+      const result = await serviceWithSettings.changePassword('u1', {
+        currentPassword: 'oldpassword',
+        newPassword: 'newpassword123!',
+      });
+
+      expect(result).toEqual({ message: 'Password changed successfully' });
+      expect(mockSettingsService.validatePassword).toHaveBeenCalledWith(
+        'newpassword123!',
+      );
+      expect(mockSettingsService.resetFailedLogins).toHaveBeenCalledWith(
+        'user@example.com',
+      );
+    });
+
+    it('resetOwnerPassword() validates newPassword and resets failed logins on success', async () => {
+      const owner = {
+        id: 'o1',
+        email: 'owner@example.com',
+        role: UserRole.OWNER,
+        passwordHash: '$2b$10$oldhash',
+      };
+      mockUserRepo.findOne.mockResolvedValueOnce(owner);
+      (bcrypt.hash as jest.Mock).mockResolvedValueOnce('$2b$10$newhash');
+      mockUserRepo.save.mockResolvedValueOnce({ ...owner });
+
+      const result = await serviceWithSettings.resetOwnerPassword('o1', {
+        newPassword: 'newownerpass123!',
+      });
+
+      expect(result).toEqual({ message: 'Owner password reset successfully' });
+      expect(mockSettingsService.validatePassword).toHaveBeenCalledWith(
+        'newownerpass123!',
+      );
+      expect(mockSettingsService.resetFailedLogins).toHaveBeenCalledWith(
+        'owner@example.com',
+      );
+    });
+
+    it('createOwner() validates password with settingsService', async () => {
+      const dto = {
+        name: 'Owner Test',
+        email: 'owner-dyn@example.com',
+        password: 'relaxedpass',
+      };
+      mockUserRepo.findOne
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: 'owner-1', ...dto, role: UserRole.OWNER });
+      (bcrypt.hash as jest.Mock).mockResolvedValueOnce('$2b$10$hashed');
+      mockUserRepo.create.mockReturnValue({ id: 'owner-1', ...dto });
+      mockUserRepo.save.mockResolvedValueOnce({ id: 'owner-1', ...dto });
+
+      await serviceWithSettings.createOwner(dto);
+
+      expect(mockSettingsService.validatePassword).toHaveBeenCalledWith(
+        'relaxedpass',
       );
     });
   });
