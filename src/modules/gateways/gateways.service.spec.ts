@@ -11,6 +11,7 @@ import {
   BadRequestException,
   ForbiddenException,
 } from '@nestjs/common';
+import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
 interface DbErrorWithCode extends Error {
   code: string;
@@ -1183,7 +1184,7 @@ describe('GatewaysService', () => {
       expect(result).toHaveLength(1);
       expect(qb.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(gateway.district)) IN (:...subAdminDist)',
-        { subAdminDist: ['daun penh'] },
+        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 
@@ -1222,7 +1223,7 @@ describe('GatewaysService', () => {
       expect(stats.totalConnectedBins).toBe(12);
       expect(gatewayQb.where).toHaveBeenCalledWith(
         'LOWER(TRIM(gateway.district)) IN (:...dist)',
-        { dist: ['daun penh'] },
+        { dist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 
@@ -1260,7 +1261,7 @@ describe('GatewaysService', () => {
       expect(result.id).toBe('gw-dp');
       expect(qb.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(gateway.district)) IN (:...subAdminDist)',
-        { subAdminDist: ['daun penh'] },
+        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 

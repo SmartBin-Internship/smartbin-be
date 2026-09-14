@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -7,9 +8,21 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { FileInterceptor } from '@nestjs/platform-express';
+import {
+  ApiBearerAuth,
+  ApiBody,
+  ApiConsumes,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
+import { diskStorage } from 'multer';
+import { existsSync, mkdirSync } from 'fs';
+import { extname, join } from 'path';
 import { UserService } from './users.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
@@ -22,6 +35,14 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from './entities/user.entity';
 import { RequestUserWithDistrict } from '../../common/utils/district-jurisdiction.util';
 
+const avatarUploadDir = join(process.cwd(), 'uploads', 'avatars');
+
+function ensureAvatarDir() {
+  if (!existsSync(avatarUploadDir)) {
+    mkdirSync(avatarUploadDir, { recursive: true });
+  }
+}
+
 /**
  * General user profile & account management operations
  */
@@ -31,9 +52,6 @@ import { RequestUserWithDistrict } from '../../common/utils/district-jurisdictio
 export class UsersController {
   constructor(private readonly usersService: UserService) {}
 
-  /**
-   * Create new user account (Super Admin only)
-   */
   @ApiOperation({ summary: 'Create a new user account (Super Admin only)' })
   @Post()
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -42,9 +60,6 @@ export class UsersController {
     return this.usersService.create(createUserDto);
   }
 
-  /**
-   * Get authenticated user profile
-   */
   @ApiOperation({ summary: 'Get current authenticated user profile' })
   @Get('profile')
   @UseGuards(JwtAuthGuard)
@@ -52,9 +67,6 @@ export class UsersController {
     return this.usersService.getProfile(userId);
   }
 
-  /**
-   * Update user profile fields
-   */
   @ApiOperation({ summary: 'Update profile information' })
   @Patch('profile')
   @UseGuards(JwtAuthGuard)
@@ -66,8 +78,70 @@ export class UsersController {
   }
 
   /**
-   * Change account password
+   * Upload avatar from local computer
+   * POST /users/profile/avatar  (multipart field name: file)
    */
+  @ApiOperation({ summary: 'Upload profile avatar image' })
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        file: {
+          type: 'string',
+          format: 'binary',
+        },
+      },
+    },
+  })
+  @Post('profile/avatar')
+  @UseGuards(JwtAuthGuard)
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: diskStorage({
+        destination: (_req, _file, cb) => {
+          ensureAvatarDir();
+          cb(null, avatarUploadDir);
+        },
+        filename: (req, file, cb) => {
+          const userId =
+            (req as { user?: { userId?: string } }).user?.userId ?? 'user';
+          const ext = extname(file.originalname).toLowerCase() || '.jpg';
+          const safeExt = ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(
+            ext,
+          )
+            ? ext
+            : '.jpg';
+          cb(null, `${userId}-${Date.now()}${safeExt}`);
+        },
+      }),
+      limits: { fileSize: 2 * 1024 * 1024 },
+      fileFilter: (_req, file, cb) => {
+        const ok = [
+          'image/jpeg',
+          'image/png',
+          'image/webp',
+          'image/gif',
+        ].includes(file.mimetype);
+        if (!ok) {
+          return cb(
+            new BadRequestException(
+              'Only JPEG, PNG, WebP, or GIF images are allowed',
+            ),
+            false,
+          );
+        }
+        cb(null, true);
+      },
+    }),
+  )
+  async uploadAvatar(
+    @CurrentUser('userId') userId: string,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    return this.usersService.uploadAvatar(userId, file);
+  }
+
   @ApiOperation({ summary: 'Change account password' })
   @Patch('change-password')
   @UseGuards(JwtAuthGuard)
@@ -78,9 +152,6 @@ export class UsersController {
     return this.usersService.changePassword(userId, changePasswordDto);
   }
 
-  /**
-   * List all users (Super Admin or Sub-Admin scoped to district)
-   */
   @ApiOperation({
     summary: 'List all users (Super Admin or Sub-Admin scoped to district)',
   })
@@ -91,9 +162,6 @@ export class UsersController {
     return this.usersService.findAll(currentUser);
   }
 
-  /**
-   * Get specific user by ID (Super Admin or Sub-Admin scoped to district)
-   */
   @ApiOperation({
     summary:
       'Get specific user details by ID (Super Admin or Sub-Admin scoped to district)',
@@ -108,9 +176,6 @@ export class UsersController {
     return this.usersService.findOne(id, currentUser);
   }
 
-  /**
-   * Update specific user details (Super Admin or Sub-Admin within district)
-   */
   @ApiOperation({
     summary:
       'Update specific user details (Super Admin or Sub-Admin within district)',
@@ -132,9 +197,6 @@ export class UsersController {
     );
   }
 
-  /**
-   * Delete specific user (Super Admin or Sub-Admin within district)
-   */
   @ApiOperation({
     summary: 'Delete specific user (Super Admin or Sub-Admin within district)',
   })

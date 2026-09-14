@@ -6,6 +6,9 @@ import {
   buildDistrictWhereClause,
   isMatchingDistrict,
   assertDistrictJurisdiction,
+  matchKnownDistrict,
+  toCanonicalDistrictName,
+  extractDistrictFromLocation,
 } from './district-jurisdiction.util';
 
 describe('DistrictJurisdictionUtil', () => {
@@ -34,6 +37,77 @@ describe('DistrictJurisdictionUtil', () => {
       const stuengMeanChey = toCanonicalDistrictId('Stueng Mean Chey');
       expect(meanChey).not.toEqual(stuengMeanChey);
     });
+
+    it('should normalize transliteration aliases like Tuol/Toul Kork and BKK', () => {
+      expect(toCanonicalDistrictId('Tuol Kork')).toBe('toul kork');
+      expect(toCanonicalDistrictId('Khan Tuol Kork')).toBe('toul kork');
+      expect(toCanonicalDistrictId('Tuol Kouk')).toBe('toul kork');
+      expect(toCanonicalDistrictId('Doun Penh')).toBe('daun penh');
+      expect(toCanonicalDistrictId('BKK1')).toBe('boeung keng kang');
+      expect(toCanonicalDistrictId('Boeung Keng Kang')).toBe(
+        'boeung keng kang',
+      );
+    });
+  });
+
+  describe('matchKnownDistrict', () => {
+    it('should match canonical and aliased district names', () => {
+      expect(matchKnownDistrict('Daun Penh')).toBe('Daun Penh');
+      expect(matchKnownDistrict('Khan Daun Penh')).toBe('Daun Penh');
+      expect(matchKnownDistrict('Tuol Kork')).toBe('Toul Kork');
+      expect(matchKnownDistrict('tuol kouk')).toBe('Toul Kork');
+      expect(matchKnownDistrict('doun penh')).toBe('Daun Penh');
+      expect(matchKnownDistrict('BKK1')).toBe('Boeung Keng Kang');
+    });
+
+    it('should return null for unknown district / location strings', () => {
+      expect(matchKnownDistrict(null)).toBeNull();
+      expect(matchKnownDistrict('')).toBeNull();
+      expect(matchKnownDistrict('Building A, Rooftop Sector 1')).toBeNull();
+      expect(matchKnownDistrict('Riverside Walk')).toBeNull();
+    });
+  });
+
+  describe('toCanonicalDistrictName', () => {
+    it('should return Title Case canonical name for known districts', () => {
+      expect(toCanonicalDistrictName('tuol kork')).toBe('Toul Kork');
+      expect(toCanonicalDistrictName('Khan Tuol Kork')).toBe('Toul Kork');
+      expect(toCanonicalDistrictName('doun penh')).toBe('Daun Penh');
+      expect(toCanonicalDistrictName('bkk1')).toBe('Boeung Keng Kang');
+    });
+
+    it('should clean prefix for unknown districts', () => {
+      expect(toCanonicalDistrictName('Khan Custom Area')).toBe('Custom Area');
+      expect(toCanonicalDistrictName('District 1')).toBe('District 1');
+    });
+  });
+
+  describe('extractDistrictFromLocation', () => {
+    it('should extract district from bullet, hyphen, comma, or mention patterns', () => {
+      expect(
+        extractDistrictFromLocation('Khan Daun Penh • (Embassy of Canada)'),
+      ).toBe('Daun Penh');
+      expect(extractDistrictFromLocation('Route 01 - Daun Penh')).toBe(
+        'Daun Penh',
+      );
+      expect(
+        extractDistrictFromLocation('Central Market, Khan Daun Penh'),
+      ).toBe('Daun Penh');
+      expect(extractDistrictFromLocation('Building A, Sen Sok')).toBe(
+        'Sen Sok',
+      );
+      expect(extractDistrictFromLocation('Khan Tuol Kork • (Street 528)')).toBe(
+        'Toul Kork',
+      );
+    });
+
+    it('should return null when location does not match a known district', () => {
+      expect(extractDistrictFromLocation('  Riverside Walk  ')).toBeNull();
+      expect(
+        extractDistrictFromLocation('Building A, Rooftop Sector 1'),
+      ).toBeNull();
+      expect(extractDistrictFromLocation('Headquarters Office')).toBeNull();
+    });
   });
 
   describe('getCanonicalDistrictVariants', () => {
@@ -41,8 +115,28 @@ describe('DistrictJurisdictionUtil', () => {
       expect(getCanonicalDistrictVariants(null)).toEqual([]);
     });
 
-    it('should return array with single canonical ID', () => {
-      expect(getCanonicalDistrictVariants('Daun Penh')).toEqual(['daun penh']);
+    it('should return all alias and prefix variants for Toul Kork', () => {
+      const variants = getCanonicalDistrictVariants('Tuol Kork');
+      expect(variants).toContain('toul kork');
+      expect(variants).toContain('tuol kork');
+      expect(variants).toContain('khan toul kork');
+      expect(variants).toContain('khan tuol kork');
+    });
+
+    it('should return all alias and prefix variants for Daun Penh', () => {
+      const variants = getCanonicalDistrictVariants('Daun Penh');
+      expect(variants).toContain('daun penh');
+      expect(variants).toContain('doun penh');
+      expect(variants).toContain('khan daun penh');
+      expect(variants).toContain('khan doun penh');
+    });
+
+    it('should return all alias and prefix variants for Boeung Keng Kang', () => {
+      const variants = getCanonicalDistrictVariants('BKK1');
+      expect(variants).toContain('boeung keng kang');
+      expect(variants).toContain('bkk');
+      expect(variants).toContain('bkk1');
+      expect(variants).toContain('khan bkk1');
     });
   });
 
@@ -51,7 +145,7 @@ describe('DistrictJurisdictionUtil', () => {
       expect(buildDistrictWhereClause('bin.district', 'dist', null)).toBeNull();
     });
 
-    it('should build correct SQL and params', () => {
+    it('should build correct SQL and params with all variants', () => {
       const result = buildDistrictWhereClause(
         'bin.district',
         'subAdminDist',
@@ -61,7 +155,9 @@ describe('DistrictJurisdictionUtil', () => {
       expect(result!.sql).toBe(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
       );
-      expect(result!.params).toEqual({ subAdminDist: ['daun penh'] });
+      expect(result!.params.subAdminDist).toEqual(
+        getCanonicalDistrictVariants('Daun Penh'),
+      );
     });
   });
 

@@ -14,6 +14,8 @@ import {
   DataSource,
   EntityManager,
 } from 'typeorm';
+import { promises as fs } from 'fs';
+import * as path from 'path';
 import { User, UserRole } from './entities/user.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { CreateUserDto } from './dto/create-user.dto';
@@ -32,6 +34,8 @@ import {
   getCanonicalDistrictVariants,
   isMatchingDistrict,
   toCanonicalDistrictId,
+  extractDistrictFromLocation,
+  toCanonicalDistrictName,
   RequestUserWithDistrict,
 } from '../../common/utils/district-jurisdiction.util';
 import { UserRole as CommonUserRole } from '../../common/enums/role.enum';
@@ -108,6 +112,13 @@ export class UserService {
 
     const hashedPassword = await bcrypt.hash(createUserDto.password, 10);
 
+    let finalDistrict = createUserDto.district?.trim() || null;
+    if (finalDistrict) {
+      finalDistrict = toCanonicalDistrictName(finalDistrict) || finalDistrict;
+    } else if (createUserDto.location) {
+      finalDistrict = extractDistrictFromLocation(createUserDto.location);
+    }
+
     const user = this.userRepository.create({
       name: createUserDto.name,
       email,
@@ -116,7 +127,7 @@ export class UserService {
       phone: createUserDto.phone || null,
       avatar_url: createUserDto.avatar_url || null,
       location: createUserDto.location || null,
-      district: createUserDto.district || createUserDto.location || null,
+      district: finalDistrict,
     });
 
     const savedUser = await this.userRepository.save(user);
@@ -299,6 +310,147 @@ export class UserService {
     return this.findOne(userId);
   }
 
+  /**
+   * Save uploaded avatar to disk and update user.avatar_url
+   * Used by POST /users/profile/avatar (multer)
+   *
+   * - Stores relative URL `/uploads/avatars/...` (no localhost in DB)
+   * - Validates real image bytes (magic header), not only Content-Type
+   * - Deletes new file if DB save fails
+   * - Removes previous managed avatar only if filename is owned by this user
+   *   (prefix = `${userId}-`) so a forged paste-link cannot delete others' files
+   */
+  async uploadAvatar(userId: string, file: Express.Multer.File): Promise<User> {
+    if (!file?.path) {
+      throw new BadRequestException('Avatar file is required');
+    }
+
+    const removeFile = async (filePath: string | undefined) => {
+      if (!filePath) return;
+      try {
+        await fs.unlink(filePath);
+      } catch {
+        // ignore missing file
+      }
+    };
+
+    try {
+      const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+      if (!allowed.includes(file.mimetype)) {
+        await removeFile(file.path);
+        throw new BadRequestException(
+          'Only JPEG, PNG, WebP, or GIF images are allowed',
+        );
+      }
+
+      const maxBytes = 2 * 1024 * 1024; // 2 MB
+      if (file.size > maxBytes) {
+        await removeFile(file.path);
+        throw new BadRequestException('Avatar must be 2MB or smaller');
+      }
+
+      // Validate real image content (magic bytes), not only client MIME
+      const header = Buffer.alloc(12);
+      const fh = await fs.open(file.path, 'r');
+      try {
+        await fh.read(header, 0, 12, 0);
+      } finally {
+        await fh.close();
+      }
+
+      const isJpeg =
+        header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+      const isPng =
+        header[0] === 0x89 &&
+        header[1] === 0x50 &&
+        header[2] === 0x4e &&
+        header[3] === 0x47;
+      const isGif =
+        header[0] === 0x47 &&
+        header[1] === 0x49 &&
+        header[2] === 0x46 &&
+        header[3] === 0x38;
+      const isWebp =
+        header[0] === 0x52 &&
+        header[1] === 0x49 &&
+        header[2] === 0x46 &&
+        header[3] === 0x46 &&
+        header[8] === 0x57 &&
+        header[9] === 0x45 &&
+        header[10] === 0x42 &&
+        header[11] === 0x50;
+
+      if (!isJpeg && !isPng && !isGif && !isWebp) {
+        await removeFile(file.path);
+        throw new BadRequestException(
+          'File content is not a valid JPEG, PNG, WebP, or GIF image',
+        );
+      }
+
+      // Relative path — works locally and in deploy without a domain.
+      // Absolute URL only when APP_PUBLIC_URL is set and is NOT localhost.
+      const publicBase = process.env.APP_PUBLIC_URL?.replace(/\/$/, '');
+      const relativePath = `/uploads/avatars/${file.filename}`;
+      const avatarUrl =
+        publicBase && !/localhost|127\.0\.0\.1/i.test(publicBase)
+          ? `${publicBase}${relativePath}`
+          : relativePath;
+
+      const user = await this.userRepository.findOne({ where: { id: userId } });
+      if (!user) {
+        await removeFile(file.path);
+        throw new NotFoundException('User profile not found');
+      }
+
+      const previousUrl = user.avatar_url;
+
+      user.avatar_url = avatarUrl;
+      try {
+        await this.userRepository.save(user);
+      } catch (err) {
+        await removeFile(file.path);
+        throw err;
+      }
+
+      // Only delete previous file if it is a managed local avatar owned by this user
+      // Filename pattern from multer: `${userId}-${Date.now()}${ext}`
+      if (previousUrl) {
+        const prevName = previousUrl.split('/').pop();
+        const isManagedLocal =
+          !!prevName &&
+          (previousUrl.startsWith('/uploads/avatars/') ||
+            previousUrl.includes('/uploads/avatars/'));
+        const ownedByCurrentUser =
+          !!prevName && prevName.startsWith(`${userId}-`);
+
+        if (
+          isManagedLocal &&
+          ownedByCurrentUser &&
+          prevName !== file.filename
+        ) {
+          const prevPath = path.join(
+            process.cwd(),
+            'uploads',
+            'avatars',
+            prevName,
+          );
+          await removeFile(prevPath);
+        }
+      }
+
+      return this.findOne(userId);
+    } catch (err) {
+      if (
+        err instanceof BadRequestException ||
+        err instanceof NotFoundException
+      ) {
+        throw err;
+      }
+      await removeFile(file.path);
+      throw err;
+    }
+  }
+
   async changePassword(
     userId: string,
     dto: ChangePasswordDto,
@@ -358,7 +510,11 @@ export class UserService {
     }
 
     let effectiveLocation = dto.location?.trim() || null;
-    let effectiveDistrict = dto.district?.trim() || effectiveLocation;
+    const rawDist =
+      dto.district?.trim() || extractDistrictFromLocation(effectiveLocation);
+    let effectiveDistrict = rawDist
+      ? toCanonicalDistrictName(rawDist) || rawDist
+      : null;
 
     if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
       if (dto.district === null) {
@@ -380,7 +536,8 @@ export class UserService {
           `Forbidden: You do not have permission to create an owner outside your designated district (${subAdminDistrict})`,
         );
       }
-      effectiveDistrict = subAdminDistrict;
+      effectiveDistrict =
+        toCanonicalDistrictName(subAdminDistrict) || subAdminDistrict;
       effectiveLocation = effectiveLocation || subAdminDistrict;
     }
 
@@ -652,7 +809,10 @@ export class UserService {
     if (dto.location !== undefined) {
       owner.location = dto.location || null;
       if (currentUser?.role === CommonUserRole.SUB_ADMIN) {
-        owner.district = currentUser.district || null;
+        owner.district =
+          toCanonicalDistrictName(currentUser.district) ||
+          currentUser.district ||
+          null;
       }
     }
     if (dto.isActive !== undefined) owner.isActive = dto.isActive;

@@ -21,6 +21,7 @@ import {
   SortOrder,
 } from './dto/query-alerts.dto';
 import { ExportFormat } from './dto/export-alerts.dto';
+import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
 describe('AlertsService', () => {
   let service: AlertsService;
@@ -793,7 +794,7 @@ describe('AlertsService', () => {
 
       expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
         'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
-        { subAdminDist: ['daun penh'] },
+        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 

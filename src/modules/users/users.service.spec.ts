@@ -11,6 +11,7 @@ import * as bcrypt from 'bcrypt';
 import { UserService } from './users.service';
 import { User, UserRole } from './entities/user.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
+import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
 jest.mock('bcrypt');
 
@@ -333,7 +334,7 @@ describe('UserService', () => {
       expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
         "(LOWER(TRIM(user.district)) IN (:...variants) OR ((user.district IS NULL OR TRIM(user.district) = '') AND (LOWER(TRIM(user.location)) IN (:...variants) OR EXISTS (SELECT 1 FROM smart_bins sb WHERE sb.owner_id = user.id AND sb.deleted_at IS NULL AND LOWER(TRIM(sb.district)) IN (:...variants)))))",
         expect.objectContaining({
-          variants: ['daun penh'],
+          variants: getCanonicalDistrictVariants('Daun Penh'),
         }),
       );
       expect(result).toEqual([{ id: 'u1', district: 'Daun Penh' }]);
@@ -611,11 +612,11 @@ describe('UserService', () => {
         'user.smartBins',
         'bin',
         'bin.deletedAt IS NULL AND LOWER(TRIM(bin.district)) IN (:...subAdminBinDist)',
-        { subAdminBinDist: ['daun penh'] },
+        { subAdminBinDist: getCanonicalDistrictVariants('Daun Penh') },
       );
       expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
         "(LOWER(TRIM(user.district)) IN (:...subAdminDist) OR ((user.district IS NULL OR TRIM(user.district) = '') AND (LOWER(TRIM(user.location)) IN (:...subAdminDist) OR EXISTS (SELECT 1 FROM smart_bins sb WHERE sb.owner_id = user.id AND sb.deleted_at IS NULL AND LOWER(TRIM(sb.district)) IN (:...subAdminDist)))))",
-        { subAdminDist: ['daun penh'] },
+        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 
@@ -695,7 +696,7 @@ describe('UserService', () => {
         'user.smartBins',
         'bin',
         'bin.deletedAt IS NULL AND LOWER(TRIM(bin.district)) IN (:...subAdminBinDist)',
-        { subAdminBinDist: ['daun penh'] },
+        { subAdminBinDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
 
