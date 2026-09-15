@@ -12,7 +12,11 @@ import * as bcrypt from 'bcrypt';
 import { User, UserRole } from '../users/entities/user.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { BinStatus, BinStatusEnum } from '../bins/entities/bin-status.entity';
-import { Alert, AlertType } from '../alerts/entities/alert.entity';
+import {
+  Alert,
+  AlertType,
+  getDefaultSeverityForType,
+} from '../alerts/entities/alert.entity';
 import { CollectionLog } from './entities/collection_log.entity';
 import { CreateCollectorDto } from './dto/create-collector.dto';
 import { UpdateCollectorDto } from './dto/update-collector.dto';
@@ -392,6 +396,25 @@ export class CollectorsService {
         },
       );
 
+      // 4.5 Notify owner: bin was collected.
+      // This alert must remain ACTIVE (isResolved: false) so it appears on
+      // owner-facing unresolved/active alert endpoints.
+      const binName = bin.name || dto.binId;
+      const collectorName = collector.name || 'a collector';
+      const noteSuffix =
+        dto.notes && dto.notes.trim() ? ` Note: ${dto.notes.trim()}` : '';
+
+      const collectedAlert = transactionalEntityManager.create(Alert, {
+        binId: dto.binId,
+        type: AlertType.BIN_COLLECTED,
+        severity: getDefaultSeverityForType(AlertType.BIN_COLLECTED),
+        message: `Bin "${binName}" was collected by ${collectorName}.${noteSuffix}`,
+        isResolved: false,
+        isAcknowledged: false,
+        triggeredAt: new Date(),
+      });
+      await transactionalEntityManager.save(collectedAlert);
+
       return savedLog;
     });
   }
@@ -407,7 +430,12 @@ export class CollectorsService {
       .createQueryBuilder('log')
       .leftJoinAndSelect('log.bin', 'bin')
       .leftJoin('log.collector', 'collector')
-      .addSelect(['collector.id', 'collector.name', 'collector.email'])
+      .addSelect([
+        'collector.id',
+        'collector.name',
+        'collector.email',
+        'collector.phone',
+      ])
       .leftJoin('log.owner', 'owner')
       .addSelect(['owner.id', 'owner.name']);
 
