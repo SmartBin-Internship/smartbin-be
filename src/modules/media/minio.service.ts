@@ -1,12 +1,53 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   OnModuleInit,
+  PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
+import { lookup } from 'dns/promises';
+import { isIP } from 'net';
 import { BucketItem, Client } from 'minio';
+
+/** Mirrors the multipart upload limit in MediaController (10MB). */
+export const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
+
+/** How long a single remote-image fetch may run before it is aborted. */
+const REMOTE_FETCH_TIMEOUT_MS = 10_000;
+
+/** Redirect hops allowed while fetching a remote image (see uploadFromUrl). */
+const MAX_REMOTE_REDIRECTS = 5;
+
+/**
+ * True when `address` (an IPv4/IPv6 literal, as returned by DNS resolution)
+ * falls inside a loopback, private, link-local, or "this network" range.
+ * Used to stop the "add image from URL" feature from being used as an SSRF
+ * pivot against the server's own host or internal network (e.g. a cloud
+ * metadata endpoint at 169.254.169.254).
+ */
+function isDisallowedAddress(address: string): boolean {
+  const ipv4 = address.startsWith('::ffff:') ? address.slice(7) : address;
+
+  if (isIP(ipv4) === 4) {
+    const [a, b] = ipv4.split('.').map(Number);
+    if (a === 127) return true; // loopback
+    if (a === 10) return true; // private
+    if (a === 172 && b >= 16 && b <= 31) return true; // private
+    if (a === 192 && b === 168) return true; // private
+    if (a === 169 && b === 254) return true; // link-local, incl. cloud metadata
+    if (a === 0) return true; // "this network"
+    return false;
+  }
+
+  const lower = address.toLowerCase();
+  if (lower === '::1') return true; // loopback
+  if (lower.startsWith('fe80:')) return true; // link-local
+  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // unique local
+  return false;
+}
 
 /**
  * Sniff the leading magic bytes of an upload and return the canonical MIME
@@ -201,13 +242,105 @@ export class MinioService implements OnModuleInit {
   }
 
   async upload(file: Express.Multer.File): Promise<UploadedMedia> {
+    return this.storeBuffer(file.buffer, file.originalname);
+  }
+
+  /**
+   * Fetch a remote image server-side and store it in MinIO, so "add from
+   * URL" ends up backed by the same bucket as a direct upload instead of
+   * just linking to (and trusting the uptime of) a third-party URL.
+   */
+  async uploadFromUrl(rawUrl: string, name?: string): Promise<UploadedMedia> {
+    const { response, finalUrl } = await this.fetchRemoteImage(rawUrl);
+
+    if (!response.ok) {
+      throw new BadRequestException(
+        `That URL returned HTTP ${response.status}`,
+      );
+    }
+
+    const contentLength = Number(response.headers.get('content-length'));
+    if (contentLength > MAX_FILE_SIZE_BYTES) {
+      throw new PayloadTooLargeException(
+        `Remote image exceeds the ${MAX_FILE_SIZE_BYTES} byte limit`,
+      );
+    }
+
+    const buffer = await this.readBodyWithLimit(response, MAX_FILE_SIZE_BYTES);
+
+    const pathName = decodeURIComponent(
+      new URL(finalUrl).pathname.split('/').pop() ?? '',
+    );
+    const originalName = name?.trim() || pathName || 'remote-image';
+
+    return this.storeBuffer(buffer, originalName);
+  }
+
+  /**
+   * Fetches `rawUrl`, following redirects manually (rather than letting
+   * fetch auto-follow them) so each hop's target is re-validated by
+   * `validateRemoteImageUrl` before it is requested — otherwise a URL that
+   * passes the initial SSRF check could 302 the server straight into an
+   * internal address.
+   */
+  private async fetchRemoteImage(
+    rawUrl: string,
+  ): Promise<{ response: Response; finalUrl: string }> {
+    let currentUrl = await this.validateRemoteImageUrl(rawUrl);
+
+    for (let redirects = 0; ; redirects++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(
+        () => controller.abort(),
+        REMOTE_FETCH_TIMEOUT_MS,
+      );
+      timeout.unref?.();
+
+      let response: Response;
+      try {
+        response = await fetch(currentUrl, {
+          signal: controller.signal,
+          redirect: 'manual',
+        });
+      } catch (error) {
+        throw new BadRequestException(
+          `Could not fetch that URL: ${(error as Error).message}`,
+        );
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new BadRequestException(
+            'That URL redirected without a Location header.',
+          );
+        }
+        if (redirects >= MAX_REMOTE_REDIRECTS) {
+          throw new BadRequestException('That URL redirected too many times.');
+        }
+        currentUrl = await this.validateRemoteImageUrl(
+          new URL(location, currentUrl).toString(),
+        );
+        continue;
+      }
+
+      return { response, finalUrl: currentUrl };
+    }
+  }
+
+  private async storeBuffer(
+    buffer: Buffer,
+    originalname: string,
+  ): Promise<UploadedMedia> {
     await this.ensureBucket();
 
     // Never trust the client-supplied mimetype/extension: these objects are
     // served straight from a public URL, so a mislabelled upload (e.g. GIF
     // bytes sent as text/html) would otherwise be persisted and served as
     // active content. Derive both from the file's magic bytes instead.
-    const detected = detectImageType(file.buffer);
+    const detected = detectImageType(buffer);
     if (!detected) {
       throw new UnsupportedMediaTypeException(
         'Unsupported image format — only PNG, JPEG, GIF and WebP are allowed',
@@ -216,25 +349,122 @@ export class MinioService implements OnModuleInit {
 
     const key = `${randomUUID()}${detected.extension}`;
 
-    await this.client.putObject(this.bucket, key, file.buffer, file.size, {
+    await this.client.putObject(this.bucket, key, buffer, buffer.length, {
       'Content-Type': detected.mimeType,
       // Object keys are random UUIDs, so the original filename is stashed
       // as metadata purely so list() can display something meaningful.
-      'X-Amz-Meta-Original-Name': encodeURIComponent(file.originalname),
+      'X-Amz-Meta-Original-Name': encodeURIComponent(originalname),
     });
 
     return {
       key,
       url: `${this.publicUrl}/${key}`,
-      name: file.originalname,
+      name: originalname,
       mimeType: detected.mimeType,
-      size: file.size,
+      size: buffer.length,
     };
+  }
+
+  /**
+   * Reads a fetch Response body up to `maxBytes`, aborting the stream the
+   * moment it is exceeded rather than buffering an unbounded download —
+   * a malicious or misconfigured URL cannot skip the size check by
+   * omitting/understating its Content-Length header.
+   */
+  private async readBodyWithLimit(
+    response: Response,
+    maxBytes: number,
+  ): Promise<Buffer> {
+    const reader = response.body?.getReader();
+    if (!reader) {
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.length > maxBytes) {
+        throw new PayloadTooLargeException(
+          `Remote image exceeds the ${maxBytes} byte limit`,
+        );
+      }
+      return buffer;
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new PayloadTooLargeException(
+          `Remote image exceeds the ${maxBytes} byte limit`,
+        );
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /**
+   * Parses and resolves `rawUrl`, rejecting anything that isn't a plain
+   * http(s) URL pointing at a public address. This is the SSRF guard for
+   * "add from URL": without it, a privileged CMS user could point the
+   * server at internal services (e.g. a cloud metadata endpoint) and have
+   * the response stored as a "downloaded image".
+   */
+  private async validateRemoteImageUrl(rawUrl: string): Promise<string> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new BadRequestException('Enter a valid image URL.');
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new BadRequestException(
+        'Only http:// and https:// URLs are supported.',
+      );
+    }
+
+    // The WHATWG URL parser keeps IPv6 literals bracketed in `hostname`
+    // (e.g. "[::1]"), which `isIP`/`dns.lookup` don't recognise — strip the
+    // brackets so a bracketed literal is treated as the IP it is.
+    const hostname = parsed.hostname.replace(/^\[(.+)\]$/, '$1');
+    let addresses: string[];
+    try {
+      addresses = isIP(hostname)
+        ? [hostname]
+        : (await lookup(hostname, { all: true })).map((entry) => entry.address);
+    } catch {
+      throw new BadRequestException('That URL host could not be resolved.');
+    }
+
+    if (addresses.length === 0 || addresses.some(isDisallowedAddress)) {
+      throw new BadRequestException(
+        'That URL points to a disallowed or internal address.',
+      );
+    }
+
+    return parsed.toString();
   }
 
   async remove(key: string): Promise<void> {
     await this.ensureBucket();
     await this.client.removeObject(this.bucket, key);
+  }
+
+  /**
+   * Whether `key` currently exists in the bucket — used to reject a content
+   * save that references a media key which has already been deleted (see
+   * CmsService.assertReferencedMediaKeysExist).
+   */
+  async exists(key: string): Promise<boolean> {
+    await this.ensureBucket();
+    try {
+      await this.client.statObject(this.bucket, key);
+      return true;
+    } catch (error) {
+      if (isObjectGoneError(error)) return false;
+      throw error;
+    }
   }
 
   async list(): Promise<StoredMedia[]> {

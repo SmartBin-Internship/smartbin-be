@@ -22,6 +22,51 @@ jest.mock('crypto', () => ({
   randomUUID: () => 'fixed-uuid',
 }));
 
+jest.mock('dns/promises', () => ({ lookup: jest.fn() }));
+import { lookup as dnsLookup } from 'dns/promises';
+const dnsMock = { lookup: dnsLookup as jest.Mock };
+
+/** Builds a minimal fetch Response stub for uploadFromUrl's tests. */
+function fakeRemoteResponse(options: {
+  ok?: boolean;
+  status?: number;
+  headers?: Record<string, string>;
+  bodyChunks?: Buffer[];
+  noBody?: boolean;
+}): Response {
+  const headers = new Map(
+    Object.entries(options.headers ?? {}).map(([k, v]) => [
+      k.toLowerCase(),
+      v,
+    ]),
+  );
+  const chunks = options.bodyChunks ?? [];
+  let index = 0;
+
+  return {
+    ok: options.ok ?? true,
+    status: options.status ?? 200,
+    headers: { get: (key: string) => headers.get(key.toLowerCase()) ?? null },
+    body: options.noBody
+      ? undefined
+      : {
+          getReader: () => ({
+            read: async () => {
+              if (index < chunks.length) {
+                return { done: false, value: chunks[index++] };
+              }
+              return { done: true, value: undefined };
+            },
+            cancel: async () => {},
+          }),
+        },
+    arrayBuffer: async () => {
+      const buf = Buffer.concat(chunks);
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  } as unknown as Response;
+}
+
 type StreamHandlers = {
   data?: (obj: unknown) => void;
   end?: () => void;
@@ -307,6 +352,273 @@ describe('MinioService', () => {
       ).rejects.toThrow(/Unsupported image format/);
 
       expect(mockClient.putObject).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('uploadFromUrl', () => {
+    let fetchMock: jest.Mock;
+
+    beforeEach(() => {
+      fetchMock = jest.fn();
+      global.fetch = fetchMock as unknown as typeof fetch;
+      dnsMock.lookup.mockReset();
+      mockClient.putObject.mockResolvedValue(undefined);
+    });
+
+    it('rejects an unparsable URL without calling fetch', async () => {
+      const service = await build();
+
+      await expect(service.uploadFromUrl('not a url')).rejects.toThrow(
+        /valid image URL/,
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects a non-http(s) protocol', async () => {
+      const service = await build();
+
+      await expect(
+        service.uploadFromUrl('ftp://example.com/a.png'),
+      ).rejects.toThrow(/http:\/\/ and https:\/\//);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['127.0.0.1', 'loopback'],
+      ['10.0.0.5', 'private 10/8'],
+      ['172.16.0.5', 'private 172.16/12'],
+      ['192.168.1.5', 'private 192.168/16'],
+      ['169.254.169.254', 'link-local / cloud metadata'],
+      ['0.0.0.1', '"this network"'],
+    ])('rejects an IP-literal host resolving to %s (%s)', async (ip) => {
+      const service = await build();
+
+      await expect(
+        service.uploadFromUrl(`http://${ip}/a.png`),
+      ).rejects.toThrow(/disallowed or internal address/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each(['::1', 'fe80::1', 'fc00::1', 'fd12::1'])(
+      'rejects an IPv6-literal host resolving to %s',
+      async (ip) => {
+        const service = await build();
+
+        await expect(
+          service.uploadFromUrl(`http://[${ip}]/a.png`),
+        ).rejects.toThrow(/disallowed or internal address/);
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects a hostname that resolves to a private address via DNS', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '10.1.2.3', family: 4 }]);
+
+      await expect(
+        service.uploadFromUrl('http://internal.example.com/a.png'),
+      ).rejects.toThrow(/disallowed or internal address/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects a hostname that fails to resolve', async () => {
+      const service = await build();
+      dnsMock.lookup.mockRejectedValue(new Error('ENOTFOUND'));
+
+      await expect(
+        service.uploadFromUrl('http://nowhere.example.com/a.png'),
+      ).rejects.toThrow(/could not be resolved/);
+    });
+
+    it('fetches, detects and stores a public image URL, naming it from the path', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }),
+      );
+
+      const result = await service.uploadFromUrl(
+        'http://example.com/banners/hero.png',
+      );
+
+      expect(result).toMatchObject({
+        key: 'fixed-uuid.png',
+        name: 'hero.png',
+        mimeType: 'image/png',
+      });
+      expect(mockClient.putObject).toHaveBeenCalledWith(
+        'smartbin-media',
+        'fixed-uuid.png',
+        expect.any(Buffer),
+        PNG_BYTES.length,
+        expect.objectContaining({ 'Content-Type': 'image/png' }),
+      );
+    });
+
+    it('prefers an explicit name over the URL path', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }),
+      );
+
+      const result = await service.uploadFromUrl(
+        'http://example.com/banners/hero.png',
+        'custom-name.png',
+      );
+
+      expect(result.name).toBe('custom-name.png');
+    });
+
+    it('falls back to a generic name when the URL has no path segment', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }),
+      );
+
+      const result = await service.uploadFromUrl('http://example.com/');
+
+      expect(result.name).toBe('remote-image');
+    });
+
+    it('follows a same-origin redirect and re-validates the target', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock
+        .mockResolvedValueOnce(
+          fakeRemoteResponse({
+            status: 302,
+            headers: { location: 'http://example.com/final.png' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }),
+        );
+
+      const result = await service.uploadFromUrl(
+        'http://example.com/redirect',
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(result.name).toBe('final.png');
+    });
+
+    it('rejects a redirect into a disallowed address', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValueOnce(
+        fakeRemoteResponse({
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data' },
+        }),
+      );
+
+      await expect(
+        service.uploadFromUrl('http://example.com/redirect'),
+      ).rejects.toThrow(/disallowed or internal address/);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a redirect with no Location header', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValueOnce(fakeRemoteResponse({ status: 302 }));
+
+      await expect(
+        service.uploadFromUrl('http://example.com/redirect'),
+      ).rejects.toThrow(/redirected without a Location/);
+    });
+
+    it('rejects a URL that redirects too many times', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({
+          status: 302,
+          headers: { location: 'http://example.com/next' },
+        }),
+      );
+
+      await expect(
+        service.uploadFromUrl('http://example.com/start'),
+      ).rejects.toThrow(/redirected too many times/);
+    });
+
+    it('rejects a non-2xx, non-redirect response', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({ ok: false, status: 404 }),
+      );
+
+      await expect(
+        service.uploadFromUrl('http://example.com/missing.png'),
+      ).rejects.toThrow(/HTTP 404/);
+    });
+
+    it('rejects a network error while fetching', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockRejectedValue(new Error('ECONNRESET'));
+
+      await expect(
+        service.uploadFromUrl('http://example.com/a.png'),
+      ).rejects.toThrow(/Could not fetch that URL/);
+    });
+
+    it('rejects a Content-Length above the size limit before reading the body', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({
+          headers: { 'content-length': String(11 * 1024 * 1024) },
+        }),
+      );
+
+      await expect(
+        service.uploadFromUrl('http://example.com/huge.png'),
+      ).rejects.toThrow(/exceeds the .* byte limit/);
+    });
+
+    it('aborts a stream that exceeds the size limit despite a missing Content-Length', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      const oversizedChunk = Buffer.alloc(11 * 1024 * 1024, 1);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({ bodyChunks: [oversizedChunk] }),
+      );
+
+      await expect(
+        service.uploadFromUrl('http://example.com/huge.png'),
+      ).rejects.toThrow(/exceeds the .* byte limit/);
+      expect(mockClient.putObject).not.toHaveBeenCalled();
+    });
+
+    it('reads the body via arrayBuffer() when the response has no stream reader', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({ bodyChunks: [PNG_BYTES], noBody: true }),
+      );
+
+      const result = await service.uploadFromUrl('http://example.com/a.png');
+
+      expect(result.mimeType).toBe('image/png');
+    });
+
+    it('rejects an unsupported image format fetched from a URL', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({
+          bodyChunks: [Buffer.from('<!doctype html>not an image')],
+        }),
+      );
+
+      await expect(
+        service.uploadFromUrl('http://example.com/a.png'),
+      ).rejects.toThrow(/Unsupported image format/);
     });
   });
 

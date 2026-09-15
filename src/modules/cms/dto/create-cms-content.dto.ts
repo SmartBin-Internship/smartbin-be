@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsEnum,
   IsISO8601,
+  IsObject,
   IsOptional,
   IsString,
   MaxLength,
@@ -93,4 +94,14 @@ export class CreateCmsContentDto {
   @IsOptional()
   @IsISO8601()
   endDate?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Arbitrary per-field map for the admin page-section editor (e.g. { eyebrow, title, slides })',
+    type: 'object',
+    additionalProperties: true,
+  })
+  @IsOptional()
+  @IsObject()
+  fields?: Record<string, string>;
 }

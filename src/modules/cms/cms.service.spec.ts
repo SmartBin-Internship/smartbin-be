@@ -1,11 +1,16 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { CmsService } from './cms.service';
 import { CmsContent, CmsPublishPage } from './entities/cms-content.entity';
 import { CmsFaq } from './entities/cms-faq.entity';
 import { CmsProduct, CmsProductStatus } from './entities/cms-product.entity';
 import { PublicProductSort } from './dto/query-public-products.dto';
+import { MinioService } from '../media/minio.service';
 
 describe('CmsService', () => {
   let service: CmsService;
@@ -19,7 +24,7 @@ describe('CmsService', () => {
   };
 
   const repoStub = () => ({
-    find: jest.fn(),
+    find: jest.fn().mockResolvedValue([]),
     findOne: jest.fn(),
     create: jest.fn((dto: unknown) => dto),
     save: jest.fn((entity: unknown) => Promise.resolve(entity)),
@@ -33,6 +38,10 @@ describe('CmsService', () => {
     createQueryBuilder: jest.fn().mockReturnValue(productQueryBuilder),
   };
   const faqRepo = repoStub();
+  const minioService = {
+    exists: jest.fn(),
+    remove: jest.fn(),
+  };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -41,13 +50,19 @@ describe('CmsService', () => {
         { provide: getRepositoryToken(CmsContent), useValue: contentRepo },
         { provide: getRepositoryToken(CmsProduct), useValue: productRepo },
         { provide: getRepositoryToken(CmsFaq), useValue: faqRepo },
+        { provide: MinioService, useValue: minioService },
       ],
     }).compile();
 
     service = module.get(CmsService);
   });
 
-  afterEach(() => jest.clearAllMocks());
+  afterEach(() => {
+    jest.clearAllMocks();
+    contentRepo.find.mockResolvedValue([]);
+    productRepo.find.mockResolvedValue([]);
+    faqRepo.find.mockResolvedValue([]);
+  });
 
   describe('findPublishedContent', () => {
     it('filters by page and published status', async () => {
@@ -142,6 +157,186 @@ describe('CmsService', () => {
           where: expect.objectContaining({ category: 'billing' }),
         }),
       );
+    });
+  });
+
+  describe('isMediaKeyReferenced', () => {
+    it('is false when nothing references the key', async () => {
+      contentRepo.find.mockResolvedValue([
+        { image: null, imageUrl: null, fields: null },
+      ]);
+      productRepo.find.mockResolvedValue([{ images: ['other.png'] }]);
+
+      await expect(service.isMediaKeyReferenced('uuid.png')).resolves.toBe(
+        false,
+      );
+    });
+
+    it('is true when a product image references the key', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      productRepo.find.mockResolvedValue([
+        { images: ['https://cdn.example.com/uuid.png'] },
+      ]);
+
+      await expect(service.isMediaKeyReferenced('uuid.png')).resolves.toBe(
+        true,
+      );
+    });
+
+    it('is true when a content record references the key via image/imageUrl', async () => {
+      contentRepo.find.mockResolvedValue([
+        {
+          image: null,
+          imageUrl: 'https://cdn.example.com/uuid.png',
+          fields: null,
+        },
+      ]);
+      productRepo.find.mockResolvedValue([]);
+
+      await expect(service.isMediaKeyReferenced('uuid.png')).resolves.toBe(
+        true,
+      );
+    });
+
+    it('is true when a content record references the key inside its fields map', async () => {
+      contentRepo.find.mockResolvedValue([
+        {
+          image: null,
+          imageUrl: null,
+          fields: { slides: 'media:other.png|media:uuid.png' },
+        },
+      ]);
+      productRepo.find.mockResolvedValue([]);
+
+      await expect(service.isMediaKeyReferenced('uuid.png')).resolves.toBe(
+        true,
+      );
+    });
+  });
+
+  describe('isProductIdReferenced', () => {
+    it('is false when no content fields hold the product id', async () => {
+      contentRepo.find.mockResolvedValue([
+        { fields: { slides: 'media:other.png' } },
+      ]);
+
+      await expect(
+        service.isProductIdReferenced('11111111-1111-1111-1111-111111111111'),
+      ).resolves.toBe(false);
+    });
+
+    it('is true when a content record features the product id in its fields', async () => {
+      contentRepo.find.mockResolvedValue([
+        {
+          fields: {
+            picks: '11111111-1111-1111-1111-111111111111|22222222-2222-2222-2222-222222222222',
+          },
+        },
+      ]);
+
+      await expect(
+        service.isProductIdReferenced('11111111-1111-1111-1111-111111111111'),
+      ).resolves.toBe(true);
+    });
+  });
+
+  describe('deleteMediaObject', () => {
+    it('rejects and does not call removeFn when the key is still referenced', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      productRepo.find.mockResolvedValue([
+        { images: ['https://cdn.example.com/uuid.png'] },
+      ]);
+      const removeFn = jest.fn().mockResolvedValue(undefined);
+
+      await expect(
+        service.deleteMediaObject('uuid.png', removeFn),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(removeFn).not.toHaveBeenCalled();
+    });
+
+    it('calls removeFn when nothing references the key', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      productRepo.find.mockResolvedValue([]);
+      const removeFn = jest.fn().mockResolvedValue(undefined);
+
+      await service.deleteMediaObject('uuid.png', removeFn);
+      expect(removeFn).toHaveBeenCalledTimes(1);
+    });
+
+    it('serializes with a concurrent content write referencing the same key: whichever locks first wins', async () => {
+      // The write locks first, sees the key exists, and saves the reference;
+      // the delete — released only after that write commits — must then see
+      // the (now real) reference and reject instead of deleting.
+      contentRepo.find.mockResolvedValue([]);
+      productRepo.find.mockResolvedValue([]);
+      minioService.exists.mockResolvedValue(true);
+
+      let resolveWrite!: () => void;
+      const writeGate = new Promise<void>((resolve) => {
+        resolveWrite = resolve;
+      });
+      contentRepo.save.mockImplementation(async (entity: unknown) => {
+        await writeGate;
+        contentRepo.find.mockResolvedValue([
+          { image: null, imageUrl: null, fields: { hero: 'media:uuid.png' } },
+        ]);
+        return entity;
+      });
+
+      const writePromise = service.createContent({
+        image: 'media:uuid.png',
+      } as never);
+      const removeFn = jest.fn().mockResolvedValue(undefined);
+      const deletePromise = service.deleteMediaObject('uuid.png', removeFn);
+
+      resolveWrite();
+      await writePromise;
+      await expect(deletePromise).rejects.toBeInstanceOf(ConflictException);
+      expect(removeFn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('createContent / updateContent reference validation', () => {
+    it('rejects a create when the referenced media key no longer exists', async () => {
+      minioService.exists.mockResolvedValue(false);
+
+      await expect(
+        service.createContent({ image: 'media:missing.png' } as never),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(contentRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('creates when the referenced media key exists', async () => {
+      minioService.exists.mockResolvedValue(true);
+
+      await service.createContent({ image: 'media:uuid.png' } as never);
+      expect(contentRepo.save).toHaveBeenCalled();
+    });
+
+    it('rejects an update when a fields entry references a product/FAQ id that no longer exists', async () => {
+      productRepo.find.mockResolvedValue([{ id: 'aaaaaaaa-1111-1111-1111-111111111111' }]);
+      faqRepo.find.mockResolvedValue([]);
+
+      await expect(
+        service.updateContent('content-1', {
+          fields: { picks: '11111111-1111-1111-1111-111111111111' },
+        } as never),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(contentRepo.update).not.toHaveBeenCalled();
+    });
+
+    it('updates when every referenced product/FAQ id still exists', async () => {
+      productRepo.find.mockResolvedValue([
+        { id: '11111111-1111-1111-1111-111111111111' },
+      ]);
+      faqRepo.find.mockResolvedValue([]);
+      contentRepo.update.mockResolvedValue({ affected: 1 });
+      contentRepo.findOne.mockResolvedValue({ id: 'content-1' });
+
+      await service.updateContent('content-1', {
+        fields: { picks: '11111111-1111-1111-1111-111111111111' },
+      } as never);
+      expect(contentRepo.update).toHaveBeenCalled();
     });
   });
 
@@ -276,4 +471,27 @@ describe('CmsService', () => {
       });
     });
   }
+
+  describe('removeProduct reference check', () => {
+    it('rejects without deleting when content still features the product', async () => {
+      contentRepo.find.mockResolvedValue([
+        { fields: { picks: '11111111-1111-1111-1111-111111111111' } },
+      ]);
+
+      await expect(
+        service.removeProduct('11111111-1111-1111-1111-111111111111'),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(productRepo.delete).not.toHaveBeenCalled();
+    });
+
+    it('deletes when nothing references the product', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      productRepo.delete.mockResolvedValue({ affected: 1 });
+
+      await service.removeProduct('11111111-1111-1111-1111-111111111111');
+      expect(productRepo.delete).toHaveBeenCalledWith(
+        '11111111-1111-1111-1111-111111111111',
+      );
+    });
+  });
 });

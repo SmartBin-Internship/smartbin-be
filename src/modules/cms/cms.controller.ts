@@ -39,7 +39,7 @@ export class CmsController {
 
   // ------------------------------------------------------------------ content
   @Get('contents')
-  @ApiOperation({ summary: 'List all page/news content (Super Admin only)' })
+  @ApiOperation({ summary: 'List all page content (Super Admin only)' })
   @ApiResponse({ status: 200, description: 'List of content records' })
   listContent() {
     return this.cmsService.listContent();

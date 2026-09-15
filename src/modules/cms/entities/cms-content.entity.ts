@@ -9,8 +9,6 @@ import {
 
 export enum CmsContentType {
   PAGE = 'page',
-  NEWS = 'news',
-  ANNOUNCEMENT = 'announcement',
 }
 
 export enum CmsContentStatus {
@@ -83,6 +81,15 @@ export class CmsContent {
 
   @Column({ type: 'timestamptz', nullable: true, name: 'end_date' })
   endDate?: Date | null;
+
+  /**
+   * Arbitrary per-field map for the admin's schema-driven page-section editor
+   * (e.g. `{ eyebrow, title, slides }` for the Home hero section). `heading`/
+   * `body`/`image` above stay the derived summary the public site and the
+   * content list read; this column is admin-editor state only.
+   */
+  @Column({ type: 'jsonb', nullable: true })
+  fields?: Record<string, string> | null;
 
   @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt!: Date;

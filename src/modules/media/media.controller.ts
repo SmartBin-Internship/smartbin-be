@@ -1,5 +1,7 @@
 import {
   BadRequestException,
+  Body,
+  ConflictException,
   Controller,
   Delete,
   Get,
@@ -20,13 +22,13 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { MinioService } from './minio.service';
+import { MinioService, MAX_FILE_SIZE_BYTES } from './minio.service';
+import { AddMediaFromUrlDto } from './dto/add-media-from-url.dto';
+import { CmsService } from '../cms/cms.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { UserRole } from '../users/entities/user.entity';
-
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
 
 @ApiTags('Media')
 @ApiBearerAuth('JWT-auth')
@@ -34,7 +36,10 @@ const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
 @Roles(UserRole.SUPER_ADMIN)
 @Controller('media')
 export class MediaController {
-  constructor(private readonly minioService: MinioService) {}
+  constructor(
+    private readonly minioService: MinioService,
+    private readonly cmsService: CmsService,
+  ) {}
 
   @Get()
   @ApiOperation({
@@ -85,10 +90,30 @@ export class MediaController {
     return this.minioService.upload(file);
   }
 
+  @Post('from-url')
+  @ApiOperation({
+    summary:
+      'Fetch a remote image URL server-side and store it in the media library (Super Admin only)',
+  })
+  @ApiBody({ type: AddMediaFromUrlDto })
+  async uploadFromUrl(@Body() dto: AddMediaFromUrlDto) {
+    return this.minioService.uploadFromUrl(dto.url, dto.name);
+  }
+
   @Delete(':key')
   @ApiOperation({ summary: 'Delete an uploaded image (Super Admin only)' })
   async remove(@Param('key') key: string) {
-    await this.minioService.remove(key);
+    // Re-checked here, immediately before the object is actually removed,
+    // rather than relying on the admin client having already stripped every
+    // reference: a reference added after that client took its snapshot
+    // (e.g. another admin picking this image for a product) would otherwise
+    // be left pointing at a deleted object. `deleteMediaObject` holds this
+    // key's reference lock for the whole check-then-remove, so it can't
+    // interleave with a content/product write that is validating or saving a
+    // reference to the same key (see CmsService.withReferenceLock).
+    await this.cmsService.deleteMediaObject(key, () =>
+      this.minioService.remove(key),
+    );
     return { key, deleted: true };
   }
 }
