@@ -5,9 +5,10 @@ import { SmartBin } from '../bins/entities/bin.entity';
 import { UserService } from './users.service';
 import { UsersController } from './users.controller';
 import { OwnersController } from './owners.controller';
+import { SystemSettingsModule } from '../system-settings/system-settings.module';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([User, SmartBin])],
+  imports: [TypeOrmModule.forFeature([User, SmartBin]), SystemSettingsModule],
   controllers: [OwnersController, UsersController],
   providers: [UserService],
   exports: [UserService],

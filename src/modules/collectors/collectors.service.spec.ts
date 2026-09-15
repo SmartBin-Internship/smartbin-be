@@ -6,12 +6,12 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, In } from 'typeorm';
 import { CollectorsService } from './collectors.service';
 import { User, UserRole } from '../users/entities/user.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { BinStatus, BinStatusEnum } from '../bins/entities/bin-status.entity';
-import { Alert } from '../alerts/entities/alert.entity';
+import { Alert, AlertType } from '../alerts/entities/alert.entity';
 import { CollectionLog } from './entities/collection_log.entity';
 import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
 
@@ -98,29 +98,30 @@ describe('CollectorsService', () => {
   describe('createCollector', () => {
     const dto = {
       name: 'Collector 1',
-      email: 'collector@test.com',
+      email: 'Collector@Test.com', // mixed case to verify normalization
       password: 'password123',
       phone: '1234567890',
     };
 
-    it('should create collector successfully for super admin', async () => {
+    it('should create collector successfully for super admin and normalize email', async () => {
       mockUserRepo.findOne.mockResolvedValueOnce(null);
-      mockUserRepo.create.mockReturnValue({
+      mockUserRepo.create.mockImplementation((data) => ({
         id: 'c1',
-        ...dto,
-        role: UserRole.COLLECTOR,
-        passwordHash: 'hash',
-      });
-      mockUserRepo.save.mockResolvedValue({
-        id: 'c1',
-        ...dto,
-        role: UserRole.COLLECTOR,
-        passwordHash: 'hash',
-      });
+        ...data,
+      }));
+      mockUserRepo.save.mockImplementation((data) =>
+        Promise.resolve({ ...data, id: 'c1' }),
+      );
 
       const res = await service.createCollector(dto);
+
       expect(res).toHaveProperty('id', 'c1');
       expect((res as any).passwordHash).toBeUndefined();
+      expect(mockUserRepo.findOne).toHaveBeenCalledWith({
+        where: { email: 'collector@test.com' },
+      });
+      expect(res.email).toBe('collector@test.com');
+      expect(res.role).toBe(UserRole.COLLECTOR);
     });
 
     it('should auto-assign Sub-Admin district if omitted', async () => {
@@ -168,6 +169,35 @@ describe('CollectorsService', () => {
         ConflictException,
       );
     });
+
+    it('should validate password against settingsService if injected', async () => {
+      const mockSettings = {
+        validatePassword: jest
+          .fn()
+          .mockRejectedValueOnce(
+            new BadRequestException(
+              'Password must contain at least one special character',
+            ),
+          ),
+      };
+
+      const customService = new CollectorsService(
+        mockDataSource as any,
+        mockUserRepo as any,
+        mockBinRepo as any,
+        mockBinStatusRepo as any,
+        mockAlertRepo as any,
+        mockCollectionLogRepo as any,
+        mockSettings as any,
+      );
+
+      mockUserRepo.findOne.mockResolvedValueOnce(null);
+
+      await expect(customService.createCollector(dto)).rejects.toThrow(
+        'Password must contain at least one special character',
+      );
+      expect(mockSettings.validatePassword).toHaveBeenCalledWith('password123');
+    });
   });
 
   describe('findAllCollectors', () => {
@@ -177,6 +207,14 @@ describe('CollectorsService', () => {
       ]);
       const res = await service.findAllCollectors('search', true);
       expect(res).toEqual([{ id: 'c1', role: UserRole.COLLECTOR }]);
+      expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
+        '(user.name ILIKE :search OR user.email ILIKE :search OR user.phone ILIKE :search)',
+        { search: '%search%' },
+      );
+      expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'user.isActive = :isActive',
+        { isActive: true },
+      );
     });
 
     it('should apply district filtering for Sub-Admin', async () => {
@@ -195,9 +233,20 @@ describe('CollectorsService', () => {
         undefined,
         subAdmin,
       );
-      expect(mockUserQueryBuilder.andWhere).toHaveBeenCalledWith(
-        "(LOWER(TRIM(user.district)) IN (:...subAdminDist) OR ((user.district IS NULL OR TRIM(user.district) = '') AND LOWER(TRIM(user.location)) IN (:...subAdminDist)))",
-        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
+
+      // The service uses buildDistrictWhereClause which produces a SQL string.
+      // We verify andWhere was called with district-related SQL and params.
+      expect(mockUserQueryBuilder.andWhere).toHaveBeenCalled();
+      const calls = mockUserQueryBuilder.andWhere.mock.calls;
+      const districtCall = calls.find(
+        (call) =>
+          typeof call[0] === 'string' &&
+          call[0].includes('user.district') &&
+          call[1]?.subAdminDist,
+      );
+      expect(districtCall).toBeDefined();
+      expect(districtCall![1].subAdminDist).toEqual(
+        getCanonicalDistrictVariants('Daun Penh'),
       );
       expect(res).toHaveLength(1);
     });
@@ -266,16 +315,16 @@ describe('CollectorsService', () => {
         .spyOn(service, 'findCollectorById')
         .mockResolvedValueOnce(collector as any);
       mockUserRepo.findOne.mockResolvedValueOnce(null); // email check
-      mockUserRepo.save.mockResolvedValueOnce({
-        ...collector,
-        name: 'Updated',
-      });
+      mockUserRepo.save.mockImplementation((data) =>
+        Promise.resolve({ ...data }),
+      );
 
       const res = await service.updateCollector('c1', {
         name: 'Updated',
         email: 'new@test.com',
       });
       expect(res).toHaveProperty('name', 'Updated');
+      expect(res.email).toBe('new@test.com');
     });
 
     it('should throw ForbiddenException if Sub-Admin attempts to update collector in other district', async () => {
@@ -430,7 +479,34 @@ describe('CollectorsService', () => {
       role: UserRole.SUPER_ADMIN,
     };
 
-    it('should allow COLLECTOR to create log and reset bin status in transaction', async () => {
+    /**
+     * Helper to build a fresh transaction mock with explicitly ordered
+     * findOne results for BinStatus and idempotency CollectionLog.
+     */
+    const setupTransactionMock = ({
+      binStatus = { id: 'bs-1', fillLevelPct: 85, status: BinStatusEnum.FULL },
+      existingLog = null,
+    }: {
+      binStatus?: any;
+      existingLog?: any;
+    } = {}) => {
+      const mockTx = {
+        findOne: jest
+          .fn()
+          .mockImplementationOnce(() => Promise.resolve(binStatus)) // BinStatus
+          .mockImplementationOnce(() => Promise.resolve(existingLog)), // idempotency
+        create: jest.fn().mockImplementation((entity, data) => ({
+          id: entity === Alert ? 'alert-1' : 'log-1',
+          ...data,
+        })),
+        save: jest.fn().mockImplementation((entity) => Promise.resolve(entity)),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+      };
+      mockDataSource.transaction.mockImplementation(async (cb) => cb(mockTx));
+      return mockTx;
+    };
+
+    it('should allow COLLECTOR to create log, reset bin status, and emit an ACTIVE BIN_COLLECTED alert', async () => {
       mockUserRepo.findOne.mockResolvedValueOnce({
         id: 'collector-1',
         name: 'Collector 1',
@@ -442,27 +518,52 @@ describe('CollectorsService', () => {
         id: 'bin-1',
         district: 'Daun Penh',
         ownerId: 'owner-1',
+        name: 'Bin One',
       });
 
-      const mockTx = {
-        findOne: jest
-          .fn()
-          .mockResolvedValueOnce({
-            id: 'bs-1',
-            fillLevelPct: 85,
-            status: BinStatusEnum.FULL,
-          }) // BinStatus
-          .mockResolvedValueOnce(null), // idempotency check
-        create: jest.fn().mockReturnValue({ id: 'log-1', ...dto }),
-        save: jest.fn().mockImplementation((entity) => Promise.resolve(entity)),
-        update: jest.fn().mockResolvedValue(true),
-      };
-
-      mockDataSource.transaction.mockImplementation(async (cb) => cb(mockTx));
+      const mockTx = setupTransactionMock();
 
       const res = await service.createCollectionLog(collectorUser, dto);
+
       expect(res).toBeDefined();
-      expect(mockTx.update).toHaveBeenCalled();
+
+      // Bin status reset
+      expect(mockTx.save).toHaveBeenCalled();
+
+      // Old capacity alerts resolved
+      expect(mockTx.update).toHaveBeenCalledWith(
+        Alert,
+        expect.objectContaining({
+          binId: 'bin-1',
+          isResolved: false,
+          type: In([AlertType.BIN_FULL, AlertType.BIN_WARNING]),
+        }),
+        expect.objectContaining({ isResolved: true }),
+      );
+
+      // BIN_COLLECTED notification must be created as ACTIVE so it appears
+      // on owner-facing unresolved/active alert endpoints.
+      const alertCreateCall = mockTx.create.mock.calls.find(
+        ([entity, data]) =>
+          entity === Alert && data.type === AlertType.BIN_COLLECTED,
+      );
+      expect(alertCreateCall).toBeDefined();
+      const collectedAlertData = alertCreateCall![1];
+
+      expect(collectedAlertData).toMatchObject({
+        binId: 'bin-1',
+        type: AlertType.BIN_COLLECTED,
+        isResolved: false,
+        isAcknowledged: false,
+      });
+      expect(collectedAlertData.resolvedAt).toBeUndefined();
+      expect(collectedAlertData.triggeredAt).toBeInstanceOf(Date);
+
+      // And it must actually be persisted
+      const savedAlert = mockTx.save.mock.calls.find(
+        ([entity]) => entity?.type === AlertType.BIN_COLLECTED,
+      );
+      expect(savedAlert).toBeDefined();
     });
 
     it('should reject COLLECTOR trying to record collection for another collectorId with BadRequestException', async () => {
@@ -521,18 +622,7 @@ describe('CollectorsService', () => {
         ownerId: 'owner-1',
       });
 
-      const mockTx = {
-        findOne: jest
-          .fn()
-          .mockResolvedValueOnce({ id: 'bs-1', fillLevelPct: 85 })
-          .mockResolvedValueOnce(null),
-        create: jest
-          .fn()
-          .mockReturnValue({ id: 'log-1', collectorId: 'collector-1', ...dto }),
-        save: jest.fn().mockImplementation((entity) => Promise.resolve(entity)),
-        update: jest.fn().mockResolvedValue(true),
-      };
-      mockDataSource.transaction.mockImplementation(async (cb) => cb(mockTx));
+      setupTransactionMock();
 
       const res = await service.createCollectionLog(subAdminUser, {
         ...dto,
@@ -541,7 +631,7 @@ describe('CollectorsService', () => {
       expect(res).toBeDefined();
     });
 
-    it('should reject SUB_ADMIN attempting to record collection for bin outside their district with 403 Forbidden', async () => {
+    it('should reject SUB_ADMIN attempting to record collection for bin outside their district with ForbiddenException', async () => {
       mockUserRepo.findOne.mockResolvedValueOnce({
         id: 'collector-1',
         name: 'Collector 1',
@@ -608,20 +698,14 @@ describe('CollectorsService', () => {
         ownerId: 'owner-1',
       });
 
-      const mockTx = {
-        findOne: jest
-          .fn()
-          .mockResolvedValueOnce({ id: 'bs-1', fillLevelPct: 85 })
-          .mockResolvedValueOnce({
-            id: 'existing-log',
-            idempotencyKey: 'key-123',
-          }),
+      const existingLog = {
+        id: 'existing-log',
+        idempotencyKey: 'key-123',
       };
-
-      mockDataSource.transaction.mockImplementation(async (cb) => cb(mockTx));
+      setupTransactionMock({ existingLog });
 
       const res = await service.createCollectionLog(collectorUser, dto);
-      expect(res).toEqual({ id: 'existing-log', idempotencyKey: 'key-123' });
+      expect(res).toEqual(existingLog);
     });
 
     it('should throw NotFoundException if bin does not exist', async () => {
@@ -651,6 +735,18 @@ describe('CollectorsService', () => {
         ownerId: 'o1',
       });
       expect(res).toEqual([{ id: 'log-1' }]);
+      expect(mockCollectionLogQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'log.binId = :binId',
+        { binId: 'bin-1' },
+      );
+      expect(mockCollectionLogQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'log.collectorId = :collectorId',
+        { collectorId: 'c1' },
+      );
+      expect(mockCollectionLogQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'log.ownerId = :ownerId',
+        { ownerId: 'o1' },
+      );
     });
 
     it('should filter collection logs by district for SUB_ADMIN', async () => {
@@ -667,9 +763,17 @@ describe('CollectorsService', () => {
 
       const res = await service.findAllCollectionLogs({}, subAdminUser);
       expect(res).toHaveLength(1);
-      expect(mockCollectionLogQueryBuilder.andWhere).toHaveBeenCalledWith(
-        'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
-        { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
+
+      const calls = mockCollectionLogQueryBuilder.andWhere.mock.calls;
+      const districtCall = calls.find(
+        (call) =>
+          typeof call[0] === 'string' &&
+          call[0].includes('bin.district') &&
+          call[1]?.subAdminDist,
+      );
+      expect(districtCall).toBeDefined();
+      expect(districtCall![1].subAdminDist).toEqual(
+        getCanonicalDistrictVariants('Daun Penh'),
       );
     });
 

@@ -7,6 +7,7 @@ export enum AlertType {
   DAMAGE_REPORTED = 'damage_reported',
   MAINTENANCE_REQUESTED = 'maintenance_requested',
   MAINTENANCE_UPDATED = 'maintenance_updated',
+  BIN_COLLECTED = 'bin_collected',
 }
 
 export enum AlertSeverity {
@@ -31,6 +32,8 @@ export function getDefaultSeverityForType(type: AlertType): AlertSeverity {
       return AlertSeverity.MEDIUM;
     case AlertType.BATTERY_LOW:
       return AlertSeverity.MEDIUM;
+    case AlertType.BIN_COLLECTED:
+      return AlertSeverity.LOW;
 
     // Maintenance types
     case AlertType.MAINTENANCE_REQUESTED:

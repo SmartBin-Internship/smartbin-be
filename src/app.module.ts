@@ -29,6 +29,9 @@ import { MediaModule } from './modules/media/media.module';
 import { ActivityLogsModule } from './modules/activity-logs/activity-logs.module';
 import { ActivityLog } from './modules/activity-logs/entities/activity-log.entity';
 import { SensorReadingsModule } from './modules/sensor-readings/sensor-readings.module';
+import { SystemSettingsModule } from './modules/system-settings/system-settings.module';
+import { SystemSetting } from './modules/system-settings/entities/system-setting.entity';
+import { LoginAttempt } from './modules/system-settings/entities/login-attempt.entity';
 
 @Module({
   imports: [
@@ -47,6 +50,7 @@ import { SensorReadingsModule } from './modules/sensor-readings/sensor-readings.
     MediaModule,
     ActivityLogsModule,
     SensorReadingsModule,
+    SystemSettingsModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
@@ -69,6 +73,8 @@ import { SensorReadingsModule } from './modules/sensor-readings/sensor-readings.
           CmsFaq,
           CmsProduct,
           ActivityLog,
+          SystemSetting,
+          LoginAttempt,
         ],
         autoLoadEntities: false,
         synchronize: config.get<string>('DB_SYNCHRONIZE', 'false') === 'true',

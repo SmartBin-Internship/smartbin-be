@@ -77,6 +77,8 @@ export interface OwnerDetailsResponse {
   }>;
 }
 
+import { SystemSettingsService } from '../system-settings/system-settings.service';
+
 @Injectable()
 export class UserService {
   constructor(
@@ -88,6 +90,9 @@ export class UserService {
 
     @Optional()
     private readonly dataSource?: DataSource,
+
+    @Optional()
+    private readonly settingsService?: SystemSettingsService,
   ) {}
 
   async create(createUserDto: CreateUserDto): Promise<User> {
@@ -109,6 +114,8 @@ export class UserService {
         );
       }
     }
+
+    await this.settingsService?.validatePassword(createUserDto.password);
 
     const hashedPassword = await bcrypt.hash(createUserDto.password, 10);
 
@@ -483,8 +490,12 @@ export class UserService {
       );
     }
 
+    await this.settingsService?.validatePassword(dto.newPassword);
+
     user.passwordHash = await bcrypt.hash(dto.newPassword, 10);
     await this.userRepository.save(user);
+
+    await this.settingsService?.resetFailedLogins(user.email);
 
     return { message: 'Password changed successfully' };
   }
@@ -540,6 +551,8 @@ export class UserService {
         toCanonicalDistrictName(subAdminDistrict) || subAdminDistrict;
       effectiveLocation = effectiveLocation || subAdminDistrict;
     }
+
+    await this.settingsService?.validatePassword(dto.password);
 
     const hashedPassword = await bcrypt.hash(dto.password, 10);
 
@@ -869,8 +882,12 @@ export class UserService {
       throw new NotFoundException(`Owner with ID "${id}" not found`);
     }
 
+    await this.settingsService?.validatePassword(dto.newPassword);
+
     owner.passwordHash = await bcrypt.hash(dto.newPassword, 10);
     await this.userRepository.save(owner);
+
+    await this.settingsService?.resetFailedLogins(owner.email);
 
     return { message: 'Owner password reset successfully' };
   }

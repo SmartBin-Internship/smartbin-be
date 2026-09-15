@@ -3,9 +3,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
-  Matches,
   MaxLength,
-  MinLength,
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
@@ -25,16 +23,11 @@ export class CreateCollectorDto {
   @ApiProperty({
     example: 'Secret123!',
     description:
-      'Password must be at least 8 characters long and contain at least one uppercase letter, one lowercase letter, and one number.',
+      'Password for collector account (validated against authentication settings)',
   })
   @IsString()
-  @IsNotEmpty()
-  @MinLength(8, { message: 'Password must be at least 8 characters long' })
+  @IsNotEmpty({ message: 'Password is required' })
   @MaxLength(100, { message: 'Password cannot exceed 100 characters' })
-  @Matches(/((?=.*\d)|(?=.*\W+))(?![.\n])(?=.*[A-Z])(?=.*[a-z]).*$/, {
-    message:
-      'Password must contain at least one uppercase letter, one lowercase letter, and one number or special character',
-  })
   password!: string;
 
   @ApiProperty({ example: '+1234567890', required: false })

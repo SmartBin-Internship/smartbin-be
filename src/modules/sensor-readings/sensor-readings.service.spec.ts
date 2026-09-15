@@ -112,7 +112,10 @@ describe('SensorReadingsService', () => {
     };
 
     it('should delegate to binsService.simulateSensorReading with correct args', async () => {
-      const updatedBin = { id: 'bin-1', fillLevelPct: 75 } as SmartBin;
+      const updatedBin = {
+        id: 'bin-1',
+        fillLevelPct: 75,
+      } as unknown as SmartBin;
       mockBinsService.simulateSensorReading.mockResolvedValue(updatedBin);
 
       const result = await service.create(dto, ownerUser);

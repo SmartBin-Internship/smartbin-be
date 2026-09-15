@@ -36,6 +36,7 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { ApiKeyGuard } from '../../common/guards/api-key.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Public } from '../../common/decorators/public.decorator';
+import { BypassMaintenance } from '../../common/decorators/bypass-maintenance.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from '../users/entities/user.entity';
 import { AuditLog } from '../activity-logs/decorators/audit-log.decorator';
@@ -265,6 +266,7 @@ export class GatewaysController {
 
   @Post('heartbeat')
   @Public()
+  @BypassMaintenance()
   @UseGuards(ApiKeyGuard)
   @ApiOperation({
     summary:
@@ -295,6 +297,7 @@ export class GatewaysController {
 
   @Post(':id/heartbeat')
   @Public()
+  @BypassMaintenance()
   @UseGuards(ApiKeyGuard)
   @ApiOperation({
     summary:

@@ -7,11 +7,15 @@ import { UsersModule } from '../users/users.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { JwtStrategy } from './strategies/jwt.strategy';
+import { LoginRateLimiterGuard } from './guards/login-rate-limiter.guard';
+import { SystemSettingsModule } from '../system-settings/system-settings.module';
+
 @Module({
   imports: [
     ConfigModule,
     UsersModule,
     PassportModule,
+    SystemSettingsModule,
     JwtModule.registerAsync({
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => ({
@@ -26,6 +30,7 @@ import { JwtStrategy } from './strategies/jwt.strategy';
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy],
+  providers: [AuthService, JwtStrategy, LoginRateLimiterGuard],
+  exports: [AuthService, LoginRateLimiterGuard],
 })
 export class AuthModule {}
