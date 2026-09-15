@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { ObjectLiteral, Repository } from 'typeorm';
+import { DataSource, ObjectLiteral, Repository } from 'typeorm';
 import type { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import {
   CmsContent,
@@ -47,6 +47,7 @@ export class CmsService {
     @InjectRepository(CmsFaq)
     private readonly faqRepo: Repository<CmsFaq>,
     private readonly minioService: MinioService,
+    private readonly dataSource: DataSource,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -54,21 +55,22 @@ export class CmsService {
   // ---------------------------------------------------------------------------
 
   /**
-   * Per-key async mutex chain. A delete's referenced-by check and a content
-   * write's referenced-key validation both acquire the same key(s) before
-   * doing their read-then-act, so the two can never interleave: whichever
-   * acquires the lock first commits (removes the object, or writes the new
-   * reference), and the other's check — running strictly after, inside its
-   * own lock acquisition — observes that outcome instead of a stale
-   * pre-operation snapshot. See `withReferenceLock`.
-   */
-  private readonly referenceLocks = new Map<string, Promise<void>>();
-
-  /**
-   * Runs `fn` only once every one of `keys` is exclusively held, releasing
-   * all of them (in any order) once `fn` settles. Keys are de-duplicated and
-   * sorted before acquisition so two callers locking overlapping key sets in
-   * different orders can never deadlock each other.
+   * Runs `fn` only once every one of `keys` is exclusively held, via
+   * Postgres transaction-scoped advisory locks (`pg_advisory_xact_lock`) on
+   * the same database every backend instance connects to. A delete's
+   * referenced-by check and a content/product write's referenced-key
+   * validation both acquire the same key(s) before doing their read-then-act,
+   * so the two can never interleave — including across two requests routed
+   * to different backend instances, which an in-process lock cannot
+   * serialize. Whichever acquires the lock first commits (removes the
+   * object, or writes the new reference); the other's check, blocked on the
+   * same advisory lock until that transaction commits or rolls back, then
+   * observes that outcome instead of a stale pre-operation snapshot.
+   *
+   * Keys are de-duplicated and sorted before acquisition so two callers
+   * locking overlapping key sets in different orders can never deadlock each
+   * other. The lock(s) release automatically when the wrapping transaction
+   * ends, i.e. as soon as `fn` settles.
    *
    * An empty `keys` array (a write that references nothing) runs `fn`
    * immediately with no locking overhead.
@@ -78,43 +80,49 @@ export class CmsService {
     fn: () => Promise<T>,
   ): Promise<T> {
     const uniqueKeys = [...new Set(keys)].sort();
-    const releases: Array<() => void> = [];
-    const waits = uniqueKeys.map((key) => {
-      const previous = this.referenceLocks.get(key) ?? Promise.resolve();
-      let release!: () => void;
-      const next = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      this.referenceLocks.set(
-        key,
-        previous.then(() => next),
-      );
-      releases.push(release);
-      return previous;
-    });
+    if (uniqueKeys.length === 0) return fn();
 
-    try {
-      await Promise.all(waits);
-      return await fn();
-    } finally {
-      releases.forEach((release) => release());
-    }
+    return this.dataSource.transaction(async (manager) => {
+      for (const key of uniqueKeys) {
+        // hashtextextended folds the key into a 64-bit id for the advisory
+        // lock table; a collision would only ever over-serialize (block two
+        // unrelated keys against each other), never under-serialize.
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+          [key],
+        );
+      }
+      return fn();
+    });
   }
 
   /**
-   * Every `media:<key>` reference in a content write's `image`/`imageUrl`/
-   * `fields` — de-duplicated, prefix stripped down to the bare storage key
-   * `MinioService.exists`/`remove` expect.
+   * Resolves one reference token to the bare storage key `MinioService`'s
+   * `exists`/`remove` expect — either a `media:<key>` token (used inside a
+   * content record's schema-driven `fields`), or a full public media URL
+   * (used by content's `image`/`imageUrl` and product `images`). Returns
+   * null for anything that is neither.
+   */
+  private mediaKeyFromReference(value: string): string | null {
+    const trimmed = value.trim();
+    if (trimmed.startsWith(MEDIA_REFERENCE_PREFIX)) {
+      return trimmed.slice(MEDIA_REFERENCE_PREFIX.length);
+    }
+    return this.minioService.keyFromUrl(trimmed);
+  }
+
+  /**
+   * Every media reference in a content write's `image`/`imageUrl`/`fields`
+   * — `media:<key>` tokens and full public URLs alike — de-duplicated and
+   * resolved down to the bare storage key.
    */
   private extractMediaKeys(dto: ContentReferenceFields): string[] {
     const keys = new Set<string>();
     const collect = (value?: string | null) => {
       if (!value) return;
       for (const token of value.split('|')) {
-        const trimmed = token.trim();
-        if (trimmed.startsWith(MEDIA_REFERENCE_PREFIX)) {
-          keys.add(trimmed.slice(MEDIA_REFERENCE_PREFIX.length));
-        }
+        const key = this.mediaKeyFromReference(token);
+        if (key) keys.add(key);
       }
     };
 
@@ -122,6 +130,16 @@ export class CmsService {
     collect(dto.imageUrl);
     for (const value of Object.values(dto.fields ?? {})) collect(value);
 
+    return [...keys];
+  }
+
+  /** Every media reference in a product's `images` list, resolved down to storage keys. */
+  private extractProductMediaKeys(images?: string[] | null): string[] {
+    const keys = new Set<string>();
+    for (const url of images ?? []) {
+      const key = this.mediaKeyFromReference(url);
+      if (key) keys.add(key);
+    }
     return [...keys];
   }
 
@@ -152,10 +170,29 @@ export class CmsService {
   private referenceLockKeys(dto: ContentReferenceFields): string[] {
     return [
       ...this.extractMediaKeys(dto).map((key) => `media:${key}`),
-      ...this.extractCandidateRecordIds(dto.fields).map(
-        (id) => `record:${id}`,
-      ),
+      ...this.extractCandidateRecordIds(dto.fields).map((id) => `record:${id}`),
     ];
+  }
+
+  /** The `withReferenceLock` keys a product write touches: every media key its `images` reference. */
+  private productReferenceLockKeys(images?: string[] | null): string[] {
+    return this.extractProductMediaKeys(images).map((key) => `media:${key}`);
+  }
+
+  /**
+   * Rejects a write that references a media key no longer in storage. Must
+   * run inside the same `withReferenceLock` call as the write it guards —
+   * otherwise a delete could remove the referenced object in the gap between
+   * this check and the write actually landing.
+   */
+  private async assertMediaKeysExist(keys: string[]): Promise<void> {
+    for (const key of keys) {
+      if (!(await this.minioService.exists(key))) {
+        throw new BadRequestException(
+          `Referenced media '${key}' no longer exists. Refresh and pick another image.`,
+        );
+      }
+    }
   }
 
   /**
@@ -168,13 +205,7 @@ export class CmsService {
   private async assertReferencesExist(
     dto: ContentReferenceFields,
   ): Promise<void> {
-    for (const key of this.extractMediaKeys(dto)) {
-      if (!(await this.minioService.exists(key))) {
-        throw new BadRequestException(
-          `Referenced media '${key}' no longer exists. Refresh and pick another image.`,
-        );
-      }
-    }
+    await this.assertMediaKeysExist(this.extractMediaKeys(dto));
 
     const candidateIds = this.extractCandidateRecordIds(dto.fields);
     if (candidateIds.length === 0) return;
@@ -332,16 +363,17 @@ export class CmsService {
   }
 
   /**
-   * Whether any content record's `fields` still features this product (e.g.
-   * a Home "New Arrival" pick). Checked immediately before the product is
-   * deleted — see `removeProduct` and `withReferenceLock` — so a content
-   * save that picked this product after the admin client's own pre-delete
-   * snapshot can't be left pointing at a deleted product.
+   * Whether any content record's `fields` still features this product or FAQ
+   * id (e.g. a Home "New Arrival" pick, or an FAQ picked into an accordion
+   * section). Checked immediately before the record is deleted — see
+   * `removeProduct`/`removeFaq` and `withReferenceLock` — so a content save
+   * that picked this record after the admin client's own pre-delete snapshot
+   * can't be left pointing at a deleted product/FAQ.
    */
-  async isProductIdReferenced(productId: string): Promise<boolean> {
+  async isRecordIdReferenced(id: string): Promise<boolean> {
     const contents = await this.contentRepo.find();
     return contents.some((content) =>
-      this.extractCandidateRecordIds(content.fields).includes(productId),
+      this.extractCandidateRecordIds(content.fields).includes(id),
     );
   }
 
@@ -428,24 +460,40 @@ export class CmsService {
   }
 
   createProduct(dto: CreateCmsProductDto): Promise<CmsProduct> {
-    return this.productRepo.save(this.productRepo.create(dto));
+    return this.withReferenceLock(
+      this.productReferenceLockKeys(dto.images),
+      async () => {
+        await this.assertMediaKeysExist(
+          this.extractProductMediaKeys(dto.images),
+        );
+        return this.productRepo.save(this.productRepo.create(dto));
+      },
+    );
   }
 
   async updateProduct(
     id: string,
     dto: UpdateCmsProductDto,
   ): Promise<CmsProduct> {
-    return this.applyUpdate(
-      this.productRepo,
-      id,
-      dto,
-      `Product with ID '${id}' not found`,
+    return this.withReferenceLock(
+      this.productReferenceLockKeys(dto.images),
+      async () => {
+        await this.assertMediaKeysExist(
+          this.extractProductMediaKeys(dto.images),
+        );
+        return this.applyUpdate(
+          this.productRepo,
+          id,
+          dto,
+          `Product with ID '${id}' not found`,
+        );
+      },
     );
   }
 
   async removeProduct(id: string): Promise<void> {
     await this.withReferenceLock([`record:${id}`], async () => {
-      if (await this.isProductIdReferenced(id)) {
+      if (await this.isRecordIdReferenced(id)) {
         throw new ConflictException(
           `Product '${id}' is still featured by CMS content and cannot be deleted.`,
         );
@@ -487,9 +535,16 @@ export class CmsService {
   }
 
   async removeFaq(id: string): Promise<void> {
-    const result = await this.faqRepo.delete(id);
-    if (!result.affected) {
-      throw new NotFoundException(`FAQ with ID '${id}' not found`);
-    }
+    await this.withReferenceLock([`record:${id}`], async () => {
+      if (await this.isRecordIdReferenced(id)) {
+        throw new ConflictException(
+          `FAQ '${id}' is still featured by CMS content and cannot be deleted.`,
+        );
+      }
+      const result = await this.faqRepo.delete(id);
+      if (!result.affected) {
+        throw new NotFoundException(`FAQ with ID '${id}' not found`);
+      }
+    });
   }
 }

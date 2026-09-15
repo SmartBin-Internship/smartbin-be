@@ -6,7 +6,11 @@ export class AddMediaFromUrlDto {
     description: 'HTTP(S) URL of the image to fetch and store in MinIO',
   })
   @IsUrl(
-    { protocols: ['http', 'https'], require_protocol: true, require_tld: false },
+    {
+      protocols: ['http', 'https'],
+      require_protocol: true,
+      require_tld: false,
+    },
     { message: 'Enter a valid image URL starting with http:// or https://' },
   )
   url!: string;

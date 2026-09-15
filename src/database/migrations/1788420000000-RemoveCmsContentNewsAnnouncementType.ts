@@ -6,6 +6,12 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * form's type selector that could set them was removed before shipping) and
  * the product decision is to only ever support `page` content, since the
  * Home page's "New Arrival" section already covers that need.
+ *
+ * A deployed database can still legitimately hold `news`/`announcement`
+ * rows from before that decision (the base schema allowed them), so `up`
+ * re-points any such rows to `type = 'page'` before narrowing the enum —
+ * preserving the row (title, body, slug, etc.) rather than failing the
+ * deployment and requiring a manual archive/export/delete cycle.
  */
 export class RemoveCmsContentNewsAnnouncementType1788420000000 implements MigrationInterface {
   name = 'RemoveCmsContentNewsAnnouncementType1788420000000';
@@ -24,7 +30,7 @@ export class RemoveCmsContentNewsAnnouncementType1788420000000 implements Migrat
     if (!labels.includes('news') && !labels.includes('announcement')) return;
 
     await queryRunner.query(
-      `DELETE FROM "cms_contents" WHERE "type" IN ('news', 'announcement')`,
+      `UPDATE "cms_contents" SET "type" = 'page' WHERE "type" IN ('news', 'announcement')`,
     );
 
     await queryRunner.query(

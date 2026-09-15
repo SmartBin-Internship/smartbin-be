@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import {
   BadRequestException,
   ConflictException,
@@ -11,6 +12,47 @@ import { CmsFaq } from './entities/cms-faq.entity';
 import { CmsProduct, CmsProductStatus } from './entities/cms-product.entity';
 import { PublicProductSort } from './dto/query-public-products.dto';
 import { MinioService } from '../media/minio.service';
+
+const PUBLIC_URL = 'https://cdn.example.com';
+
+/**
+ * Stands in for `dataSource.transaction`, implementing the same per-key
+ * mutex chain the real Postgres `pg_advisory_xact_lock` calls provide in
+ * production — keyed off the lock statement's bound parameter — so tests can
+ * exercise CmsService's lock-ordering logic (and the "whichever acquires
+ * first wins" race) without a real database.
+ */
+function createMockDataSource() {
+  const chains = new Map<string, Promise<void>>();
+
+  const transaction = jest.fn(async (work: (manager: unknown) => unknown) => {
+    const releases: Array<() => void> = [];
+    const manager = {
+      query: async (_sql: string, params: unknown[]) => {
+        const key = params[0] as string;
+        const previous = chains.get(key) ?? Promise.resolve();
+        let release!: () => void;
+        const next = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        chains.set(
+          key,
+          previous.then(() => next),
+        );
+        releases.push(release);
+        await previous;
+      },
+    };
+
+    try {
+      return await work(manager);
+    } finally {
+      releases.forEach((release) => release());
+    }
+  });
+
+  return { transaction };
+}
 
 describe('CmsService', () => {
   let service: CmsService;
@@ -41,9 +83,16 @@ describe('CmsService', () => {
   const minioService = {
     exists: jest.fn(),
     remove: jest.fn(),
+    keyFromUrl: jest.fn((url: string) =>
+      url.startsWith(`${PUBLIC_URL}/`)
+        ? url.slice(PUBLIC_URL.length + 1)
+        : null,
+    ),
   };
+  let dataSource: ReturnType<typeof createMockDataSource>;
 
   beforeEach(async () => {
+    dataSource = createMockDataSource();
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         CmsService,
@@ -51,6 +100,7 @@ describe('CmsService', () => {
         { provide: getRepositoryToken(CmsProduct), useValue: productRepo },
         { provide: getRepositoryToken(CmsFaq), useValue: faqRepo },
         { provide: MinioService, useValue: minioService },
+        { provide: DataSource, useValue: dataSource },
       ],
     }).compile();
 
@@ -62,6 +112,11 @@ describe('CmsService', () => {
     contentRepo.find.mockResolvedValue([]);
     productRepo.find.mockResolvedValue([]);
     faqRepo.find.mockResolvedValue([]);
+    minioService.keyFromUrl.mockImplementation((url: string) =>
+      url.startsWith(`${PUBLIC_URL}/`)
+        ? url.slice(PUBLIC_URL.length + 1)
+        : null,
+    );
   });
 
   describe('findPublishedContent', () => {
@@ -214,28 +269,29 @@ describe('CmsService', () => {
     });
   });
 
-  describe('isProductIdReferenced', () => {
-    it('is false when no content fields hold the product id', async () => {
+  describe('isRecordIdReferenced', () => {
+    it('is false when no content fields hold the record id', async () => {
       contentRepo.find.mockResolvedValue([
         { fields: { slides: 'media:other.png' } },
       ]);
 
       await expect(
-        service.isProductIdReferenced('11111111-1111-1111-1111-111111111111'),
+        service.isRecordIdReferenced('11111111-1111-1111-1111-111111111111'),
       ).resolves.toBe(false);
     });
 
-    it('is true when a content record features the product id in its fields', async () => {
+    it('is true when a content record features the id (product or FAQ) in its fields', async () => {
       contentRepo.find.mockResolvedValue([
         {
           fields: {
-            picks: '11111111-1111-1111-1111-111111111111|22222222-2222-2222-2222-222222222222',
+            picks:
+              '11111111-1111-1111-1111-111111111111|22222222-2222-2222-2222-222222222222',
           },
         },
       ]);
 
       await expect(
-        service.isProductIdReferenced('11111111-1111-1111-1111-111111111111'),
+        service.isRecordIdReferenced('11111111-1111-1111-1111-111111111111'),
       ).resolves.toBe(true);
     });
   });
@@ -313,14 +369,41 @@ describe('CmsService', () => {
       expect(contentRepo.save).toHaveBeenCalled();
     });
 
+    it('rejects a create referencing a full media URL whose key no longer exists', async () => {
+      minioService.exists.mockResolvedValue(false);
+
+      await expect(
+        service.createContent({
+          image: `${PUBLIC_URL}/missing.png`,
+        } as never),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(minioService.exists).toHaveBeenCalledWith('missing.png');
+      expect(contentRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('creates when image/imageUrl are full media URLs whose keys exist', async () => {
+      minioService.exists.mockResolvedValue(true);
+
+      await service.createContent({
+        image: `${PUBLIC_URL}/hero.png`,
+        imageUrl: `${PUBLIC_URL}/thumb.png`,
+      } as never);
+
+      expect(minioService.exists).toHaveBeenCalledWith('hero.png');
+      expect(minioService.exists).toHaveBeenCalledWith('thumb.png');
+      expect(contentRepo.save).toHaveBeenCalled();
+    });
+
     it('rejects an update when a fields entry references a product/FAQ id that no longer exists', async () => {
-      productRepo.find.mockResolvedValue([{ id: 'aaaaaaaa-1111-1111-1111-111111111111' }]);
+      productRepo.find.mockResolvedValue([
+        { id: 'aaaaaaaa-1111-1111-1111-111111111111' },
+      ]);
       faqRepo.find.mockResolvedValue([]);
 
       await expect(
         service.updateContent('content-1', {
           fields: { picks: '11111111-1111-1111-1111-111111111111' },
-        } as never),
+        }),
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(contentRepo.update).not.toHaveBeenCalled();
     });
@@ -335,7 +418,7 @@ describe('CmsService', () => {
 
       await service.updateContent('content-1', {
         fields: { picks: '11111111-1111-1111-1111-111111111111' },
-      } as never);
+      });
       expect(contentRepo.update).toHaveBeenCalled();
     });
   });
@@ -492,6 +575,133 @@ describe('CmsService', () => {
       expect(productRepo.delete).toHaveBeenCalledWith(
         '11111111-1111-1111-1111-111111111111',
       );
+    });
+  });
+
+  describe('removeFaq reference check', () => {
+    it('rejects without deleting when content still features the FAQ', async () => {
+      contentRepo.find.mockResolvedValue([
+        { fields: { faqPicks: '11111111-1111-1111-1111-111111111111' } },
+      ]);
+
+      await expect(
+        service.removeFaq('11111111-1111-1111-1111-111111111111'),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(faqRepo.delete).not.toHaveBeenCalled();
+    });
+
+    it('deletes when nothing references the FAQ', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      faqRepo.delete.mockResolvedValue({ affected: 1 });
+
+      await service.removeFaq('11111111-1111-1111-1111-111111111111');
+      expect(faqRepo.delete).toHaveBeenCalledWith(
+        '11111111-1111-1111-1111-111111111111',
+      );
+    });
+
+    it('takes the shared record:<id> lock, serializing with a concurrent content write that picks the same FAQ', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      productRepo.find.mockResolvedValue([]);
+      faqRepo.find.mockResolvedValue([
+        { id: '11111111-1111-1111-1111-111111111111' },
+      ]);
+      minioService.exists.mockResolvedValue(true);
+
+      let resolveWrite!: () => void;
+      const writeGate = new Promise<void>((resolve) => {
+        resolveWrite = resolve;
+      });
+      contentRepo.save.mockImplementation(async (entity: unknown) => {
+        await writeGate;
+        contentRepo.find.mockResolvedValue([
+          {
+            image: null,
+            imageUrl: null,
+            fields: { faqPicks: '11111111-1111-1111-1111-111111111111' },
+          },
+        ]);
+        return entity;
+      });
+
+      const writePromise = service.createContent({
+        fields: { faqPicks: '11111111-1111-1111-1111-111111111111' },
+      } as never);
+      const removePromise = service.removeFaq(
+        '11111111-1111-1111-1111-111111111111',
+      );
+
+      resolveWrite();
+      await writePromise;
+      await expect(removePromise).rejects.toBeInstanceOf(ConflictException);
+      expect(faqRepo.delete).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('createProduct / updateProduct media reference validation', () => {
+    it('rejects a create whose image URL key no longer exists in storage', async () => {
+      minioService.exists.mockResolvedValue(false);
+
+      await expect(
+        service.createProduct({
+          images: [`${PUBLIC_URL}/missing.png`],
+        } as never),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(minioService.exists).toHaveBeenCalledWith('missing.png');
+      expect(productRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('creates when every image URL key exists in storage', async () => {
+      minioService.exists.mockResolvedValue(true);
+
+      await service.createProduct({
+        images: [`${PUBLIC_URL}/hero.png`],
+      } as never);
+
+      expect(minioService.exists).toHaveBeenCalledWith('hero.png');
+      expect(productRepo.save).toHaveBeenCalled();
+    });
+
+    it('rejects an update whose image URL key no longer exists in storage', async () => {
+      minioService.exists.mockResolvedValue(false);
+
+      await expect(
+        service.updateProduct('p1', {
+          images: [`${PUBLIC_URL}/missing.png`],
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(productRepo.update).not.toHaveBeenCalled();
+    });
+
+    it('takes the same media lock a content write on the same key uses, serializing the two', async () => {
+      // A product save referencing the key acquires the lock first; a
+      // concurrent media delete for that same key must block behind it and
+      // then see the (now real) reference, rejecting instead of deleting.
+      minioService.exists.mockResolvedValue(true);
+      contentRepo.find.mockResolvedValue([]);
+
+      let resolveWrite!: () => void;
+      const writeGate = new Promise<void>((resolve) => {
+        resolveWrite = resolve;
+      });
+      productRepo.save.mockImplementation(async (entity: unknown) => {
+        await writeGate;
+        productRepo.find.mockResolvedValue([
+          { images: [`${PUBLIC_URL}/uuid.png`] },
+        ]);
+        return entity;
+      });
+
+      const writePromise = service.createProduct({
+        images: [`${PUBLIC_URL}/uuid.png`],
+      } as never);
+      const removeFn = jest.fn().mockResolvedValue(undefined);
+      const deletePromise = service.deleteMediaObject('uuid.png', removeFn);
+
+      resolveWrite();
+      await writePromise;
+      await expect(deletePromise).rejects.toBeInstanceOf(ConflictException);
+      expect(removeFn).not.toHaveBeenCalled();
     });
   });
 });

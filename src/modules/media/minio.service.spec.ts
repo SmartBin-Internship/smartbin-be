@@ -1,7 +1,14 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
-import { Logger } from '@nestjs/common';
+import { BadRequestException, Logger } from '@nestjs/common';
+jest.mock('undici', () => ({
+  ...jest.requireActual('undici'),
+  fetch: jest.fn(),
+}));
+import { Agent, fetch } from 'undici';
 import { MinioService } from './minio.service';
+
+const fetchMock = fetch as jest.Mock;
 
 const mockClient = {
   bucketExists: jest.fn(),
@@ -35,10 +42,7 @@ function fakeRemoteResponse(options: {
   noBody?: boolean;
 }): Response {
   const headers = new Map(
-    Object.entries(options.headers ?? {}).map(([k, v]) => [
-      k.toLowerCase(),
-      v,
-    ]),
+    Object.entries(options.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
   );
   const chunks = options.bodyChunks ?? [];
   let index = 0;
@@ -356,11 +360,8 @@ describe('MinioService', () => {
   });
 
   describe('uploadFromUrl', () => {
-    let fetchMock: jest.Mock;
-
     beforeEach(() => {
-      fetchMock = jest.fn();
-      global.fetch = fetchMock as unknown as typeof fetch;
+      fetchMock.mockReset();
       dnsMock.lookup.mockReset();
       mockClient.putObject.mockResolvedValue(undefined);
     });
@@ -390,13 +391,36 @@ describe('MinioService', () => {
       ['192.168.1.5', 'private 192.168/16'],
       ['169.254.169.254', 'link-local / cloud metadata'],
       ['0.0.0.1', '"this network"'],
+      ['198.18.0.1', 'IANA benchmarking space 198.18.0.0/15'],
+      [
+        '198.19.255.254',
+        'IANA benchmarking space 198.18.0.0/15 (top of range)',
+      ],
+      ['192.0.2.1', 'documentation space 192.0.2.0/24 (TEST-NET-1)'],
+      ['198.51.100.1', 'documentation space 198.51.100.0/24 (TEST-NET-2)'],
+      ['203.0.113.1', 'documentation space 203.0.113.0/24 (TEST-NET-3)'],
+      ['240.0.0.1', 'reserved for future use 240.0.0.0/4'],
+      ['255.255.255.255', 'broadcast'],
+      ['224.0.0.1', 'multicast'],
+      ['100.64.0.1', 'carrier-grade NAT 100.64/10'],
     ])('rejects an IP-literal host resolving to %s (%s)', async (ip) => {
       const service = await build();
 
-      await expect(
-        service.uploadFromUrl(`http://${ip}/a.png`),
-      ).rejects.toThrow(/disallowed or internal address/);
+      await expect(service.uploadFromUrl(`http://${ip}/a.png`)).rejects.toThrow(
+        /disallowed or internal address/,
+      );
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('allows an IP-literal host resolving to an ordinary public address', async () => {
+      const service = await build();
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }),
+      );
+
+      const result = await service.uploadFromUrl('http://93.184.216.34/a.png');
+
+      expect(result.mimeType).toBe('image/png');
     });
 
     it.each(['::1', 'fe80::1', 'fc00::1', 'fd12::1'])(
@@ -410,6 +434,22 @@ describe('MinioService', () => {
         expect(fetchMock).not.toHaveBeenCalled();
       },
     );
+
+    it.each([
+      ['::ffff:7f00:1', '127.0.0.1 loopback, hex-group IPv4-mapped form'],
+      ['::ffff:127.0.0.1', '127.0.0.1 loopback, dotted IPv4-mapped form'],
+      ['::ffff:a9fe:a9fe', '169.254.169.254 cloud metadata, hex-group form'],
+      ['::ffff:a00:1', '10.0.0.1 private, hex-group form'],
+      ['::ffff:ac10:1', '172.16.0.1 private, hex-group form'],
+      ['::ffff:c0a8:101', '192.168.1.1 private, hex-group form'],
+    ])('rejects an IPv4-mapped IPv6-literal host encoding %s', async (ip) => {
+      const service = await build();
+
+      await expect(
+        service.uploadFromUrl(`http://[${ip}]/a.png`),
+      ).rejects.toThrow(/disallowed or internal address/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
 
     it('rejects a hostname that resolves to a private address via DNS', async () => {
       const service = await build();
@@ -482,6 +522,18 @@ describe('MinioService', () => {
       expect(result.name).toBe('remote-image');
     });
 
+    it('falls back to the raw path segment when it has malformed percent-encoding', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }),
+      );
+
+      const result = await service.uploadFromUrl('http://example.com/%.png');
+
+      expect(result.name).toBe('%.png');
+    });
+
     it('follows a same-origin redirect and re-validates the target', async () => {
       const service = await build();
       dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
@@ -492,16 +544,50 @@ describe('MinioService', () => {
             headers: { location: 'http://example.com/final.png' },
           }),
         )
-        .mockResolvedValueOnce(
-          fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }),
-        );
+        .mockResolvedValueOnce(fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }));
 
-      const result = await service.uploadFromUrl(
-        'http://example.com/redirect',
-      );
+      const result = await service.uploadFromUrl('http://example.com/redirect');
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(result.name).toBe('final.png');
+    });
+
+    it('pins every fetch to a dispatcher bound to the address that was DNS-checked, and closes it once done', async () => {
+      // Guards against DNS rebinding: if the connection instead re-resolved
+      // the hostname itself, an attacker could answer the validation lookup
+      // here with a public address and a later connection lookup with an
+      // internal one. Pinning means only this one resolved address is ever
+      // reachable, no matter what the hostname "really" resolves to.
+      const service = await build();
+      const closeSpy = jest
+        .spyOn(Agent.prototype, 'close')
+        .mockResolvedValue(undefined);
+      dnsMock.lookup.mockResolvedValue([
+        { address: '93.184.216.34', family: 4 },
+      ]);
+      fetchMock
+        .mockResolvedValueOnce(
+          fakeRemoteResponse({
+            status: 302,
+            headers: { location: 'http://example.com/final.png' },
+          }),
+        )
+        .mockResolvedValueOnce(fakeRemoteResponse({ bodyChunks: [PNG_BYTES] }));
+
+      await service.uploadFromUrl('http://example.com/redirect');
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      for (const [, init] of fetchMock.mock.calls) {
+        expect((init as { dispatcher: unknown }).dispatcher).toBeInstanceOf(
+          Agent,
+        );
+      }
+      // One dispatcher per hop (redirect hop + final hop) — each closed
+      // exactly once: the redirect hop right away, the final hop only after
+      // its body was fully read.
+      expect(closeSpy).toHaveBeenCalledTimes(2);
+
+      closeSpy.mockRestore();
     });
 
     it('rejects a redirect into a disallowed address', async () => {
@@ -517,6 +603,24 @@ describe('MinioService', () => {
       await expect(
         service.uploadFromUrl('http://example.com/redirect'),
       ).rejects.toThrow(/disallowed or internal address/);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a redirect with a malformed Location header as a bad request, not a 500', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValueOnce(
+        fakeRemoteResponse({
+          status: 302,
+          // Unparsable even as a relative reference against currentUrl —
+          // `new URL(location, currentUrl)` throws on this.
+          headers: { location: 'http://[' },
+        }),
+      );
+
+      const upload = service.uploadFromUrl('http://example.com/redirect');
+      await expect(upload).rejects.toBeInstanceOf(BadRequestException);
+      await expect(upload).rejects.toThrow(/invalid location/);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
@@ -592,6 +696,43 @@ describe('MinioService', () => {
       await expect(
         service.uploadFromUrl('http://example.com/huge.png'),
       ).rejects.toThrow(/exceeds the .* byte limit/);
+      expect(mockClient.putObject).not.toHaveBeenCalled();
+    });
+
+    it('aborts a body read that stalls past the fetch timeout', async () => {
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        body: {
+          getReader: () => ({
+            read: () => new Promise(() => {}), // never resolves
+            cancel: async () => {},
+          }),
+        },
+      });
+      // The real undici Agent this pins the request to would otherwise hang
+      // indefinitely once fake timers are active (its own internal cleanup
+      // relies on real timers) — stub it out since draining a real
+      // connection pool isn't what this test is exercising.
+      const closeSpy = jest
+        .spyOn(Agent.prototype, 'close')
+        .mockResolvedValue(undefined);
+
+      jest.useFakeTimers();
+      try {
+        const upload = service.uploadFromUrl('http://example.com/slow.png');
+        // Attach the rejection assertion before advancing the clock, so a
+        // handler is already in place the instant the timeout fires.
+        const assertion = expect(upload).rejects.toThrow(/timed out/i);
+        await jest.advanceTimersByTimeAsync(10_000);
+        await assertion;
+      } finally {
+        jest.useRealTimers();
+        closeSpy.mockRestore();
+      }
       expect(mockClient.putObject).not.toHaveBeenCalled();
     });
 

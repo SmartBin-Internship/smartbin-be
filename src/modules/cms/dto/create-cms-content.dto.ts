@@ -2,7 +2,6 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsEnum,
   IsISO8601,
-  IsObject,
   IsOptional,
   IsString,
   MaxLength,
@@ -13,6 +12,7 @@ import {
   CmsContentType,
   CmsPublishPage,
 } from '../entities/cms-content.entity';
+import { IsStringRecord } from './is-string-record.validator';
 
 export class CreateCmsContentDto {
   @ApiProperty({ enum: CmsContentType })
@@ -102,6 +102,6 @@ export class CreateCmsContentDto {
     additionalProperties: true,
   })
   @IsOptional()
-  @IsObject()
+  @IsStringRecord()
   fields?: Record<string, string>;
 }

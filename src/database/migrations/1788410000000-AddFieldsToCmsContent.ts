@@ -17,9 +17,7 @@ export class AddFieldsToCmsContent1788410000000 implements MigrationInterface {
     const hasFields = table.columns.some((c) => c.name === 'fields');
     if (hasFields) return;
 
-    await queryRunner.query(
-      `ALTER TABLE "cms_contents" ADD "fields" jsonb`,
-    );
+    await queryRunner.query(`ALTER TABLE "cms_contents" ADD "fields" jsonb`);
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {

@@ -9,43 +9,89 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { lookup } from 'dns/promises';
+import type { LookupAddress, LookupOptions } from 'dns';
 import { isIP } from 'net';
 import { BucketItem, Client } from 'minio';
+import { Agent, fetch, type Response } from 'undici';
+import ipaddr from 'ipaddr.js';
 
 /** Mirrors the multipart upload limit in MediaController (10MB). */
 export const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 
-/** How long a single remote-image fetch may run before it is aborted. */
+/**
+ * How long a single remote-image fetch may run before it is aborted —
+ * covers the whole operation, from the request going out through the
+ * response body being fully read, not just the wait for headers. Without
+ * that, a server that answers quickly and then drips the body forever could
+ * hold the request handler and its pinned connection open indefinitely.
+ */
 const REMOTE_FETCH_TIMEOUT_MS = 10_000;
 
 /** Redirect hops allowed while fetching a remote image (see uploadFromUrl). */
 const MAX_REMOTE_REDIRECTS = 5;
 
 /**
+ * Additional non-public ranges that the installed `ipaddr.js` (1.9.1)
+ * doesn't classify under any special-purpose range at all — `range()`
+ * reports plain addresses in these blocks as ordinary `unicast`, the same
+ * as a real public address, so the allowlist check below can't catch them
+ * on its own. Checked explicitly in addition to `range()`.
+ *
+ * - 198.18.0.0/15 — IANA "Benchmarking" (RFC 2544): reserved for network
+ *   equipment throughput testing, never routed on the public internet.
+ */
+const EXTRA_DISALLOWED_IPV4_CIDRS: [ipaddr.IPv4, number][] = [
+  [ipaddr.IPv4.parse('198.18.0.0'), 15],
+];
+
+/**
  * True when `address` (an IPv4/IPv6 literal, as returned by DNS resolution)
- * falls inside a loopback, private, link-local, or "this network" range.
- * Used to stop the "add image from URL" feature from being used as an SSRF
- * pivot against the server's own host or internal network (e.g. a cloud
- * metadata endpoint at 169.254.169.254).
+ * is anything other than an ordinary publicly-routable address. Used to stop
+ * the "add image from URL" feature from being used as an SSRF pivot against
+ * the server's own host or internal network.
+ *
+ * This is deliberately an allowlist, not a blocklist: `ipaddr.js` classifies
+ * every address into a named range (`loopback`, `private`, `linkLocal`,
+ * `uniqueLocal`, `carrierGradeNat`, `multicast`, `reserved`, ...) and falls
+ * back to `unicast` only for addresses that don't match any special-purpose
+ * range — i.e. ordinary global unicast space. A blocklist has to be kept in
+ * sync with every range `ipaddr.js` knows about, and it is easy to miss one
+ * — this project's previous blocklist omitted `reserved` entirely, which
+ * covers documentation space like 192.0.2.0/24 and 203.0.113.0/24: none of
+ * those are internal to this host, but none are meant to be publicly
+ * reachable either. Requiring `range() === 'unicast'` rejects those,
+ * `multicast`, `broadcast`, and any future special-purpose range the same
+ * way, without needing to name it here — plus the ranges in
+ * `EXTRA_DISALLOWED_IPV4_CIDRS` that `ipaddr.js` itself doesn't know about.
+ *
+ * IPv6 has multiple ways to spell an IPv4 address as an IPv6 literal — e.g.
+ * `::ffff:127.0.0.1` (dotted) and `::ffff:7f00:1` (hex groups) both mean
+ * 127.0.0.1. A naive check that only unwraps the dotted form lets the hex
+ * form slip through as an "IPv6 address" that matches none of the IPv6
+ * range rules either. `ipaddr.process()` parses either IPv6 notation and,
+ * for an IPv4-mapped address, hands back the plain IPv4 address it encodes,
+ * so classification below always runs against the real address instead of
+ * whichever spelling the caller used.
  */
 function isDisallowedAddress(address: string): boolean {
-  const ipv4 = address.startsWith('::ffff:') ? address.slice(7) : address;
-
-  if (isIP(ipv4) === 4) {
-    const [a, b] = ipv4.split('.').map(Number);
-    if (a === 127) return true; // loopback
-    if (a === 10) return true; // private
-    if (a === 172 && b >= 16 && b <= 31) return true; // private
-    if (a === 192 && b === 168) return true; // private
-    if (a === 169 && b === 254) return true; // link-local, incl. cloud metadata
-    if (a === 0) return true; // "this network"
-    return false;
+  let parsed: ipaddr.IPv4 | ipaddr.IPv6;
+  try {
+    parsed = ipaddr.process(address);
+  } catch {
+    // Not a parseable IP literal — treat as disallowed rather than letting
+    // something we can't classify through.
+    return true;
   }
 
-  const lower = address.toLowerCase();
-  if (lower === '::1') return true; // loopback
-  if (lower.startsWith('fe80:')) return true; // link-local
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // unique local
+  if (parsed.range() !== 'unicast') return true;
+
+  if (parsed.kind() === 'ipv4') {
+    const ipv4 = parsed as ipaddr.IPv4;
+    if (EXTRA_DISALLOWED_IPV4_CIDRS.some((cidr) => ipv4.match(cidr))) {
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -251,29 +297,57 @@ export class MinioService implements OnModuleInit {
    * just linking to (and trusting the uptime of) a third-party URL.
    */
   async uploadFromUrl(rawUrl: string, name?: string): Promise<UploadedMedia> {
-    const { response, finalUrl } = await this.fetchRemoteImage(rawUrl);
+    const { response, finalUrl, dispatcher, signal, cancelTimeout } =
+      await this.fetchRemoteImage(rawUrl);
 
-    if (!response.ok) {
-      throw new BadRequestException(
-        `That URL returned HTTP ${response.status}`,
+    try {
+      if (!response.ok) {
+        throw new BadRequestException(
+          `That URL returned HTTP ${response.status}`,
+        );
+      }
+
+      const contentLength = Number(response.headers.get('content-length'));
+      if (contentLength > MAX_FILE_SIZE_BYTES) {
+        throw new PayloadTooLargeException(
+          `Remote image exceeds the ${MAX_FILE_SIZE_BYTES} byte limit`,
+        );
+      }
+
+      const buffer = await this.readBodyWithLimit(
+        response,
+        MAX_FILE_SIZE_BYTES,
+        signal,
       );
-    }
 
-    const contentLength = Number(response.headers.get('content-length'));
-    if (contentLength > MAX_FILE_SIZE_BYTES) {
-      throw new PayloadTooLargeException(
-        `Remote image exceeds the ${MAX_FILE_SIZE_BYTES} byte limit`,
+      const pathName = this.safeDecodeURIComponent(
+        new URL(finalUrl).pathname.split('/').pop() ?? '',
       );
+      const originalName = name?.trim() || pathName || 'remote-image';
+
+      return this.storeBuffer(buffer, originalName);
+    } finally {
+      // The fetch timeout and dispatcher are both kept open until the body
+      // above is fully read — clearing/closing either earlier would either
+      // leave a stalled body read unbounded, or tear down the pinned
+      // connection mid-stream (see createPinnedDispatcher).
+      cancelTimeout();
+      await dispatcher.close().catch(() => {});
     }
+  }
 
-    const buffer = await this.readBodyWithLimit(response, MAX_FILE_SIZE_BYTES);
-
-    const pathName = decodeURIComponent(
-      new URL(finalUrl).pathname.split('/').pop() ?? '',
-    );
-    const originalName = name?.trim() || pathName || 'remote-image';
-
-    return this.storeBuffer(buffer, originalName);
+  /**
+   * `decodeURIComponent` throws `URIError` on malformed percent-encoding
+   * (e.g. a lone `%`). That's just a cosmetic filename derived from the
+   * URL path, so a decode failure should fall back to the raw segment
+   * rather than fail the whole upload after the image was already fetched.
+   */
+  private safeDecodeURIComponent(value: string): string {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
   }
 
   /**
@@ -282,13 +356,34 @@ export class MinioService implements OnModuleInit {
    * `validateRemoteImageUrl` before it is requested — otherwise a URL that
    * passes the initial SSRF check could 302 the server straight into an
    * internal address.
+   *
+   * Each hop's request is pinned (via `createPinnedDispatcher`) to the exact
+   * address `validateRemoteImageUrl` just checked, so the connection can't
+   * land somewhere else — see that method for why a second, independent
+   * resolution at connect time would otherwise reopen the SSRF hole.
+   *
+   * The returned `dispatcher` backs the final response's body stream and
+   * must stay open — and be closed by the caller — until that body has been
+   * fully read. The returned `cancelTimeout` must likewise only be called
+   * once that read is done: the fetch timeout stays armed through the body
+   * read so a stalled/slow-dripped response can't hold the connection open
+   * indefinitely (see REMOTE_FETCH_TIMEOUT_MS).
    */
-  private async fetchRemoteImage(
-    rawUrl: string,
-  ): Promise<{ response: Response; finalUrl: string }> {
-    let currentUrl = await this.validateRemoteImageUrl(rawUrl);
+  private async fetchRemoteImage(rawUrl: string): Promise<{
+    response: Response;
+    finalUrl: string;
+    dispatcher: Agent;
+    signal: AbortSignal;
+    cancelTimeout: () => void;
+  }> {
+    let {
+      url: currentUrl,
+      address,
+      family,
+    } = await this.validateRemoteImageUrl(rawUrl);
 
     for (let redirects = 0; ; redirects++) {
+      const dispatcher = this.createPinnedDispatcher(address, family);
       const controller = new AbortController();
       const timeout = setTimeout(
         () => controller.abort(),
@@ -301,16 +396,23 @@ export class MinioService implements OnModuleInit {
         response = await fetch(currentUrl, {
           signal: controller.signal,
           redirect: 'manual',
+          dispatcher,
         });
       } catch (error) {
+        clearTimeout(timeout);
+        await dispatcher.close().catch(() => {});
         throw new BadRequestException(
           `Could not fetch that URL: ${(error as Error).message}`,
         );
-      } finally {
-        clearTimeout(timeout);
       }
 
       if (response.status >= 300 && response.status < 400) {
+        // This hop's body is never read — safe to clear the timeout and tear
+        // its connection down immediately rather than holding either open
+        // until the next hop (or the caller) closes it.
+        clearTimeout(timeout);
+        await dispatcher.close().catch(() => {});
+
         const location = response.headers.get('location');
         if (!location) {
           throw new BadRequestException(
@@ -320,14 +422,68 @@ export class MinioService implements OnModuleInit {
         if (redirects >= MAX_REMOTE_REDIRECTS) {
           throw new BadRequestException('That URL redirected too many times.');
         }
-        currentUrl = await this.validateRemoteImageUrl(
-          new URL(location, currentUrl).toString(),
-        );
+
+        let redirectUrl: URL;
+        try {
+          redirectUrl = new URL(location, currentUrl);
+        } catch {
+          throw new BadRequestException(
+            'That URL redirected to an invalid location.',
+          );
+        }
+
+        ({
+          url: currentUrl,
+          address,
+          family,
+        } = await this.validateRemoteImageUrl(redirectUrl.toString()));
         continue;
       }
 
-      return { response, finalUrl: currentUrl };
+      return {
+        response,
+        finalUrl: currentUrl,
+        dispatcher,
+        signal: controller.signal,
+        cancelTimeout: () => clearTimeout(timeout),
+      };
     }
+  }
+
+  /**
+   * Builds an outbound-connection dispatcher pinned to `address` — used so
+   * the request `fetchRemoteImage` makes cannot resolve the hostname to a
+   * different address than the one `validateRemoteImageUrl` just checked.
+   *
+   * Without this, the SSRF guard and the actual fetch each perform their own
+   * DNS lookup for the same hostname: a DNS-rebinding attacker can answer the
+   * first (validation) lookup with a public address and the second
+   * (connection) lookup — made moments later, by a different resolver call —
+   * with an internal one (e.g. the cloud metadata endpoint). Overriding the
+   * connector's `lookup` to always hand back the already-validated address
+   * means no second resolution ever happens; the TLS/Host hostname is
+   * untouched, so certificate and virtual-host matching still work normally.
+   */
+  private createPinnedDispatcher(address: string, family: 4 | 6): Agent {
+    return new Agent({
+      connect: {
+        lookup: (
+          _hostname: string,
+          options: LookupOptions & { all?: boolean },
+          callback: (
+            error: NodeJS.ErrnoException | null,
+            address: string | LookupAddress[],
+            family?: number,
+          ) => void,
+        ) => {
+          if (options.all) {
+            callback(null, [{ address, family }]);
+          } else {
+            callback(null, address, family);
+          }
+        },
+      },
+    });
   }
 
   private async storeBuffer(
@@ -366,18 +522,50 @@ export class MinioService implements OnModuleInit {
   }
 
   /**
+   * Rejects with a timeout error as soon as `signal` fires, so a caller can
+   * race it against a read that would otherwise hang indefinitely (e.g. a
+   * server that stops sending bytes mid-body without closing the
+   * connection). Not relying on the underlying fetch implementation to
+   * cancel an in-flight body read itself once its signal aborts, since that
+   * behavior isn't guaranteed by every fetch/stream implementation.
+   */
+  private onAbort(signal: AbortSignal): Promise<never> {
+    return new Promise((_, reject) => {
+      const fail = () =>
+        reject(new BadRequestException('Timed out reading that URL'));
+      if (signal.aborted) {
+        fail();
+        return;
+      }
+      signal.addEventListener('abort', fail, { once: true });
+    });
+  }
+
+  /**
    * Reads a fetch Response body up to `maxBytes`, aborting the stream the
    * moment it is exceeded rather than buffering an unbounded download —
    * a malicious or misconfigured URL cannot skip the size check by
-   * omitting/understating its Content-Length header.
+   * omitting/understating its Content-Length header. Also races every read
+   * against `signal` so a body that stalls mid-stream past the caller's
+   * fetch timeout is cut short instead of held open indefinitely.
    */
   private async readBodyWithLimit(
     response: Response,
     maxBytes: number,
+    signal: AbortSignal,
   ): Promise<Buffer> {
-    const reader = response.body?.getReader();
+    // Created once and reused across every race below — creating a fresh
+    // listener per chunk read would pile one up on `signal` per chunk for
+    // the lifetime of the read.
+    const aborted = this.onAbort(signal);
+
+    const reader = (
+      response.body as ReadableStream<Uint8Array> | null
+    )?.getReader();
     if (!reader) {
-      const buffer = Buffer.from(await response.arrayBuffer());
+      const buffer = Buffer.from(
+        await Promise.race([response.arrayBuffer(), aborted]),
+      );
       if (buffer.length > maxBytes) {
         throw new PayloadTooLargeException(
           `Remote image exceeds the ${maxBytes} byte limit`,
@@ -389,7 +577,7 @@ export class MinioService implements OnModuleInit {
     const chunks: Buffer[] = [];
     let total = 0;
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), aborted]);
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
@@ -405,12 +593,21 @@ export class MinioService implements OnModuleInit {
 
   /**
    * Parses and resolves `rawUrl`, rejecting anything that isn't a plain
-   * http(s) URL pointing at a public address. This is the SSRF guard for
-   * "add from URL": without it, a privileged CMS user could point the
-   * server at internal services (e.g. a cloud metadata endpoint) and have
-   * the response stored as a "downloaded image".
+   * http(s) URL pointing at a public address, and returns the exact address
+   * that resolution landed on. This is the SSRF guard for "add from URL":
+   * without it, a privileged CMS user could point the server at internal
+   * services (e.g. a cloud metadata endpoint) and have the response stored
+   * as a "downloaded image".
+   *
+   * The caller must pin its actual connection to the returned `address`
+   * (see `createPinnedDispatcher`) rather than letting the request resolve
+   * the hostname again — otherwise this check and the real connection are
+   * two independent DNS lookups, and a DNS-rebinding attacker can simply
+   * answer them differently.
    */
-  private async validateRemoteImageUrl(rawUrl: string): Promise<string> {
+  private async validateRemoteImageUrl(
+    rawUrl: string,
+  ): Promise<{ url: string; address: string; family: 4 | 6 }> {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
@@ -428,22 +625,40 @@ export class MinioService implements OnModuleInit {
     // (e.g. "[::1]"), which `isIP`/`dns.lookup` don't recognise — strip the
     // brackets so a bracketed literal is treated as the IP it is.
     const hostname = parsed.hostname.replace(/^\[(.+)\]$/, '$1');
-    let addresses: string[];
+    const literalFamily = isIP(hostname);
+    let candidates: { address: string; family?: number }[];
     try {
-      addresses = isIP(hostname)
-        ? [hostname]
-        : (await lookup(hostname, { all: true })).map((entry) => entry.address);
+      candidates = literalFamily
+        ? [{ address: hostname, family: literalFamily }]
+        : await lookup(hostname, { all: true });
     } catch {
       throw new BadRequestException('That URL host could not be resolved.');
     }
 
-    if (addresses.length === 0 || addresses.some(isDisallowedAddress)) {
+    if (
+      candidates.length === 0 ||
+      candidates.some((candidate) => isDisallowedAddress(candidate.address))
+    ) {
       throw new BadRequestException(
         'That URL points to a disallowed or internal address.',
       );
     }
 
-    return parsed.toString();
+    const [{ address, family }] = candidates;
+    return { url: parsed.toString(), address, family: family === 6 ? 6 : 4 };
+  }
+
+  /**
+   * Recovers the bucket object key from a URL previously handed out by
+   * `storeBuffer`/`list` (`${publicUrl}/<key>`). Callers that persist the
+   * full public URL rather than a `media:<key>` token (CMS content's
+   * `image`/`imageUrl`, product `images`) need this to resolve those URLs
+   * back to the key `exists`/`remove` operate on. Returns null for anything
+   * that isn't one of this bucket's own URLs.
+   */
+  keyFromUrl(url: string): string | null {
+    const prefix = `${this.publicUrl}/`;
+    return url.startsWith(prefix) ? url.slice(prefix.length) : null;
   }
 
   async remove(key: string): Promise<void> {

@@ -5,6 +5,9 @@
   "author": "",
   "private": true,
   "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20.18.1"
+  },
   "scripts": {
     "build": "nest build",
     "typeorm": "typeorm-ts-node-commonjs -d src/data-source.ts",
@@ -53,7 +56,8 @@
     "pg": "^8.22.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
-    "typeorm": "^1.0.0"
+    "typeorm": "^1.0.0",
+    "undici": "^7.29.1"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.2.0",
