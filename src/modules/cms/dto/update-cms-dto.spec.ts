@@ -100,6 +100,37 @@ describe('CMS DTO null handling', () => {
         { ...validContent, image: null },
         { ...validContent, image: null },
       ));
+
+    // Regression: `fields` values are later `.split('|')`'d by
+    // CmsService's reference-extraction logic — a non-string value must be
+    // rejected here rather than reaching that code and throwing a 500.
+    it('rejects a fields map containing a non-string value', () =>
+      rejects(CreateCmsContentDto, {
+        ...validContent,
+        fields: { hero: 1 },
+      }));
+
+    it('rejects a fields map containing null/array values', () =>
+      Promise.all([
+        rejects(CreateCmsContentDto, {
+          ...validContent,
+          fields: { hero: null },
+        }),
+        rejects(CreateCmsContentDto, {
+          ...validContent,
+          fields: { hero: ['a', 'b'] },
+        }),
+      ]));
+
+    it('rejects a fields value that is an array instead of an object', () =>
+      rejects(CreateCmsContentDto, { ...validContent, fields: ['a'] }));
+
+    it('accepts a fields map whose values are all strings', () =>
+      resolvesTo(
+        CreateCmsContentDto,
+        { ...validContent, fields: { hero: 'media:uuid.png' } },
+        { ...validContent, fields: { hero: 'media:uuid.png' } },
+      ));
   });
 
   describe('CreateCmsFaqDto', () => {
@@ -163,6 +194,16 @@ describe('CMS DTO null handling', () => {
         UpdateCmsContentDto,
         { type: CmsContentType.PAGE, page: CmsPublishPage.HOME },
         { type: CmsContentType.PAGE, page: CmsPublishPage.HOME },
+      ));
+
+    it('rejects a fields map containing a non-string value', () =>
+      rejects(UpdateCmsContentDto, { fields: { hero: 1 } }));
+
+    it('accepts a fields map whose values are all strings', () =>
+      resolvesTo(
+        UpdateCmsContentDto,
+        { fields: { hero: 'media:uuid.png' } },
+        { fields: { hero: 'media:uuid.png' } },
       ));
   });
 

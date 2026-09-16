@@ -12,6 +12,7 @@ import {
   CmsContentType,
   CmsPublishPage,
 } from '../entities/cms-content.entity';
+import { IsStringRecord } from './is-string-record.validator';
 
 export class CreateCmsContentDto {
   @ApiProperty({ enum: CmsContentType })
@@ -93,4 +94,14 @@ export class CreateCmsContentDto {
   @IsOptional()
   @IsISO8601()
   endDate?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Arbitrary per-field map for the admin page-section editor (e.g. { eyebrow, title, slides })',
+    type: 'object',
+    additionalProperties: true,
+  })
+  @IsOptional()
+  @IsStringRecord()
+  fields?: Record<string, string>;
 }

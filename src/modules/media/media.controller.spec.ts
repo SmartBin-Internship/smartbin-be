@@ -1,8 +1,10 @@
+import { ConflictException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { MediaController } from './media.controller';
 import { MinioService } from './minio.service';
+import { CmsService } from '../cms/cms.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 
@@ -13,11 +15,17 @@ describe('MediaController', () => {
     upload: jest.fn(),
     remove: jest.fn(),
   };
+  const cmsService = {
+    deleteMediaObject: jest.fn(),
+  };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [MediaController],
-      providers: [{ provide: MinioService, useValue: minioService }],
+      providers: [
+        { provide: MinioService, useValue: minioService },
+        { provide: CmsService, useValue: cmsService },
+      ],
     }).compile();
     controller = module.get(MediaController);
   });
@@ -38,11 +46,33 @@ describe('MediaController', () => {
     expect(res).toEqual({ key: 'uuid.png' });
   });
 
-  it('remove() deletes and echoes the key', async () => {
+  it('remove() delegates to CmsService.deleteMediaObject with a remover for this key', async () => {
+    cmsService.deleteMediaObject.mockImplementation(
+      async (key: string, removeFn: () => Promise<void>) => {
+        await removeFn();
+      },
+    );
     minioService.remove.mockResolvedValue(undefined);
+
     const res = await controller.remove('uuid.png');
+
+    expect(cmsService.deleteMediaObject).toHaveBeenCalledWith(
+      'uuid.png',
+      expect.any(Function),
+    );
     expect(minioService.remove).toHaveBeenCalledWith('uuid.png');
     expect(res).toEqual({ key: 'uuid.png', deleted: true });
+  });
+
+  it('remove() rejects without deleting when CmsService reports the key is still referenced', async () => {
+    cmsService.deleteMediaObject.mockRejectedValue(
+      new ConflictException('still referenced'),
+    );
+
+    await expect(controller.remove('uuid.png')).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(minioService.remove).not.toHaveBeenCalled();
   });
 
   // Regression: the ParseFilePipe only runs on the real multipart route, so
@@ -62,7 +92,10 @@ describe('MediaController', () => {
     beforeEach(async () => {
       const module: TestingModule = await Test.createTestingModule({
         controllers: [MediaController],
-        providers: [{ provide: MinioService, useValue: minioService }],
+        providers: [
+          { provide: MinioService, useValue: minioService },
+          { provide: CmsService, useValue: cmsService },
+        ],
       })
         .overrideGuard(JwtAuthGuard)
         .useValue({ canActivate: () => true })
