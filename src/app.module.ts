@@ -32,6 +32,7 @@ import { SensorReadingsModule } from './modules/sensor-readings/sensor-readings.
 import { SystemSettingsModule } from './modules/system-settings/system-settings.module';
 import { SystemSetting } from './modules/system-settings/entities/system-setting.entity';
 import { LoginAttempt } from './modules/system-settings/entities/login-attempt.entity';
+import { WebsocketModule } from './modules/websocket/websocket.module';
 
 @Module({
   imports: [
@@ -51,6 +52,7 @@ import { LoginAttempt } from './modules/system-settings/entities/login-attempt.e
     ActivityLogsModule,
     SensorReadingsModule,
     SystemSettingsModule,
+    WebsocketModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({

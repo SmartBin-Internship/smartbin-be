@@ -25,6 +25,7 @@ import {
   extractDistrictFromLocation,
   toCanonicalDistrictName,
 } from '../../common/utils/district-jurisdiction.util';
+import { WebsocketService } from '../websocket/websocket.service';
 
 export interface RequestUser {
   userId: string;
@@ -66,6 +67,8 @@ export class BinsService {
     private readonly userRepository: Repository<User>,
 
     private readonly dataSource: DataSource,
+
+    private readonly websocketService: WebsocketService,
   ) {}
 
   private async assertDeviceEuiAvailable(
@@ -577,6 +580,21 @@ export class BinsService {
     const now = new Date();
     const previousStatus = bin.status?.status;
     const BATTERY_LOW_THRESHOLD = 15;
+    type LiveAlertEvent = {
+      event: 'alert:created' | 'alert:updated';
+      alert: {
+        id?: string;
+        binId: string;
+        type: AlertType;
+        severity?: string;
+        message: string;
+        isResolved: boolean;
+        triggeredAt?: string;
+        resolvedAt?: string | null;
+      };
+    };
+
+    const liveAlerts: LiveAlertEvent[] = [];
 
     try {
       await this.dataSource.transaction(async (manager) => {
@@ -635,6 +653,18 @@ export class BinsService {
             alertToResolve.resolvedAt = now;
             alertToResolve.resolutionNotes = `Auto-resolved: bin fill level returned to normal (${fill}%).`;
             await manager.save(alertToResolve);
+            liveAlerts.push({
+              event: 'alert:updated',
+              alert: {
+                id: alertToResolve.id,
+                binId,
+                type: alertToResolve.type,
+                severity: alertToResolve.severity,
+                message: alertToResolve.message,
+                isResolved: true,
+                resolvedAt: now.toISOString(),
+              },
+            });
           }
         } else if (
           (newStatus === BinStatusEnum.WARNING ||
@@ -656,6 +686,18 @@ export class BinsService {
               warnAlert.resolvedAt = now;
               warnAlert.resolutionNotes = `Superseded: bin reached critical capacity (${fill}%).`;
               await manager.save(warnAlert);
+              liveAlerts.push({
+                event: 'alert:updated',
+                alert: {
+                  id: warnAlert.id,
+                  binId,
+                  type: warnAlert.type,
+                  severity: warnAlert.severity,
+                  message: warnAlert.message,
+                  isResolved: true,
+                  resolvedAt: now.toISOString(),
+                },
+              });
             }
           }
 
@@ -677,7 +719,7 @@ export class BinsService {
             .getOne();
 
           if (!existingAlert) {
-            await manager.insert(Alert, {
+            const insertResult = await manager.insert(Alert, {
               binId: binId,
               type: alertType,
               severity: getDefaultSeverityForType(alertType),
@@ -685,6 +727,18 @@ export class BinsService {
               isResolved: false,
               triggeredAt: now,
               resolvedAt: undefined,
+            });
+            liveAlerts.push({
+              event: 'alert:created',
+              alert: {
+                id: insertResult.identifiers?.[0]?.id as string | undefined,
+                binId,
+                type: alertType,
+                severity: getDefaultSeverityForType(alertType),
+                message,
+                isResolved: false,
+                triggeredAt: now.toISOString(),
+              },
             });
           }
         }
@@ -701,14 +755,27 @@ export class BinsService {
               .getOne();
 
             if (!existingBatteryAlert) {
-              await manager.insert(Alert, {
+              const message = `Bin "${bin.name}" battery is low (${battery}%)`;
+              const insertResult = await manager.insert(Alert, {
                 binId,
                 type: AlertType.BATTERY_LOW,
                 severity: getDefaultSeverityForType(AlertType.BATTERY_LOW),
-                message: `Bin "${bin.name}" battery is low (${battery}%)`,
+                message,
                 isResolved: false,
                 triggeredAt: now,
                 resolvedAt: undefined,
+              });
+              liveAlerts.push({
+                event: 'alert:created',
+                alert: {
+                  id: insertResult.identifiers?.[0]?.id as string | undefined,
+                  binId,
+                  type: AlertType.BATTERY_LOW,
+                  severity: getDefaultSeverityForType(AlertType.BATTERY_LOW),
+                  message,
+                  isResolved: false,
+                  triggeredAt: now.toISOString(),
+                },
               });
             }
           } else {
@@ -724,12 +791,38 @@ export class BinsService {
               batteryAlert.resolvedAt = now;
               batteryAlert.resolutionNotes = `Auto-resolved: battery recovered to ${battery}%.`;
               await manager.save(batteryAlert);
+              liveAlerts.push({
+                event: 'alert:updated',
+                alert: {
+                  id: batteryAlert.id,
+                  binId,
+                  type: batteryAlert.type,
+                  severity: batteryAlert.severity,
+                  message: batteryAlert.message,
+                  isResolved: true,
+                  resolvedAt: now.toISOString(),
+                },
+              });
             }
           }
         }
       });
     } catch (error) {
       this.handleDbError(error);
+    }
+
+    if (bin.ownerId) {
+      this.websocketService.emitToOwner(bin.ownerId, 'bin:updated', {
+        binId,
+        fillLevelPct: fill,
+        batteryPct: battery ?? null,
+        status: newStatus,
+        recordedAt: now.toISOString(),
+      });
+
+      for (const item of liveAlerts) {
+        this.websocketService.emitToOwner(bin.ownerId, item.event, item.alert);
+      }
     }
 
     return this.findOneById(binId);
