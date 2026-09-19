@@ -25,6 +25,7 @@ import {
   extractDistrictFromLocation,
   toCanonicalDistrictName,
 } from '../../common/utils/district-jurisdiction.util';
+import { WebsocketService } from '../websocket/websocket.service';
 
 export interface RequestUser {
   userId: string;
@@ -66,6 +67,8 @@ export class BinsService {
     private readonly userRepository: Repository<User>,
 
     private readonly dataSource: DataSource,
+
+    private readonly websocketService: WebsocketService,
   ) {}
 
   private async assertDeviceEuiAvailable(
@@ -514,13 +517,11 @@ export class BinsService {
 
   /**
    * Simulator: Inject fake sensor data + create alert if needed
-   * - Enforces the same ownership rule as findOneForUser: non-admins may
-   *   only simulate readings for bins they own
-   * - Refuses to run against a bin an admin has set to MAINTENANCE or
-   *   OFFLINE, so the simulator can't be used to silently reactivate it
-   * - Creates a sensor_reading
-   * - Updates bin_statuses
-   * - Creates alert (bin_warning / bin_full) when threshold is crossed
+   * - Ownership / district same as findOneForUser
+   * - Refuses MAINTENANCE / OFFLINE bins
+   * - Creates sensor_reading + updates bin_statuses
+   * - Capacity alerts: bin_warning / bin_full
+   * - Battery alerts: battery_low when battery ≤ 15%
    */
   async simulateSensorReading(
     binId: string,
@@ -530,7 +531,6 @@ export class BinsService {
     rssi?: number,
     snr?: number,
   ): Promise<SmartBin> {
-    // 1. Validate bin exists
     const bin = await this.binRepository.findOne({
       where: { id: binId },
       relations: { status: true },
@@ -539,12 +539,10 @@ export class BinsService {
       throw new NotFoundException(`Bin with id "${binId}" not found`);
     }
 
-    // 1a. Ownership check — mirrors findOneForUser. Only OWNER is restricted to own bins.
     if (user.role === UserRole.OWNER && bin.ownerId !== user.userId) {
       throw new NotFoundException(`Bin with id "${binId}" not found`);
     }
 
-    // 1b. District jurisdiction check — Sub-Admins may only simulate bins within their designated district
     if (user) {
       assertDistrictJurisdiction(
         user,
@@ -554,9 +552,6 @@ export class BinsService {
       );
     }
 
-    // 1c. Administratively-set states are off-limits to the simulator.
-    // A super admin explicitly disabled or is servicing this bin — a
-    // simulated reading must not silently reactivate it.
     const existingStatus = bin.status?.status;
     if (
       existingStatus === BinStatusEnum.OFFLINE ||
@@ -567,7 +562,6 @@ export class BinsService {
       );
     }
 
-    // 2. Clamp values
     const fill = Math.max(0, Math.min(100, Math.round(fillLevelPct)));
     const battery =
       batteryPct != null
@@ -576,7 +570,6 @@ export class BinsService {
     const rssiValue = rssi ?? undefined;
     const snrValue = snr ?? undefined;
 
-    // 3. Decide new status
     let newStatus = BinStatusEnum.AVAILABLE;
     if (fill >= bin.criticalThreshold) {
       newStatus = BinStatusEnum.FULL;
@@ -586,14 +579,25 @@ export class BinsService {
 
     const now = new Date();
     const previousStatus = bin.status?.status;
+    const BATTERY_LOW_THRESHOLD = 15;
+    type LiveAlertEvent = {
+      event: 'alert:created' | 'alert:updated';
+      alert: {
+        id?: string;
+        binId: string;
+        type: AlertType;
+        severity?: string;
+        message: string;
+        isResolved: boolean;
+        triggeredAt?: string;
+        resolvedAt?: string | null;
+      };
+    };
 
-    // 4. Transaction
+    const liveAlerts: LiveAlertEvent[] = [];
+
     try {
       await this.dataSource.transaction(async (manager) => {
-        // 4.1 Insert sensor_reading — use entity + camelCase property names,
-        // NOT the raw table name with snake_case keys. Using a raw string
-        // target causes TypeORM to silently drop unrecognized keys to
-        // DEFAULT, which crashes on the not-null bin_id column.
         await manager.insert(SensorReading, {
           binId: binId,
           fillLevelPct: fill,
@@ -609,7 +613,6 @@ export class BinsService {
           recordedAt: now,
         });
 
-        // 4.2 Update or create bin_statuses
         let binStatus = await manager.findOne(BinStatus, {
           where: { binId },
         });
@@ -635,9 +638,7 @@ export class BinsService {
 
         await manager.save(binStatus);
 
-        // 4.3 Manage capacity alerts (Warning / Full) lifecycle
         if (newStatus === BinStatusEnum.AVAILABLE) {
-          // Bin is emptied or returned to normal level: auto-resolve open capacity alerts
           const openCapacityAlerts = await manager
             .createQueryBuilder(Alert, 'a')
             .where('a.binId = :binId', { binId })
@@ -652,13 +653,24 @@ export class BinsService {
             alertToResolve.resolvedAt = now;
             alertToResolve.resolutionNotes = `Auto-resolved: bin fill level returned to normal (${fill}%).`;
             await manager.save(alertToResolve);
+            liveAlerts.push({
+              event: 'alert:updated',
+              alert: {
+                id: alertToResolve.id,
+                binId,
+                type: alertToResolve.type,
+                severity: alertToResolve.severity,
+                message: alertToResolve.message,
+                isResolved: true,
+                resolvedAt: now.toISOString(),
+              },
+            });
           }
         } else if (
           (newStatus === BinStatusEnum.WARNING ||
             newStatus === BinStatusEnum.FULL) &&
           newStatus !== previousStatus
         ) {
-          // If escalated to FULL, auto-resolve any prior open BIN_WARNING alerts as superseded
           if (newStatus === BinStatusEnum.FULL) {
             const priorWarningAlerts = await manager
               .createQueryBuilder(Alert, 'a')
@@ -674,6 +686,18 @@ export class BinsService {
               warnAlert.resolvedAt = now;
               warnAlert.resolutionNotes = `Superseded: bin reached critical capacity (${fill}%).`;
               await manager.save(warnAlert);
+              liveAlerts.push({
+                event: 'alert:updated',
+                alert: {
+                  id: warnAlert.id,
+                  binId,
+                  type: warnAlert.type,
+                  severity: warnAlert.severity,
+                  message: warnAlert.message,
+                  isResolved: true,
+                  resolvedAt: now.toISOString(),
+                },
+              });
             }
           }
 
@@ -686,7 +710,6 @@ export class BinsService {
               ? `Bin "${bin.name}" is FULL (${fill}%)`
               : `Bin "${bin.name}" is in WARNING state (${fill}%)`;
 
-          // Check if there is already an unresolved alert of the same type.
           const existingAlert = await manager
             .createQueryBuilder(Alert, 'a')
             .select('a.id')
@@ -696,7 +719,7 @@ export class BinsService {
             .getOne();
 
           if (!existingAlert) {
-            await manager.insert(Alert, {
+            const insertResult = await manager.insert(Alert, {
               binId: binId,
               type: alertType,
               severity: getDefaultSeverityForType(alertType),
@@ -705,6 +728,82 @@ export class BinsService {
               triggeredAt: now,
               resolvedAt: undefined,
             });
+            liveAlerts.push({
+              event: 'alert:created',
+              alert: {
+                id: insertResult.identifiers?.[0]?.id as string | undefined,
+                binId,
+                type: alertType,
+                severity: getDefaultSeverityForType(alertType),
+                message,
+                isResolved: false,
+                triggeredAt: now.toISOString(),
+              },
+            });
+          }
+        }
+
+        // Battery low alerts
+        if (battery !== undefined) {
+          if (battery <= BATTERY_LOW_THRESHOLD) {
+            const existingBatteryAlert = await manager
+              .createQueryBuilder(Alert, 'a')
+              .select('a.id')
+              .where('a.binId = :binId', { binId })
+              .andWhere('a.type = :type', { type: AlertType.BATTERY_LOW })
+              .andWhere('a.isResolved = false')
+              .getOne();
+
+            if (!existingBatteryAlert) {
+              const message = `Bin "${bin.name}" battery is low (${battery}%)`;
+              const insertResult = await manager.insert(Alert, {
+                binId,
+                type: AlertType.BATTERY_LOW,
+                severity: getDefaultSeverityForType(AlertType.BATTERY_LOW),
+                message,
+                isResolved: false,
+                triggeredAt: now,
+                resolvedAt: undefined,
+              });
+              liveAlerts.push({
+                event: 'alert:created',
+                alert: {
+                  id: insertResult.identifiers?.[0]?.id as string | undefined,
+                  binId,
+                  type: AlertType.BATTERY_LOW,
+                  severity: getDefaultSeverityForType(AlertType.BATTERY_LOW),
+                  message,
+                  isResolved: false,
+                  triggeredAt: now.toISOString(),
+                },
+              });
+            }
+          } else {
+            const openBatteryAlerts = await manager
+              .createQueryBuilder(Alert, 'a')
+              .where('a.binId = :binId', { binId })
+              .andWhere('a.type = :type', { type: AlertType.BATTERY_LOW })
+              .andWhere('a.isResolved = false')
+              .getMany();
+
+            for (const batteryAlert of openBatteryAlerts) {
+              batteryAlert.isResolved = true;
+              batteryAlert.resolvedAt = now;
+              batteryAlert.resolutionNotes = `Auto-resolved: battery recovered to ${battery}%.`;
+              await manager.save(batteryAlert);
+              liveAlerts.push({
+                event: 'alert:updated',
+                alert: {
+                  id: batteryAlert.id,
+                  binId,
+                  type: batteryAlert.type,
+                  severity: batteryAlert.severity,
+                  message: batteryAlert.message,
+                  isResolved: true,
+                  resolvedAt: now.toISOString(),
+                },
+              });
+            }
           }
         }
       });
@@ -712,7 +811,20 @@ export class BinsService {
       this.handleDbError(error);
     }
 
-    // 5. Return updated bin
+    if (bin.ownerId) {
+      this.websocketService.emitToOwner(bin.ownerId, 'bin:updated', {
+        binId,
+        fillLevelPct: fill,
+        batteryPct: battery ?? null,
+        status: newStatus,
+        recordedAt: now.toISOString(),
+      });
+
+      for (const item of liveAlerts) {
+        this.websocketService.emitToOwner(bin.ownerId, item.event, item.alert);
+      }
+    }
+
     return this.findOneById(binId);
   }
 }

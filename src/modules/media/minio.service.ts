@@ -12,8 +12,10 @@ import { lookup } from 'dns/promises';
 import type { LookupAddress, LookupOptions } from 'dns';
 import { isIP } from 'net';
 import { BucketItem, Client } from 'minio';
-import { Agent, fetch, type Response } from 'undici';
+import { Agent, fetch } from 'undici';
 import ipaddr from 'ipaddr.js';
+
+type UndiciResponse = Awaited<ReturnType<typeof fetch>>;
 
 /** Mirrors the multipart upload limit in MediaController (10MB). */
 export const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
@@ -370,7 +372,7 @@ export class MinioService implements OnModuleInit {
    * indefinitely (see REMOTE_FETCH_TIMEOUT_MS).
    */
   private async fetchRemoteImage(rawUrl: string): Promise<{
-    response: Response;
+    response: UndiciResponse;
     finalUrl: string;
     dispatcher: Agent;
     signal: AbortSignal;
@@ -391,7 +393,7 @@ export class MinioService implements OnModuleInit {
       );
       timeout.unref?.();
 
-      let response: Response;
+      let response: UndiciResponse;
       try {
         response = await fetch(currentUrl, {
           signal: controller.signal,
@@ -550,7 +552,7 @@ export class MinioService implements OnModuleInit {
    * fetch timeout is cut short instead of held open indefinitely.
    */
   private async readBodyWithLimit(
-    response: Response,
+    response: UndiciResponse,
     maxBytes: number,
     signal: AbortSignal,
   ): Promise<Buffer> {

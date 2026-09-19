@@ -12,6 +12,7 @@ import { SmartBin } from './entities/bin.entity';
 import { BinStatus, BinStatusEnum } from './entities/bin-status.entity';
 import { User, UserRole } from '../users/entities/user.entity';
 import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
+import { WebsocketService } from '../websocket/websocket.service';
 
 describe('BinsService', () => {
   let service: BinsService;
@@ -69,6 +70,10 @@ describe('BinsService', () => {
     }),
   };
 
+  const mockWebsocketService = {
+    emitToOwner: jest.fn(),
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
 
@@ -79,6 +84,7 @@ describe('BinsService', () => {
         { provide: getRepositoryToken(BinStatus), useValue: mockBinStatusRepo },
         { provide: getRepositoryToken(User), useValue: mockUserRepo },
         { provide: DataSource, useValue: mockDataSource },
+        { provide: WebsocketService, useValue: mockWebsocketService },
       ],
     }).compile();
 

@@ -296,6 +296,16 @@ describe('CMS DTO null handling', () => {
         { creates: [create] },
         { creates: [create], items: [] },
       ));
+
+    it('rejects a fields map containing a non-string value', () =>
+      rejects(UpdateCmsContentDto, { fields: { hero: 1 } }));
+
+    it('accepts a fields map whose values are all strings', () =>
+      resolvesTo(
+        UpdateCmsContentDto,
+        { fields: { hero: 'media:uuid.png' } },
+        { fields: { hero: 'media:uuid.png' } },
+      ));
   });
 
   describe('UpdateCmsFaqDto', () => {
