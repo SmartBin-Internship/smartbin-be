@@ -297,14 +297,16 @@ describe('CMS DTO null handling', () => {
         { creates: [create], items: [] },
       ));
 
+    // `version` rides along on both: it is a required precondition on every
+    // update now, so without it these would pass or fail on the wrong field.
     it('rejects a fields map containing a non-string value', () =>
-      rejects(UpdateCmsContentDto, { fields: { hero: 1 } }));
+      rejects(UpdateCmsContentDto, { fields: { hero: 1 }, version: 1 }));
 
     it('accepts a fields map whose values are all strings', () =>
       resolvesTo(
         UpdateCmsContentDto,
-        { fields: { hero: 'media:uuid.png' } },
-        { fields: { hero: 'media:uuid.png' } },
+        { fields: { hero: 'media:uuid.png' }, version: 1 },
+        { fields: { hero: 'media:uuid.png' }, version: 1 },
       ));
   });
 

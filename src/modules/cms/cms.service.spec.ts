@@ -8,9 +8,10 @@ import {
 } from '@nestjs/common';
 import { CmsService } from './cms.service';
 import { CmsContent, CmsPublishPage } from './entities/cms-content.entity';
-import { CmsFaq } from './entities/cms-faq.entity';
+import { CmsFaq, CmsFaqStatus, CmsFaqType } from './entities/cms-faq.entity';
 import { CmsProduct, CmsProductStatus } from './entities/cms-product.entity';
 import { PublicProductSort } from './dto/query-public-products.dto';
+import { LegacyCmsFaqCategory } from './dto/query-public-faqs.dto';
 import { MinioService } from '../media/minio.service';
 
 const PUBLIC_URL = 'https://cdn.example.com';
@@ -254,6 +255,51 @@ describe('CmsService', () => {
       expect(faqRepo.find).toHaveBeenCalledWith(
         expect.objectContaining({
           where: expect.objectContaining({ type: 'support' }),
+        }),
+      );
+    });
+
+    /*
+     * A cached public bundle keeps sending the retired `category` after this
+     * deploys — see `LegacyCmsFaqCategory`. Each of these three asserts the
+     * legacy filter still selects the same rows it did before the migration.
+     */
+    it.each([
+      [LegacyCmsFaqCategory.GENERAL, CmsFaqType.GENERAL],
+      [LegacyCmsFaqCategory.SMARTBIN_USAGE, CmsFaqType.PRODUCTS],
+      // Both retired topics collapsed into `support` in the migration.
+      [LegacyCmsFaqCategory.BILLING, CmsFaqType.SUPPORT],
+      [LegacyCmsFaqCategory.TROUBLESHOOTING, CmsFaqType.SUPPORT],
+    ])('maps the legacy %s filter onto %s', async (category, type) => {
+      faqRepo.find.mockResolvedValue([]);
+      await service.findPublishedFaqs({ category });
+      expect(faqRepo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ type }),
+        }),
+      );
+    });
+
+    // A client mid-upgrade can send both; the current field is the one it means.
+    it('prefers type over a legacy category sent alongside it', async () => {
+      faqRepo.find.mockResolvedValue([]);
+      await service.findPublishedFaqs({
+        type: CmsFaqType.MONITORING,
+        category: LegacyCmsFaqCategory.GENERAL,
+      });
+      expect(faqRepo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ type: CmsFaqType.MONITORING }),
+        }),
+      );
+    });
+
+    it('does not narrow at all when neither field is sent', async () => {
+      faqRepo.find.mockResolvedValue([]);
+      await service.findPublishedFaqs({});
+      expect(faqRepo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { status: CmsFaqStatus.PUBLISHED },
         }),
       );
     });

@@ -32,7 +32,10 @@ import {
   PublicProductSort,
   QueryPublicProductsDto,
 } from './dto/query-public-products.dto';
-import { QueryPublicFaqsDto } from './dto/query-public-faqs.dto';
+import {
+  QueryPublicFaqsDto,
+  resolveQueryFaqType,
+} from './dto/query-public-faqs.dto';
 import { MinioService } from '../media/minio.service';
 
 /** A content write's `image`/`imageUrl`/`fields` — the columns that can hold a media or record reference. */
@@ -465,10 +468,14 @@ export class CmsService {
   }
 
   findPublishedFaqs(query: QueryPublicFaqsDto): Promise<CmsFaq[]> {
+    // Either field can carry the filter while cached public bundles are still
+    // sending the retired one — see `resolveQueryFaqType`.
+    const type = resolveQueryFaqType(query);
+
     return this.faqRepo.find({
       where: {
         status: CmsFaqStatus.PUBLISHED,
-        ...(query.type ? { type: query.type } : {}),
+        ...(type ? { type } : {}),
       },
       order: { order: 'ASC', createdAt: 'ASC' },
     });
