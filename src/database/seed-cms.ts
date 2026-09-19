@@ -8,8 +8,8 @@ import {
 } from '../modules/cms/entities/cms-content.entity';
 import {
   CmsFaq,
-  CmsFaqCategory,
   CmsFaqStatus,
+  CmsFaqType,
 } from '../modules/cms/entities/cms-faq.entity';
 import {
   CmsProduct,
@@ -177,7 +177,7 @@ const faqs: Array<Partial<CmsFaq>> = [
     question: 'What is a Smart Bin?',
     answer:
       'A Smart Bin is a connected waste-management solution that helps teams monitor capacity, improve collection planning, and keep public spaces cleaner.',
-    category: CmsFaqCategory.GENERAL,
+    type: CmsFaqType.GENERAL,
     status: CmsFaqStatus.PUBLISHED,
   },
   {
@@ -185,7 +185,7 @@ const faqs: Array<Partial<CmsFaq>> = [
     question: 'Can Smart Bin work for my location?',
     answer:
       'Yes. We can help plan solutions for offices, schools, public spaces, commercial areas, and other locations. Send us a few details and our team will recommend the right setup.',
-    category: CmsFaqCategory.GENERAL,
+    type: CmsFaqType.PRODUCTS,
     status: CmsFaqStatus.PUBLISHED,
   },
   {
@@ -193,7 +193,7 @@ const faqs: Array<Partial<CmsFaq>> = [
     question: 'Do you provide installation and support?',
     answer:
       'Our team can support deployment, setup, and ongoing technical questions. Contact us with your project details so we can guide you through the next steps.',
-    category: CmsFaqCategory.SMARTBIN_USAGE,
+    type: CmsFaqType.INSTALLATION,
     status: CmsFaqStatus.PUBLISHED,
   },
   {
@@ -201,7 +201,7 @@ const faqs: Array<Partial<CmsFaq>> = [
     question: 'How quickly will I receive a reply?',
     answer:
       'We aim to respond during business hours, Monday through Friday from 8:00 AM to 5:00 PM.',
-    category: CmsFaqCategory.GENERAL,
+    type: CmsFaqType.SUPPORT,
     status: CmsFaqStatus.PUBLISHED,
   },
   {
@@ -209,7 +209,7 @@ const faqs: Array<Partial<CmsFaq>> = [
     question: 'How does bin collection scheduling work?',
     answer:
       'Fill-level readings feed route planning so crews are dispatched when bins actually need service, cutting unnecessary trips.',
-    category: CmsFaqCategory.COLLECTION,
+    type: CmsFaqType.COLLECTION,
     status: CmsFaqStatus.PUBLISHED,
   },
 ];

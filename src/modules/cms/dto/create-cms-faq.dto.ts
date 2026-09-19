@@ -8,7 +8,7 @@ import {
   Min,
   ValidateIf,
 } from 'class-validator';
-import { CmsFaqCategory, CmsFaqStatus } from '../entities/cms-faq.entity';
+import { CmsFaqStatus, CmsFaqType } from '../entities/cms-faq.entity';
 
 export class CreateCmsFaqDto {
   // `order` and `status` back non-nullable columns (defaults 0 / `draft`).
@@ -31,9 +31,9 @@ export class CreateCmsFaqDto {
   @IsString()
   answer!: string;
 
-  @ApiProperty({ enum: CmsFaqCategory })
-  @IsEnum(CmsFaqCategory)
-  category!: CmsFaqCategory;
+  @ApiProperty({ enum: CmsFaqType })
+  @IsEnum(CmsFaqType)
+  type!: CmsFaqType;
 
   @ApiPropertyOptional({ enum: CmsFaqStatus, default: CmsFaqStatus.DRAFT })
   @ValidateIf((_, value) => value !== undefined)

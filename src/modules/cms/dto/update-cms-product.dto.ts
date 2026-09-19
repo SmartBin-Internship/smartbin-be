@@ -1,4 +1,5 @@
-import { PartialType } from '@nestjs/swagger';
+import { ApiProperty, PartialType } from '@nestjs/swagger';
+import { IsInt, Min } from 'class-validator';
 import { CreateCmsProductDto } from './create-cms-product.dto';
 
 // `skipNullProperties: false` makes an explicit `null` fall through to the
@@ -12,4 +13,15 @@ import { CreateCmsProductDto } from './create-cms-product.dto';
 // (permits `null`). See `create-cms-product.dto.ts`.
 export class UpdateCmsProductDto extends PartialType(CreateCmsProductDto, {
   skipNullProperties: false,
-}) {}
+}) {
+  // Required optimistic-concurrency precondition — see
+  // `CmsService.applyVersionedUpdate`. Not part of `CreateCmsProductDto`: a
+  // new row always starts at version 1, so a create never needs to submit one.
+  @ApiProperty({
+    description:
+      'Version last read by the client. The update is rejected with 409 if it no longer matches the stored row.',
+  })
+  @IsInt()
+  @Min(1)
+  version!: number;
+}

@@ -5,7 +5,14 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, ObjectLiteral, Repository } from 'typeorm';
+import {
+  DataSource,
+  EntityManager,
+  FindOptionsWhere,
+  ObjectLiteral,
+  QueryFailedError,
+  Repository,
+} from 'typeorm';
 import type { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import {
   CmsContent,
@@ -16,6 +23,7 @@ import { CmsFaq, CmsFaqStatus } from './entities/cms-faq.entity';
 import { CmsProduct, CmsProductStatus } from './entities/cms-product.entity';
 import { CreateCmsContentDto } from './dto/create-cms-content.dto';
 import { UpdateCmsContentDto } from './dto/update-cms-content.dto';
+import { BatchUpdateCmsContentDto } from './dto/batch-update-cms-content.dto';
 import { CreateCmsProductDto } from './dto/create-cms-product.dto';
 import { UpdateCmsProductDto } from './dto/update-cms-product.dto';
 import { CreateCmsFaqDto } from './dto/create-cms-faq.dto';
@@ -36,6 +44,24 @@ type ContentReferenceFields = Pick<
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MEDIA_REFERENCE_PREFIX = 'media:';
+
+/** Postgres `unique_violation`. */
+const UNIQUE_VIOLATION = '23505';
+/** Must match the constraint name in `CmsContent` and its migration. */
+const SECTION_UNIQUE_CONSTRAINT = 'UQ_cms_contents_page_section';
+
+const CONTENT_CONFLICT_MESSAGE =
+  'Content was updated by another user. Refresh to see the latest version, then reapply your changes.';
+const PRODUCT_CONFLICT_MESSAGE =
+  'Product was updated by another user. Refresh to see the latest version, then reapply your changes.';
+const CONTENT_DELETE_CONFLICT_MESSAGE =
+  'Content was updated by another user since it was loaded. Refresh to see the latest version before deleting it.';
+const PRODUCT_DELETE_CONFLICT_MESSAGE =
+  'Product was updated by another user since it was loaded. Refresh to see the latest version before deleting it.';
+const FAQ_CONFLICT_MESSAGE =
+  'FAQ was updated by another user. Refresh to see the latest version, then reapply your changes.';
+const FAQ_DELETE_CONFLICT_MESSAGE =
+  'FAQ was updated by another user since it was loaded. Refresh to see the latest version before deleting it.';
 
 @Injectable()
 export class CmsService {
@@ -83,17 +109,31 @@ export class CmsService {
     if (uniqueKeys.length === 0) return fn();
 
     return this.dataSource.transaction(async (manager) => {
-      for (const key of uniqueKeys) {
-        // hashtextextended folds the key into a 64-bit id for the advisory
-        // lock table; a collision would only ever over-serialize (block two
-        // unrelated keys against each other), never under-serialize.
-        await manager.query(
-          'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
-          [key],
-        );
-      }
+      await this.acquireLocks(manager, uniqueKeys);
       return fn();
     });
+  }
+
+  /**
+   * Acquires every key's transaction-scoped advisory lock on `manager`'s
+   * connection, in the caller's transaction. Split out of `withReferenceLock`
+   * so `batchUpdateContent` can acquire its locks and run its writes inside
+   * one transaction it opens itself — `dataSource.transaction()` can't be
+   * nested, so it can't call `withReferenceLock` (which opens its own).
+   */
+  private async acquireLocks(
+    manager: EntityManager,
+    sortedUniqueKeys: string[],
+  ): Promise<void> {
+    for (const key of sortedUniqueKeys) {
+      // hashtextextended folds the key into a 64-bit id for the advisory
+      // lock table; a collision would only ever over-serialize (block two
+      // unrelated keys against each other), never under-serialize.
+      await manager.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+        [key],
+      );
+    }
   }
 
   /**
@@ -228,39 +268,148 @@ export class CmsService {
 
   /**
    * Persist only the fields the caller actually submitted, as a single
-   * `UPDATE ... WHERE id = ?` statement.
+   * atomic `UPDATE ... WHERE id = ? AND version = ?` statement, bumping
+   * `version` on success.
    *
    * The previous read-modify-`save()` pattern round-tripped the whole entity,
    * so a slow edit (e.g. a title change) that had loaded a stale copy would
    * write every column back — silently reviving a `status` that a concurrent
    * request had meanwhile changed (e.g. an unpublish). A targeted update only
-   * touches the submitted columns, and the affected-row count gives us the
-   * 404 without a separate read.
+   * touches the submitted columns. The `version` precondition closes the
+   * remaining race: without it, two requests reading the same row and each
+   * updating a different subset of columns could both succeed, and whichever
+   * commits last silently discards the other's read-modify-write intent even
+   * though no column collided. Zero affected rows means either the row is
+   * gone (404) or `version` had already moved (409) — checked with one extra
+   * read rather than folded into the `UPDATE`'s result, since the statement
+   * can't tell the two apart on its own.
    */
-  private async applyUpdate<Entity extends ObjectLiteral>(
+  private async applyVersionedUpdate<
+    Entity extends ObjectLiteral & { id: string; version: number },
+    Dto extends { version: number },
+  >(
     repo: Repository<Entity>,
     id: string,
-    dto: object,
+    dto: Dto,
     notFoundMessage: string,
+    conflictMessage: string,
   ): Promise<Entity> {
+    const { version: expectedVersion, ...rest } = dto;
     const fields = Object.fromEntries(
-      Object.entries(dto).filter(([, value]) => value !== undefined),
+      Object.entries(rest as object).filter(([, value]) => value !== undefined),
     ) as QueryDeepPartialEntity<Entity>;
 
-    if (Object.keys(fields).length > 0) {
-      const result = await repo.update(id, fields);
-      if (!result.affected) {
-        throw new NotFoundException(notFoundMessage);
+    if (Object.keys(fields).length === 0) {
+      const current = await repo.findOne({ where: { id } as never });
+      if (!current) throw new NotFoundException(notFoundMessage);
+      if (current.version !== expectedVersion) {
+        throw new ConflictException(conflictMessage);
       }
+      return current;
     }
 
-    const updated = await repo.findOne({
-      where: { id } as never,
-    });
+    const result = await repo
+      .createQueryBuilder()
+      .update()
+      .set({
+        ...fields,
+        version: () => '"version" + 1',
+      })
+      .where('id = :id', { id })
+      .andWhere('version = :expectedVersion', { expectedVersion })
+      .execute();
+
+    if (!result.affected) {
+      const exists = await repo.exists({ where: { id } as never });
+      if (!exists) throw new NotFoundException(notFoundMessage);
+      throw new ConflictException(conflictMessage);
+    }
+
+    const updated = await repo.findOne({ where: { id } as never });
     if (!updated) {
       throw new NotFoundException(notFoundMessage);
     }
     return updated;
+  }
+
+  /**
+   * Delete a row only while it is still at the version the caller loaded, as
+   * a single `DELETE ... WHERE id = ? AND version = ?`.
+   *
+   * A delete is the most destructive write there is, so it takes the same
+   * optimistic-concurrency precondition every PATCH does. An unconditional
+   * delete would let an admin whose management list predates someone else's
+   * edit confirm a removal from that stale row and destroy the newer record —
+   * exactly what the `version` guard on the update path exists to prevent.
+   * Zero affected rows means either the row is already gone (404) or its
+   * version had moved on (409), which one extra read tells apart.
+   */
+  private async applyVersionedDelete<
+    Entity extends ObjectLiteral & { id: string; version: number },
+  >(
+    repo: Repository<Entity>,
+    id: string,
+    expectedVersion: number,
+    notFoundMessage: string,
+    conflictMessage: string,
+  ): Promise<void> {
+    const result = await repo.delete({
+      id,
+      version: expectedVersion,
+    } as FindOptionsWhere<Entity>);
+
+    if (!result.affected) {
+      const exists = await repo.exists({ where: { id } as never });
+      if (!exists) throw new NotFoundException(notFoundMessage);
+      throw new ConflictException(conflictMessage);
+    }
+  }
+
+  /**
+   * Whether `error` is the database rejecting a second record for a
+   * `(page, section)` pair that already has one.
+   */
+  private isDuplicateSection(error: unknown): boolean {
+    if (!(error instanceof QueryFailedError)) return false;
+    const driverError = (error.driverError ?? {}) as {
+      code?: string;
+      constraint?: string;
+    };
+    return (
+      driverError.code === UNIQUE_VIOLATION &&
+      (driverError.constraint === SECTION_UNIQUE_CONSTRAINT ||
+        // Some driver/pooler paths surface the failure without `constraint`
+        // populated; the statement text still names it.
+        error.message.includes(SECTION_UNIQUE_CONSTRAINT))
+    );
+  }
+
+  /**
+   * Runs a content write, turning the `(page, section)` unique violation into
+   * a 409 carrying a message the admin can act on.
+   *
+   * This is the real decision point for two admins creating the same section
+   * at once. The admin client filters used sections out of its picker and
+   * re-reads the content list immediately before saving, but both checks run
+   * before the request that follows them, so both clients can pass and both
+   * POST; only the constraint can reject the second one. An unmapped failure
+   * would reach the admin as a 500 with a driver message, so the outcome is
+   * named here instead.
+   */
+  private async rejectDuplicateSection<T>(
+    page: CmsPublishPage | undefined,
+    section: string | undefined,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await write();
+    } catch (error) {
+      if (!this.isDuplicateSection(error)) throw error;
+      throw new ConflictException(
+        `The '${page ?? 'selected'}' page already has a '${section ?? 'requested'}' section. ` +
+          'Refresh the content list and edit that section instead of adding a second one.',
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -319,7 +468,7 @@ export class CmsService {
     return this.faqRepo.find({
       where: {
         status: CmsFaqStatus.PUBLISHED,
-        ...(query.category ? { category: query.category } : {}),
+        ...(query.type ? { type: query.type } : {}),
       },
       order: { order: 'ASC', createdAt: 'ASC' },
     });
@@ -417,7 +566,9 @@ export class CmsService {
   createContent(dto: CreateCmsContentDto): Promise<CmsContent> {
     return this.withReferenceLock(this.referenceLockKeys(dto), async () => {
       await this.assertReferencesExist(dto);
-      return this.contentRepo.save(this.contentRepo.create(dto));
+      return this.rejectDuplicateSection(dto.page, dto.section, () =>
+        this.contentRepo.save(this.contentRepo.create(dto)),
+      );
     });
   }
 
@@ -427,20 +578,105 @@ export class CmsService {
   ): Promise<CmsContent> {
     return this.withReferenceLock(this.referenceLockKeys(dto), async () => {
       await this.assertReferencesExist(dto);
-      return this.applyUpdate(
-        this.contentRepo,
-        id,
-        dto,
-        `Content with ID '${id}' not found`,
+      // A PATCH can move a record onto a `(page, section)` pair another
+      // record already holds, so it meets the same constraint a create does.
+      return this.rejectDuplicateSection(dto.page, dto.section, () =>
+        this.applyVersionedUpdate(
+          this.contentRepo,
+          id,
+          dto,
+          `Content with ID '${id}' not found`,
+          CONTENT_CONFLICT_MESSAGE,
+        ),
       );
     });
   }
 
-  async removeContent(id: string): Promise<void> {
-    const result = await this.contentRepo.delete(id);
-    if (!result.affected) {
-      throw new NotFoundException(`Content with ID '${id}' not found`);
-    }
+  /**
+   * Create and update several content records as one all-or-nothing
+   * operation: every record in the body is written inside a single
+   * transaction, so a page whose sections share one publish status (the Home
+   * page) can be published or unpublished as a whole. Previously the admin
+   * client sent one PATCH per section, and a failure partway through left the
+   * page half-published — some sections live, others not, with no way to roll
+   * back what had already landed.
+   *
+   * `creates` is part of the same transaction rather than a separate round of
+   * POSTs, which is what makes the guarantee hold the *first* time a page is
+   * filled in too: creating sections up front would publish each one the
+   * moment it landed, so a later failure would leave the public page showing
+   * a partial version of it, and the client could only try to delete the
+   * stragglers afterwards — cleanup that is best-effort by nature and leaves
+   * the page partially published whenever it fails.
+   *
+   * Any record that fails to insert, 404s, 409s on a stale `version`, or
+   * fails its reference check throws, which rolls the whole transaction back
+   * — including the records earlier in the loops that had already been
+   * written.
+   */
+  async batchUpdateContent(
+    dto: BatchUpdateCmsContentDto,
+  ): Promise<CmsContent[]> {
+    const creates = dto.creates ?? [];
+    const items = dto.items ?? [];
+    const lockKeys = [
+      ...new Set(
+        [...creates, ...items].flatMap((record) =>
+          this.referenceLockKeys(record),
+        ),
+      ),
+    ].sort();
+
+    return this.dataSource.transaction(async (manager) => {
+      await this.acquireLocks(manager, lockKeys);
+
+      for (const record of [...creates, ...items]) {
+        await this.assertReferencesExist(record);
+      }
+
+      // Repository bound to this transaction's manager, so every write below
+      // shares the transaction that rolls back on the first failure.
+      const contentRepo = manager.getRepository(CmsContent);
+      const written: CmsContent[] = [];
+
+      for (const create of creates) {
+        written.push(
+          await this.rejectDuplicateSection(create.page, create.section, () =>
+            contentRepo.save(contentRepo.create(create)),
+          ),
+        );
+      }
+
+      for (const { id, ...fields } of items) {
+        written.push(
+          await this.rejectDuplicateSection(fields.page, fields.section, () =>
+            this.applyVersionedUpdate(
+              contentRepo,
+              id,
+              fields,
+              `Content with ID '${id}' not found`,
+              CONTENT_CONFLICT_MESSAGE,
+            ),
+          ),
+        );
+      }
+
+      return written;
+    });
+  }
+
+  /**
+   * `expectedVersion` is the version the admin's list was loaded at — see
+   * `applyVersionedDelete` for why a delete carries one at all.
+   */
+  async removeContent(id: string, expectedVersion: number): Promise<void> {
+    await this.applyVersionedDelete(
+      this.contentRepo,
+      id,
+      expectedVersion,
+      `Content with ID '${id}' not found`,
+      CONTENT_DELETE_CONFLICT_MESSAGE,
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -481,27 +717,35 @@ export class CmsService {
         await this.assertMediaKeysExist(
           this.extractProductMediaKeys(dto.images),
         );
-        return this.applyUpdate(
+        return this.applyVersionedUpdate(
           this.productRepo,
           id,
           dto,
           `Product with ID '${id}' not found`,
+          PRODUCT_CONFLICT_MESSAGE,
         );
       },
     );
   }
 
-  async removeProduct(id: string): Promise<void> {
+  /**
+   * `expectedVersion` is the version the admin's product list was loaded at —
+   * see `applyVersionedDelete` for why a delete carries one at all.
+   */
+  async removeProduct(id: string, expectedVersion: number): Promise<void> {
     await this.withReferenceLock([`record:${id}`], async () => {
       if (await this.isRecordIdReferenced(id)) {
         throw new ConflictException(
           `Product '${id}' is still featured by CMS content and cannot be deleted.`,
         );
       }
-      const result = await this.productRepo.delete(id);
-      if (!result.affected) {
-        throw new NotFoundException(`Product with ID '${id}' not found`);
-      }
+      await this.applyVersionedDelete(
+        this.productRepo,
+        id,
+        expectedVersion,
+        `Product with ID '${id}' not found`,
+        PRODUCT_DELETE_CONFLICT_MESSAGE,
+      );
     });
   }
 
@@ -525,26 +769,42 @@ export class CmsService {
     return this.faqRepo.save(this.faqRepo.create(dto));
   }
 
+  /**
+   * FAQs take the same `version` precondition content and products do. Being
+   * edited one at a time only rules out the multi-section publish race, not two
+   * admins with the same FAQ open: the form submits question, answer and
+   * type together, so a version-less PATCH let the later save write all
+   * three from values read before the earlier one landed, silently reverting
+   * it. `applyVersionedUpdate` rejects that write with a 409 instead.
+   */
   async updateFaq(id: string, dto: UpdateCmsFaqDto): Promise<CmsFaq> {
-    return this.applyUpdate(
+    return this.applyVersionedUpdate(
       this.faqRepo,
       id,
       dto,
       `FAQ with ID '${id}' not found`,
+      FAQ_CONFLICT_MESSAGE,
     );
   }
 
-  async removeFaq(id: string): Promise<void> {
+  /**
+   * `expectedVersion` is the version the admin's FAQ list was loaded at — see
+   * `applyVersionedDelete` for why a delete carries one at all.
+   */
+  async removeFaq(id: string, expectedVersion: number): Promise<void> {
     await this.withReferenceLock([`record:${id}`], async () => {
       if (await this.isRecordIdReferenced(id)) {
         throw new ConflictException(
           `FAQ '${id}' is still featured by CMS content and cannot be deleted.`,
         );
       }
-      const result = await this.faqRepo.delete(id);
-      if (!result.affected) {
-        throw new NotFoundException(`FAQ with ID '${id}' not found`);
-      }
+      await this.applyVersionedDelete(
+        this.faqRepo,
+        id,
+        expectedVersion,
+        `FAQ with ID '${id}' not found`,
+        FAQ_DELETE_CONFLICT_MESSAGE,
+      );
     });
   }
 }

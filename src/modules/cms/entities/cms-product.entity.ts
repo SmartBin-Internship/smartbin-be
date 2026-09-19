@@ -74,4 +74,13 @@ export class CmsProduct {
 
   @UpdateDateColumn({ type: 'timestamptz', name: 'updated_at' })
   updatedAt!: Date;
+
+  /**
+   * Optimistic-concurrency token — see `CmsService.applyVersionedUpdate`. A
+   * PATCH must submit the `version` it last read; the update only lands (and
+   * bumps this) if it still matches, otherwise the write is rejected with a
+   * 409 instead of silently overwriting a concurrent edit.
+   */
+  @Column({ type: 'int', default: 1 })
+  version!: number;
 }
