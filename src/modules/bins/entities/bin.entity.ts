@@ -9,6 +9,7 @@ import {
   OneToOne,
   OneToMany,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
 import { BinStatus } from '../entities/bin-status.entity';
@@ -17,6 +18,7 @@ import { Alert } from '../../alerts/entities/alert.entity';
 import { Gateway } from '../../gateways/entities/gateway.entity';
 
 @Entity('smart_bins')
+@Index('IDX_smart_bins_district', ['district'])
 export class SmartBin {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

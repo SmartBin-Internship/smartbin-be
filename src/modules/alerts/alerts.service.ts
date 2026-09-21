@@ -240,6 +240,7 @@ export class AlertsService {
     const query = this.alertRepository
       .createQueryBuilder('alert')
       .leftJoinAndSelect('alert.bin', 'bin')
+      .leftJoinAndSelect('bin.owner', 'binOwner')
       .leftJoinAndSelect('bin.status', 'binStatus');
 
     if (user.role === UserRole.OWNER) {

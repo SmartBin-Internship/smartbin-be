@@ -5,6 +5,7 @@ import {
   CreateDateColumn,
   UpdateDateColumn,
   OneToMany,
+  Index,
 } from 'typeorm';
 import { SmartBin } from '../../bins/entities/bin.entity';
 import { ApiHideProperty } from '@nestjs/swagger';
@@ -18,6 +19,7 @@ export enum UserRole {
 }
 
 @Entity('users')
+@Index('IDX_users_district', ['district'])
 export class User {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

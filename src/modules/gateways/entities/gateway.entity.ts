@@ -6,10 +6,12 @@ import {
   UpdateDateColumn,
   DeleteDateColumn,
   OneToMany,
+  Index,
 } from 'typeorm';
 import { SmartBin } from '../../bins/entities/bin.entity';
 
 @Entity('gateways')
+@Index('IDX_gateways_district', ['district'])
 export class Gateway {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

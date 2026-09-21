@@ -70,6 +70,8 @@ describe('AuthService', () => {
           email: mockUser.email,
           role: mockUser.role,
           district: null,
+          avatar_url: null,
+          phone: null,
         },
       });
       expect(userService.findByEmail).toHaveBeenCalledWith('test@example.com');

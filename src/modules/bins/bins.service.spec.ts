@@ -72,6 +72,12 @@ describe('BinsService', () => {
 
   const mockWebsocketService = {
     emitToOwner: jest.fn(),
+    emitToUser: jest.fn(),
+    emitToSuperAdmins: jest.fn(),
+    emitToAdmins: jest.fn(),
+    emitToDistrict: jest.fn(),
+    emitToRole: jest.fn(),
+    emitAll: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -761,6 +767,16 @@ describe('BinsService', () => {
         50,
       );
       expect(result).toBeDefined();
+      expect(mockWebsocketService.emitToSuperAdmins).toHaveBeenCalledWith(
+        'bin:updated',
+        expect.objectContaining({ binId: 'bin-dp', district: 'Daun Penh' }),
+      );
+      expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+        'Daun Penh',
+        'bin:updated',
+        expect.objectContaining({ binId: 'bin-dp' }),
+      );
+      expect(mockWebsocketService.emitToAdmins).not.toHaveBeenCalled();
     });
 
     it('should reject SUB_ADMIN attempting to simulate sensor reading for a bin outside their district with 403 Forbidden', async () => {
@@ -806,6 +822,16 @@ describe('BinsService', () => {
         95,
       );
       expect(result).toBeDefined();
+      expect(mockWebsocketService.emitToSuperAdmins).toHaveBeenCalledWith(
+        'bin:updated',
+        expect.objectContaining({ binId: 'bin-cm', district: 'Chamkar Mon' }),
+      );
+      expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+        'Chamkar Mon',
+        'bin:updated',
+        expect.objectContaining({ binId: 'bin-cm' }),
+      );
+      expect(mockWebsocketService.emitToAdmins).not.toHaveBeenCalled();
     });
 
     it('should filter bins by district for SUB_ADMIN in findAllForUser', async () => {

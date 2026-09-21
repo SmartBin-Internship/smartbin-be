@@ -811,17 +811,45 @@ export class BinsService {
       this.handleDbError(error);
     }
 
+    const updatedPayload = {
+      binId,
+      fillLevelPct: fill,
+      batteryPct: battery ?? null,
+      status: newStatus,
+      recordedAt: now.toISOString(),
+      district: bin.district,
+    };
+
     if (bin.ownerId) {
-      this.websocketService.emitToOwner(bin.ownerId, 'bin:updated', {
-        binId,
-        fillLevelPct: fill,
-        batteryPct: battery ?? null,
-        status: newStatus,
-        recordedAt: now.toISOString(),
-      });
+      this.websocketService.emitToOwner(
+        bin.ownerId,
+        'bin:updated',
+        updatedPayload,
+      );
 
       for (const item of liveAlerts) {
         this.websocketService.emitToOwner(bin.ownerId, item.event, item.alert);
+      }
+    }
+
+    // Broadcast global updates strictly to Super-Admins only
+    this.websocketService.emitToSuperAdmins('bin:updated', updatedPayload);
+    if (bin.district) {
+      this.websocketService.emitToDistrict(
+        bin.district,
+        'bin:updated',
+        updatedPayload,
+      );
+    }
+
+    for (const item of liveAlerts) {
+      this.websocketService.emitToSuperAdmins(item.event, item.alert);
+      if (bin.district) {
+        this.websocketService.emitToDistrict(
+          bin.district,
+          item.event,
+          item.alert,
+        );
       }
     }
 

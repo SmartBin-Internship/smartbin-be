@@ -4,7 +4,6 @@ import {
   IsString,
   MaxLength,
   IsUrl,
-  IsPhoneNumber,
 } from 'class-validator';
 
 export class UpdateProfileDto {
@@ -26,11 +25,9 @@ export class UpdateProfileDto {
   @MaxLength(500, { message: 'Avatar URL cannot exceed 500 characters' })
   avatar_url?: string | null;
 
-  /** Contact phone number (international format) @example +855-12-345-678 */
+  /** Contact phone number (local Cambodian or international format) @example 012 345 678 */
   @IsOptional()
+  @IsString()
   @MaxLength(20, { message: 'Phone number cannot exceed 20 characters' })
-  @IsPhoneNumber(undefined, {
-    message: 'Invalid phone number. Use international format.',
-  })
   phone?: string | null;
 }
