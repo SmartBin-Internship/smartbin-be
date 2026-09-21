@@ -9,6 +9,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -20,6 +21,8 @@ import {
 import { CmsService } from './cms.service';
 import { CreateCmsContentDto } from './dto/create-cms-content.dto';
 import { UpdateCmsContentDto } from './dto/update-cms-content.dto';
+import { BatchUpdateCmsContentDto } from './dto/batch-update-cms-content.dto';
+import { DeleteCmsRecordDto } from './dto/delete-cms-record.dto';
 import { CreateCmsProductDto } from './dto/create-cms-product.dto';
 import { UpdateCmsProductDto } from './dto/update-cms-product.dto';
 import { CreateCmsFaqDto } from './dto/create-cms-faq.dto';
@@ -58,8 +61,28 @@ export class CmsController {
     return this.cmsService.createContent(dto);
   }
 
+  // Declared before `contents/:id` so the literal path wins the match — that
+  // route's `ParseUUIDPipe` would otherwise reject "batch" as a malformed id.
+  @Patch('contents/batch')
+  @ApiOperation({
+    summary:
+      'Atomically create and update several content records in one transaction (Super Admin only)',
+  })
+  @ApiResponse({
+    status: 409,
+    description:
+      'At least one record was updated by another user — nothing was changed',
+  })
+  batchUpdateContent(@Body() dto: BatchUpdateCmsContentDto) {
+    return this.cmsService.batchUpdateContent(dto);
+  }
+
   @Patch('contents/:id')
   @ApiOperation({ summary: 'Update a content record (Super Admin only)' })
+  @ApiResponse({
+    status: 409,
+    description: 'The record was updated by another user since it was loaded',
+  })
   updateContent(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateCmsContentDto,
@@ -71,8 +94,16 @@ export class CmsController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Delete a content record (Super Admin only)' })
   @ApiResponse({ status: 204, description: 'Content deleted' })
-  removeContent(@Param('id', ParseUUIDPipe) id: string) {
-    return this.cmsService.removeContent(id);
+  @ApiResponse({
+    status: 409,
+    description:
+      'The record was updated by another user since it was loaded — nothing was deleted',
+  })
+  removeContent(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: DeleteCmsRecordDto,
+  ) {
+    return this.cmsService.removeContent(id, query.version);
   }
 
   // ----------------------------------------------------------------- products
@@ -108,8 +139,16 @@ export class CmsController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Delete a product (Super Admin only)' })
   @ApiResponse({ status: 204, description: 'Product deleted' })
-  removeProduct(@Param('id', ParseUUIDPipe) id: string) {
-    return this.cmsService.removeProduct(id);
+  @ApiResponse({
+    status: 409,
+    description:
+      'The product was updated by another user since it was loaded, or is still featured by CMS content — nothing was deleted',
+  })
+  removeProduct(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: DeleteCmsRecordDto,
+  ) {
+    return this.cmsService.removeProduct(id, query.version);
   }
 
   // --------------------------------------------------------------------- faqs
@@ -134,6 +173,11 @@ export class CmsController {
 
   @Patch('faqs/:id')
   @ApiOperation({ summary: 'Update a FAQ (Super Admin only)' })
+  @ApiResponse({
+    status: 409,
+    description:
+      'The FAQ was updated by another user since it was loaded — nothing was written',
+  })
   updateFaq(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateCmsFaqDto,
@@ -145,7 +189,15 @@ export class CmsController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Delete a FAQ (Super Admin only)' })
   @ApiResponse({ status: 204, description: 'FAQ deleted' })
-  removeFaq(@Param('id', ParseUUIDPipe) id: string) {
-    return this.cmsService.removeFaq(id);
+  @ApiResponse({
+    status: 409,
+    description:
+      'The FAQ was updated by another user since it was loaded, or is still featured by CMS content — nothing was deleted',
+  })
+  removeFaq(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: DeleteCmsRecordDto,
+  ) {
+    return this.cmsService.removeFaq(id, query.version);
   }
 }

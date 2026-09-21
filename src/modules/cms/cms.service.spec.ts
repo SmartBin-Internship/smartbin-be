@@ -1,6 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, QueryFailedError } from 'typeorm';
 import {
   BadRequestException,
   ConflictException,
@@ -8,9 +8,10 @@ import {
 } from '@nestjs/common';
 import { CmsService } from './cms.service';
 import { CmsContent, CmsPublishPage } from './entities/cms-content.entity';
-import { CmsFaq } from './entities/cms-faq.entity';
+import { CmsFaq, CmsFaqStatus, CmsFaqType } from './entities/cms-faq.entity';
 import { CmsProduct, CmsProductStatus } from './entities/cms-product.entity';
 import { PublicProductSort } from './dto/query-public-products.dto';
+import { LegacyCmsFaqCategory } from './dto/query-public-faqs.dto';
 import { MinioService } from '../media/minio.service';
 
 const PUBLIC_URL = 'https://cdn.example.com';
@@ -22,8 +23,10 @@ const PUBLIC_URL = 'https://cdn.example.com';
  * exercise CmsService's lock-ordering logic (and the "whichever acquires
  * first wins" race) without a real database.
  */
-function createMockDataSource() {
+function createMockDataSource(getRepository: jest.Mock = jest.fn()) {
   const chains = new Map<string, Promise<void>>();
+  /** Whether the work inside the most recent transaction threw — i.e. whether a real DB would have rolled back. */
+  const rolledBack: boolean[] = [];
 
   const transaction = jest.fn(async (work: (manager: unknown) => unknown) => {
     const releases: Array<() => void> = [];
@@ -42,16 +45,33 @@ function createMockDataSource() {
         releases.push(release);
         await previous;
       },
+      getRepository,
     };
 
     try {
-      return await work(manager);
+      const result = await work(manager);
+      rolledBack.push(false);
+      return result;
+    } catch (error) {
+      rolledBack.push(true);
+      throw error;
     } finally {
       releases.forEach((release) => release());
     }
   });
 
-  return { transaction };
+  return { transaction, rolledBack, getRepository };
+}
+
+/** Chainable stand-in for the `createQueryBuilder().update()...execute()` compare-and-swap. */
+function createUpdateQueryBuilder() {
+  return {
+    update: jest.fn().mockReturnThis(),
+    set: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    andWhere: jest.fn().mockReturnThis(),
+    execute: jest.fn().mockResolvedValue({ affected: 1 }),
+  };
 }
 
 describe('CmsService', () => {
@@ -65,19 +85,30 @@ describe('CmsService', () => {
     getMany: jest.fn(),
   };
 
-  const repoStub = () => ({
-    find: jest.fn().mockResolvedValue([]),
-    findOne: jest.fn(),
-    create: jest.fn((dto: unknown) => dto),
-    save: jest.fn((entity: unknown) => Promise.resolve(entity)),
-    update: jest.fn().mockResolvedValue({ affected: 1 }),
-    delete: jest.fn(),
-  });
+  const repoStub = () => {
+    const updateQueryBuilder = createUpdateQueryBuilder();
+    return {
+      find: jest.fn().mockResolvedValue([]),
+      findOne: jest.fn(),
+      create: jest.fn((dto: unknown) => dto),
+      save: jest.fn((entity: unknown) => Promise.resolve(entity)),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      delete: jest.fn().mockResolvedValue({ affected: 1 }),
+      exists: jest.fn().mockResolvedValue(true),
+      updateQueryBuilder,
+      createQueryBuilder: jest.fn(() => updateQueryBuilder),
+    };
+  };
 
   const contentRepo = repoStub();
+  const productRepoBase = repoStub();
   const productRepo = {
-    ...repoStub(),
-    createQueryBuilder: jest.fn().mockReturnValue(productQueryBuilder),
+    ...productRepoBase,
+    // The public-product query passes an alias; the versioned-update
+    // compare-and-swap calls it bare.
+    createQueryBuilder: jest.fn((alias?: string) =>
+      alias ? productQueryBuilder : productRepoBase.updateQueryBuilder,
+    ),
   };
   const faqRepo = repoStub();
   const minioService = {
@@ -92,7 +123,9 @@ describe('CmsService', () => {
   let dataSource: ReturnType<typeof createMockDataSource>;
 
   beforeEach(async () => {
-    dataSource = createMockDataSource();
+    // `batchUpdateContent` writes through `manager.getRepository(CmsContent)`
+    // so every statement shares the transaction.
+    dataSource = createMockDataSource(jest.fn(() => contentRepo));
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         CmsService,
@@ -112,6 +145,18 @@ describe('CmsService', () => {
     contentRepo.find.mockResolvedValue([]);
     productRepo.find.mockResolvedValue([]);
     faqRepo.find.mockResolvedValue([]);
+    // `clearAllMocks` drops recorded calls but keeps implementations, so a
+    // test that made an update miss or a row vanish would leak into the next.
+    for (const repo of [contentRepo, productRepoBase, faqRepo]) {
+      repo.exists.mockResolvedValue(true);
+      repo.update.mockResolvedValue({ affected: 1 });
+      repo.delete.mockResolvedValue({ affected: 1 });
+      repo.updateQueryBuilder.execute.mockResolvedValue({ affected: 1 });
+      repo.updateQueryBuilder.update.mockReturnThis();
+      repo.updateQueryBuilder.set.mockReturnThis();
+      repo.updateQueryBuilder.where.mockReturnThis();
+      repo.updateQueryBuilder.andWhere.mockReturnThis();
+    }
     minioService.keyFromUrl.mockImplementation((url: string) =>
       url.startsWith(`${PUBLIC_URL}/`)
         ? url.slice(PUBLIC_URL.length + 1)
@@ -204,12 +249,57 @@ describe('CmsService', () => {
       );
     });
 
-    it('narrows by category when provided', async () => {
+    it('narrows by type when provided', async () => {
       faqRepo.find.mockResolvedValue([]);
-      await service.findPublishedFaqs({ category: 'billing' as never });
+      await service.findPublishedFaqs({ type: 'support' as never });
       expect(faqRepo.find).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: expect.objectContaining({ category: 'billing' }),
+          where: expect.objectContaining({ type: 'support' }),
+        }),
+      );
+    });
+
+    /*
+     * A cached public bundle keeps sending the retired `category` after this
+     * deploys — see `LegacyCmsFaqCategory`. Each of these three asserts the
+     * legacy filter still selects the same rows it did before the migration.
+     */
+    it.each([
+      [LegacyCmsFaqCategory.GENERAL, CmsFaqType.GENERAL],
+      [LegacyCmsFaqCategory.SMARTBIN_USAGE, CmsFaqType.PRODUCTS],
+      // Both retired topics collapsed into `support` in the migration.
+      [LegacyCmsFaqCategory.BILLING, CmsFaqType.SUPPORT],
+      [LegacyCmsFaqCategory.TROUBLESHOOTING, CmsFaqType.SUPPORT],
+    ])('maps the legacy %s filter onto %s', async (category, type) => {
+      faqRepo.find.mockResolvedValue([]);
+      await service.findPublishedFaqs({ category });
+      expect(faqRepo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ type }),
+        }),
+      );
+    });
+
+    // A client mid-upgrade can send both; the current field is the one it means.
+    it('prefers type over a legacy category sent alongside it', async () => {
+      faqRepo.find.mockResolvedValue([]);
+      await service.findPublishedFaqs({
+        type: CmsFaqType.MONITORING,
+        category: LegacyCmsFaqCategory.GENERAL,
+      });
+      expect(faqRepo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ type: CmsFaqType.MONITORING }),
+        }),
+      );
+    });
+
+    it('does not narrow at all when neither field is sent', async () => {
+      faqRepo.find.mockResolvedValue([]);
+      await service.findPublishedFaqs({});
+      expect(faqRepo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { status: CmsFaqStatus.PUBLISHED },
         }),
       );
     });
@@ -402,10 +492,11 @@ describe('CmsService', () => {
 
       await expect(
         service.updateContent('content-1', {
+          version: 1,
           fields: { picks: '11111111-1111-1111-1111-111111111111' },
         }),
       ).rejects.toBeInstanceOf(BadRequestException);
-      expect(contentRepo.update).not.toHaveBeenCalled();
+      expect(contentRepo.updateQueryBuilder.execute).not.toHaveBeenCalled();
     });
 
     it('updates when every referenced product/FAQ id still exists', async () => {
@@ -413,13 +504,101 @@ describe('CmsService', () => {
         { id: '11111111-1111-1111-1111-111111111111' },
       ]);
       faqRepo.find.mockResolvedValue([]);
-      contentRepo.update.mockResolvedValue({ affected: 1 });
+      contentRepo.updateQueryBuilder.execute.mockResolvedValue({ affected: 1 });
       contentRepo.findOne.mockResolvedValue({ id: 'content-1' });
 
       await service.updateContent('content-1', {
+        version: 1,
         fields: { picks: '11111111-1111-1111-1111-111111111111' },
       });
-      expect(contentRepo.update).toHaveBeenCalled();
+      expect(contentRepo.updateQueryBuilder.execute).toHaveBeenCalled();
+    });
+  });
+
+  // The database is the only place the "two admins create the same section at
+  // once" race can be decided — both clients pass their own pre-save check
+  // before either request is sent — so the service has to turn the constraint's
+  // rejection into an answer the loser can act on. See the
+  // `UQ_cms_contents_page_section` constraint and `rejectDuplicateSection`.
+  describe('page/section uniqueness', () => {
+    /** What Postgres raises when a second row takes an occupied `(page, section)`. */
+    const duplicateSectionError = (withConstraintName = true) =>
+      new QueryFailedError(
+        'INSERT INTO "cms_contents" ...',
+        [],
+        Object.assign(
+          new Error(
+            'duplicate key value violates unique constraint "UQ_cms_contents_page_section"',
+          ),
+          {
+            code: '23505',
+            ...(withConstraintName
+              ? { constraint: 'UQ_cms_contents_page_section' }
+              : {}),
+          },
+        ),
+      );
+
+    const createDto = {
+      page: CmsPublishPage.HOME,
+      section: 'hero',
+    } as never;
+
+    it('rejects a duplicate create with a conflict naming the page and section', async () => {
+      contentRepo.save.mockRejectedValueOnce(duplicateSectionError());
+
+      const rejection = service.createContent(createDto);
+      await expect(rejection).rejects.toBeInstanceOf(ConflictException);
+      await expect(rejection).rejects.toThrow(
+        "The 'home' page already has a 'hero' section",
+      );
+    });
+
+    it('still maps the violation when the driver omits the constraint name', async () => {
+      contentRepo.save.mockRejectedValueOnce(duplicateSectionError(false));
+
+      await expect(service.createContent(createDto)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+    });
+
+    it('leaves an unrelated query failure alone', async () => {
+      const otherFailure = new QueryFailedError(
+        'INSERT INTO "cms_contents" ...',
+        [],
+        Object.assign(new Error('value too long for type character varying'), {
+          code: '22001',
+        }),
+      );
+      contentRepo.save.mockRejectedValueOnce(otherFailure);
+
+      await expect(service.createContent(createDto)).rejects.toBe(otherFailure);
+    });
+
+    it('rejects an update that moves a record onto an occupied section', async () => {
+      contentRepo.updateQueryBuilder.execute.mockRejectedValueOnce(
+        duplicateSectionError(),
+      );
+
+      await expect(
+        service.updateContent('content-1', { version: 1, section: 'hero' }),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('rolls the whole batch back when one create duplicates a section', async () => {
+      contentRepo.save.mockRejectedValueOnce(duplicateSectionError());
+
+      await expect(
+        service.batchUpdateContent({
+          creates: [createDto],
+          items: [{ id: 'section-faq', version: 7 }],
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      // Nothing from this save survives: the duplicate is rejected and the
+      // sections written before it in the same transaction go back with it.
+      expect(contentRepo.updateQueryBuilder.execute).not.toHaveBeenCalled();
+      expect(dataSource.rolledBack).toEqual([true]);
     });
   });
 
@@ -427,13 +606,30 @@ describe('CmsService', () => {
   // Admin CRUD — exercised generically across the three resources
   // ---------------------------------------------------------------------------
 
+  // Every delete carries the `version` precondition (see
+  // `applyVersionedDelete`), so they all take the same extra argument.
   const resources = [
-    { repo: contentRepo, suffix: 'Content' as const, listName: 'listContent' },
-    { repo: productRepo, suffix: 'Product' as const, listName: 'listProducts' },
-    { repo: faqRepo, suffix: 'Faq' as const, listName: 'listFaqs' },
+    {
+      repo: contentRepo,
+      suffix: 'Content' as const,
+      listName: 'listContent',
+      deleteArgs: [4] as unknown[],
+    },
+    {
+      repo: productRepo,
+      suffix: 'Product' as const,
+      listName: 'listProducts',
+      deleteArgs: [4] as unknown[],
+    },
+    {
+      repo: faqRepo,
+      suffix: 'Faq' as const,
+      listName: 'listFaqs',
+      deleteArgs: [4] as unknown[],
+    },
   ];
 
-  for (const { repo, suffix, listName } of resources) {
+  for (const { repo, suffix, listName, deleteArgs } of resources) {
     describe(`${suffix} CRUD`, () => {
       it(`${listName}() reads the whole table`, async () => {
         repo.find.mockResolvedValue([{ id: '1' }]);
@@ -465,115 +661,354 @@ describe('CmsService', () => {
         expect(repo.save).toHaveBeenCalled();
       });
 
-      it(`update${suffix}() writes only the submitted fields and returns the fresh row`, async () => {
-        repo.update.mockResolvedValue({ affected: 1 });
-        // The row as it stands in the DB after the targeted UPDATE.
-        repo.findOne.mockResolvedValue({
-          id: '1',
-          title: 'new',
-          status: 'published',
-        });
-        const update = service[`update${suffix}`] as (
-          id: string,
-          d: unknown,
-        ) => Promise<unknown>;
-
-        const result = await update.call(service, '1', {
-          title: 'new',
-          extra: undefined,
-        });
-
-        // Only defined fields reach the DB — no full-entity round-trip.
-        expect(repo.update).toHaveBeenCalledWith('1', { title: 'new' });
-        expect(repo.save).not.toHaveBeenCalled();
-        expect(result).toMatchObject({ id: '1', title: 'new' });
-      });
-
-      it(`update${suffix}() throws NotFound when no row was updated`, async () => {
-        repo.update.mockResolvedValue({ affected: 0 });
-        const update = service[`update${suffix}`] as (
-          id: string,
-          d: unknown,
-        ) => Promise<unknown>;
-        await expect(
-          update.call(service, 'x', { title: 'new' }),
-        ).rejects.toBeInstanceOf(NotFoundException);
-        expect(repo.findOne).not.toHaveBeenCalled();
-      });
-
-      it(`update${suffix}() does not revive a status a concurrent request changed`, async () => {
-        // The edit loaded the record while it was published; meanwhile another
-        // request unpublished it. The title-only PATCH must not touch status.
-        repo.update.mockResolvedValue({ affected: 1 });
-        repo.findOne.mockResolvedValue({
-          id: '1',
-          title: 'renamed',
-          status: 'unpublished',
-        });
-        const update = service[`update${suffix}`] as (
-          id: string,
-          d: unknown,
-        ) => Promise<unknown>;
-
-        const result = (await update.call(service, '1', {
-          title: 'renamed',
-        })) as { status: string };
-
-        expect(repo.update).toHaveBeenCalledWith('1', { title: 'renamed' });
-        expect(
-          (repo.update.mock.calls[0][1] as Record<string, unknown>).status,
-        ).toBeUndefined();
-        expect(result.status).toBe('unpublished');
-      });
-
-      it(`update${suffix}() with an empty body skips the write and returns the row`, async () => {
-        repo.findOne.mockResolvedValue({ id: '1', title: 'unchanged' });
-        const update = service[`update${suffix}`] as (
-          id: string,
-          d: unknown,
-        ) => Promise<unknown>;
-
-        const result = await update.call(service, '1', {});
-
-        expect(repo.update).not.toHaveBeenCalled();
-        expect(result).toMatchObject({ id: '1', title: 'unchanged' });
-      });
-
-      it(`remove${suffix}() throws NotFound when nothing was deleted`, async () => {
+      it(`remove${suffix}() throws NotFound when the row is already gone`, async () => {
         repo.delete.mockResolvedValue({ affected: 0 });
+        repo.exists.mockResolvedValue(false);
         const remove = service[`remove${suffix}`];
-        await expect(remove.call(service, 'x')).rejects.toBeInstanceOf(
-          NotFoundException,
-        );
+        await expect(
+          remove.call(service, 'x', ...deleteArgs),
+        ).rejects.toBeInstanceOf(NotFoundException);
       });
 
       it(`remove${suffix}() resolves when a row was deleted`, async () => {
         repo.delete.mockResolvedValue({ affected: 1 });
         const remove = service[`remove${suffix}`];
-        await expect(remove.call(service, '1')).resolves.toBeUndefined();
+        await expect(
+          remove.call(service, '1', ...deleteArgs),
+        ).resolves.toBeUndefined();
       });
     });
   }
 
-  describe('removeProduct reference check', () => {
-    it('rejects without deleting when content still features the product', async () => {
-      contentRepo.find.mockResolvedValue([
-        { fields: { picks: '11111111-1111-1111-1111-111111111111' } },
-      ]);
+  // ---------------------------------------------------------------------------
+  // Optimistic concurrency — every admin write carries a `version`
+  // ---------------------------------------------------------------------------
+
+  const versionedResources = [
+    {
+      name: 'Content' as const,
+      repo: contentRepo,
+      update: (id: string, dto: unknown) =>
+        service.updateContent(id, dto as never),
+    },
+    {
+      name: 'Product' as const,
+      repo: productRepoBase,
+      update: (id: string, dto: unknown) =>
+        service.updateProduct(id, dto as never),
+    },
+    {
+      name: 'Faq' as const,
+      repo: faqRepo,
+      update: (id: string, dto: unknown) => service.updateFaq(id, dto as never),
+    },
+  ];
+
+  for (const { name, repo, update } of versionedResources) {
+    describe(`update${name}() optimistic concurrency`, () => {
+      it('writes only the submitted fields, scoped to the expected version, and bumps it', async () => {
+        repo.updateQueryBuilder.execute.mockResolvedValue({ affected: 1 });
+        repo.findOne.mockResolvedValue({
+          id: '1',
+          title: 'new',
+          status: 'published',
+          version: 4,
+        });
+
+        const result = await update('1', {
+          version: 3,
+          title: 'new',
+          extra: undefined,
+        });
+
+        const [assigned] = repo.updateQueryBuilder.set.mock.calls[0] as [
+          Record<string, unknown>,
+        ];
+        // Only defined fields reach the DB — no full-entity round-trip — and
+        // `version` is bumped by the statement rather than written verbatim.
+        expect(Object.keys(assigned).sort()).toEqual(['title', 'version']);
+        expect(assigned.title).toBe('new');
+        expect(typeof assigned.version).toBe('function');
+        expect(repo.updateQueryBuilder.where).toHaveBeenCalledWith('id = :id', {
+          id: '1',
+        });
+        expect(repo.updateQueryBuilder.andWhere).toHaveBeenCalledWith(
+          'version = :expectedVersion',
+          { expectedVersion: 3 },
+        );
+        expect(repo.save).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ id: '1', title: 'new' });
+      });
+
+      it('throws Conflict when another write moved the version on', async () => {
+        repo.updateQueryBuilder.execute.mockResolvedValue({ affected: 0 });
+        repo.exists.mockResolvedValue(true);
+
+        await expect(
+          update('1', { version: 3, title: 'new' }),
+        ).rejects.toBeInstanceOf(ConflictException);
+      });
+
+      it('throws NotFound when the row itself is gone', async () => {
+        repo.updateQueryBuilder.execute.mockResolvedValue({ affected: 0 });
+        repo.exists.mockResolvedValue(false);
+
+        await expect(
+          update('x', { version: 3, title: 'new' }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      });
+
+      it('does not revive a status a concurrent request changed', async () => {
+        // The edit loaded the record while it was published; meanwhile another
+        // request unpublished it. The title-only PATCH must not touch status.
+        repo.updateQueryBuilder.execute.mockResolvedValue({ affected: 1 });
+        repo.findOne.mockResolvedValue({
+          id: '1',
+          title: 'renamed',
+          status: 'unpublished',
+          version: 4,
+        });
+
+        const result = (await update('1', {
+          version: 3,
+          title: 'renamed',
+        })) as { status: string };
+
+        const [assigned] = repo.updateQueryBuilder.set.mock.calls[0] as [
+          Record<string, unknown>,
+        ];
+        expect(assigned.status).toBeUndefined();
+        expect(result.status).toBe('unpublished');
+      });
+
+      it('with a version-only body checks the version without writing', async () => {
+        repo.findOne.mockResolvedValue({
+          id: '1',
+          title: 'unchanged',
+          version: 3,
+        });
+
+        const result = await update('1', { version: 3 });
+
+        expect(repo.updateQueryBuilder.execute).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ id: '1', title: 'unchanged' });
+      });
+
+      it('with a version-only body still rejects a stale version', async () => {
+        repo.findOne.mockResolvedValue({ id: '1', version: 5 });
+
+        await expect(update('1', { version: 3 })).rejects.toBeInstanceOf(
+          ConflictException,
+        );
+      });
+    });
+  }
+
+  describe('updateFaq() concurrent edits', () => {
+    // The case the version column was added for: the FAQ form submits
+    // question, answer and category together, so without a precondition the
+    // admin who saves second writes all three from what they read before the
+    // first save landed — reverting it with no sign anything was lost.
+    it('rejects the second admin rather than reverting the first', async () => {
+      // Admin A saves an edited answer against the row they loaded (v1).
+      faqRepo.updateQueryBuilder.execute.mockResolvedValueOnce({ affected: 1 });
+      faqRepo.findOne.mockResolvedValueOnce({
+        id: '1',
+        question: 'How do I pair a bin?',
+        answer: 'A rewritten answer',
+        version: 2,
+      });
+
+      await service.updateFaq('1', {
+        version: 1,
+        question: 'How do I pair a bin?',
+        answer: 'A rewritten answer',
+      });
+
+      // Admin B, who opened the same v1 row, now saves an edited question
+      // carrying the answer as it was before A's save.
+      faqRepo.updateQueryBuilder.execute.mockResolvedValueOnce({ affected: 0 });
+      faqRepo.exists.mockResolvedValue(true);
 
       await expect(
-        service.removeProduct('11111111-1111-1111-1111-111111111111'),
+        service.updateFaq('1', {
+          version: 1,
+          question: 'How do I pair a smart bin?',
+          answer: 'The original answer',
+        }),
       ).rejects.toBeInstanceOf(ConflictException);
+    });
+  });
+
+  describe('batchUpdateContent', () => {
+    const items = [
+      { id: 'section-hero', version: 3, status: 'published' },
+      { id: 'section-faq', version: 7, status: 'published' },
+    ];
+
+    it('applies every item inside one transaction, through the transaction manager', async () => {
+      contentRepo.updateQueryBuilder.execute.mockResolvedValue({ affected: 1 });
+      contentRepo.findOne.mockResolvedValue({ id: 'section-hero', version: 4 });
+
+      const result = await service.batchUpdateContent({ items } as never);
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      // Writes go through `manager.getRepository`, not the injected repo —
+      // that is what puts them in the transaction that can roll back.
+      expect(dataSource.getRepository).toHaveBeenCalledWith(CmsContent);
+      expect(contentRepo.updateQueryBuilder.execute).toHaveBeenCalledTimes(2);
+      expect(result).toHaveLength(2);
+    });
+
+    it('rolls the whole batch back when one section has a stale version', async () => {
+      // First section updates cleanly, second one's version has moved on.
+      contentRepo.updateQueryBuilder.execute
+        .mockResolvedValueOnce({ affected: 1 })
+        .mockResolvedValueOnce({ affected: 0 });
+      contentRepo.findOne.mockResolvedValue({ id: 'section-hero', version: 4 });
+      contentRepo.exists.mockResolvedValue(true);
+
+      await expect(
+        service.batchUpdateContent({ items } as never),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      // The failure propagated out of the transaction's work function, so the
+      // first section's already-applied write is rolled back with it — the
+      // page can never be left half-published.
+      expect(dataSource.rolledBack).toEqual([true]);
+    });
+
+    it('rolls back when an item references a record that no longer exists', async () => {
+      productRepo.find.mockResolvedValue([]);
+      faqRepo.find.mockResolvedValue([]);
+
+      await expect(
+        service.batchUpdateContent({
+          creates: [],
+          items: [
+            {
+              id: 'section-hero',
+              version: 3,
+              fields: { picks: '11111111-1111-1111-1111-111111111111' },
+            },
+          ],
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(contentRepo.updateQueryBuilder.execute).not.toHaveBeenCalled();
+      expect(dataSource.rolledBack).toEqual([true]);
+    });
+
+    // A page being filled in for the first time has sections to create and
+    // sections to update in the same save. Both have to ride the one
+    // transaction, or the creates land (and publish) on their own.
+    it('inserts new sections in the same transaction as the updates', async () => {
+      contentRepo.findOne.mockResolvedValue({ id: 'section-hero', version: 4 });
+
+      const result = await service.batchUpdateContent({
+        creates: [{ section: 'overview', status: 'published' } as never],
+        items,
+      } as never);
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(dataSource.getRepository).toHaveBeenCalledWith(CmsContent);
+      expect(contentRepo.save).toHaveBeenCalledTimes(1);
+      // Creates first, then the versioned updates.
+      expect(result).toHaveLength(3);
+    });
+
+    it('rolls a landed insert back when a later update has a stale version', async () => {
+      contentRepo.updateQueryBuilder.execute.mockResolvedValue({ affected: 0 });
+      contentRepo.exists.mockResolvedValue(true);
+
+      await expect(
+        service.batchUpdateContent({
+          creates: [{ section: 'overview', status: 'published' } as never],
+          items,
+        } as never),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      // The insert ran before the failing update, so only the transaction can
+      // undo it — this is exactly the partial publish the client's old
+      // best-effort compensating delete could not reliably prevent.
+      expect(contentRepo.save).toHaveBeenCalledTimes(1);
+      expect(dataSource.rolledBack).toEqual([true]);
+    });
+  });
+
+  describe('removeProduct', () => {
+    const productId = '11111111-1111-1111-1111-111111111111';
+
+    it('rejects without deleting when content still features the product', async () => {
+      contentRepo.find.mockResolvedValue([{ fields: { picks: productId } }]);
+
+      await expect(service.removeProduct(productId, 2)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
       expect(productRepo.delete).not.toHaveBeenCalled();
     });
 
-    it('deletes when nothing references the product', async () => {
+    it('deletes only the row still at the version the client loaded', async () => {
       contentRepo.find.mockResolvedValue([]);
-      productRepo.delete.mockResolvedValue({ affected: 1 });
 
-      await service.removeProduct('11111111-1111-1111-1111-111111111111');
-      expect(productRepo.delete).toHaveBeenCalledWith(
-        '11111111-1111-1111-1111-111111111111',
+      await service.removeProduct(productId, 2);
+
+      expect(productRepo.delete).toHaveBeenCalledWith({
+        id: productId,
+        version: 2,
+      });
+    });
+
+    // The finding this replaces: an admin whose list predates another admin's
+    // save could delete the newer record outright.
+    it('rejects with a conflict when the row has moved on since it was loaded', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      productRepo.delete.mockResolvedValue({ affected: 0 });
+      productRepoBase.exists.mockResolvedValue(true);
+
+      await expect(service.removeProduct(productId, 2)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+    });
+
+    it('reports a row that is already gone as not found, not a conflict', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      productRepo.delete.mockResolvedValue({ affected: 0 });
+      productRepoBase.exists.mockResolvedValue(false);
+
+      await expect(service.removeProduct(productId, 2)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+  });
+
+  describe('removeContent', () => {
+    const contentId = '22222222-2222-2222-2222-222222222222';
+
+    it('deletes only the row still at the version the client loaded', async () => {
+      await service.removeContent(contentId, 5);
+
+      expect(contentRepo.delete).toHaveBeenCalledWith({
+        id: contentId,
+        version: 5,
+      });
+    });
+
+    it('rejects with a conflict when the row has moved on since it was loaded', async () => {
+      contentRepo.delete.mockResolvedValue({ affected: 0 });
+      contentRepo.exists.mockResolvedValue(true);
+
+      await expect(service.removeContent(contentId, 5)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+    });
+
+    it('reports a row that is already gone as not found, not a conflict', async () => {
+      contentRepo.delete.mockResolvedValue({ affected: 0 });
+      contentRepo.exists.mockResolvedValue(false);
+
+      await expect(service.removeContent(contentId, 5)).rejects.toBeInstanceOf(
+        NotFoundException,
       );
     });
   });
@@ -585,7 +1020,7 @@ describe('CmsService', () => {
       ]);
 
       await expect(
-        service.removeFaq('11111111-1111-1111-1111-111111111111'),
+        service.removeFaq('11111111-1111-1111-1111-111111111111', 3),
       ).rejects.toBeInstanceOf(ConflictException);
       expect(faqRepo.delete).not.toHaveBeenCalled();
     });
@@ -594,10 +1029,34 @@ describe('CmsService', () => {
       contentRepo.find.mockResolvedValue([]);
       faqRepo.delete.mockResolvedValue({ affected: 1 });
 
-      await service.removeFaq('11111111-1111-1111-1111-111111111111');
-      expect(faqRepo.delete).toHaveBeenCalledWith(
-        '11111111-1111-1111-1111-111111111111',
-      );
+      await service.removeFaq('11111111-1111-1111-1111-111111111111', 3);
+      // Scoped to the version the admin's list was loaded at, exactly as
+      // `removeContent`/`removeProduct` are — a FAQ rewritten since then is
+      // left for the admin to look at rather than destroyed.
+      expect(faqRepo.delete).toHaveBeenCalledWith({
+        id: '11111111-1111-1111-1111-111111111111',
+        version: 3,
+      });
+    });
+
+    it('rejects a delete whose version the row has moved past', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      faqRepo.delete.mockResolvedValue({ affected: 0 });
+      faqRepo.exists.mockResolvedValue(true);
+
+      await expect(
+        service.removeFaq('11111111-1111-1111-1111-111111111111', 3),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('reports a FAQ that is already gone as not found, not a conflict', async () => {
+      contentRepo.find.mockResolvedValue([]);
+      faqRepo.delete.mockResolvedValue({ affected: 0 });
+      faqRepo.exists.mockResolvedValue(false);
+
+      await expect(
+        service.removeFaq('11111111-1111-1111-1111-111111111111', 3),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
 
     it('takes the shared record:<id> lock, serializing with a concurrent content write that picks the same FAQ', async () => {
@@ -629,6 +1088,7 @@ describe('CmsService', () => {
       } as never);
       const removePromise = service.removeFaq(
         '11111111-1111-1111-1111-111111111111',
+        3,
       );
 
       resolveWrite();
@@ -667,10 +1127,11 @@ describe('CmsService', () => {
 
       await expect(
         service.updateProduct('p1', {
+          version: 1,
           images: [`${PUBLIC_URL}/missing.png`],
         }),
       ).rejects.toBeInstanceOf(BadRequestException);
-      expect(productRepo.update).not.toHaveBeenCalled();
+      expect(productRepoBase.updateQueryBuilder.execute).not.toHaveBeenCalled();
     });
 
     it('takes the same media lock a content write on the same key uses, serializing the two', async () => {

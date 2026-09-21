@@ -4,6 +4,7 @@ import {
   Entity,
   Index,
   PrimaryGeneratedColumn,
+  Unique,
   UpdateDateColumn,
 } from 'typeorm';
 
@@ -27,6 +28,16 @@ export enum CmsPublishPage {
 
 @Entity('cms_contents')
 @Index(['page', 'status'])
+/**
+ * One record per `(page, section)`. The public site resolves a section by
+ * matching this exact pair (`usePageContent`), so a second row for the same
+ * pair makes which content renders ambiguous. The admin client filters
+ * already-used sections out of its picker, but that check-then-create is not
+ * atomic: two admins can both pass it and both POST. This constraint is the
+ * only place that race can actually be decided, and `CmsService` turns the
+ * resulting unique violation into a 409 — see `rejectDuplicateSection`.
+ */
+@Unique('UQ_cms_contents_page_section', ['page', 'section'])
 export class CmsContent {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
@@ -96,4 +107,13 @@ export class CmsContent {
 
   @UpdateDateColumn({ type: 'timestamptz', name: 'updated_at' })
   updatedAt!: Date;
+
+  /**
+   * Optimistic-concurrency token — see `CmsService.applyVersionedUpdate`. A
+   * PATCH must submit the `version` it last read; the update only lands (and
+   * bumps this) if it still matches, otherwise the write is rejected with a
+   * 409 instead of silently overwriting a concurrent edit.
+   */
+  @Column({ type: 'int', default: 1 })
+  version!: number;
 }
