@@ -119,6 +119,7 @@ describe('CmsService', () => {
         ? url.slice(PUBLIC_URL.length + 1)
         : null,
     ),
+    urlFromKey: jest.fn((key: string) => `${PUBLIC_URL}/${key}`),
   };
   let dataSource: ReturnType<typeof createMockDataSource>;
 
@@ -173,6 +174,46 @@ describe('CmsService', () => {
           where: { page: CmsPublishPage.ABOUT, status: 'published' },
         }),
       );
+    });
+
+    // The public website can't call the Super Admin-only `GET /media`, so a
+    // bare `media:<key>` token would reach it as an unrenderable image src.
+    it('resolves media tokens in image, imageUrl and fields to public URLs', async () => {
+      contentRepo.find.mockResolvedValue([
+        {
+          image: 'media:hero-a.png',
+          imageUrl: 'media:hero-a.png',
+          fields: {
+            title: 'Cleaner, smarter flows.',
+            slides: 'media:hero-a.png|media:hero-b.png',
+          },
+        },
+      ]);
+
+      const [content] = await service.findPublishedContent(CmsPublishPage.HOME);
+
+      expect(content.image).toBe(`${PUBLIC_URL}/hero-a.png`);
+      expect(content.imageUrl).toBe(`${PUBLIC_URL}/hero-a.png`);
+      expect(content.fields).toEqual({
+        title: 'Cleaner, smarter flows.',
+        slides: `${PUBLIC_URL}/hero-a.png|${PUBLIC_URL}/hero-b.png`,
+      });
+    });
+
+    it('leaves plain URLs, null media slots and field-less records untouched', async () => {
+      contentRepo.find.mockResolvedValue([
+        {
+          image: `${PUBLIC_URL}/legacy.png`,
+          imageUrl: null,
+          fields: null,
+        },
+      ]);
+
+      const [content] = await service.findPublishedContent(CmsPublishPage.HOME);
+
+      expect(content.image).toBe(`${PUBLIC_URL}/legacy.png`);
+      expect(content.imageUrl).toBeNull();
+      expect(content.fields).toBeNull();
     });
   });
 

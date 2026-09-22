@@ -11,7 +11,7 @@ describe('PublicController', () => {
     findPublishedFaqs: jest.fn(),
     findPublishedContent: jest.fn(),
   };
-  const publicService = { getBins: jest.fn() };
+  const publicService = { getBins: jest.fn(), getStats: jest.fn() };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -56,5 +56,11 @@ describe('PublicController', () => {
     publicService.getBins.mockResolvedValue([]);
     void controller.getBins();
     expect(publicService.getBins).toHaveBeenCalled();
+  });
+
+  it('getStats() delegates to the public service and takes no arguments', () => {
+    publicService.getStats.mockResolvedValue({});
+    void controller.getStats();
+    expect(publicService.getStats).toHaveBeenCalledWith();
   });
 });

@@ -663,6 +663,17 @@ export class MinioService implements OnModuleInit {
     return url.startsWith(prefix) ? url.slice(prefix.length) : null;
   }
 
+  /**
+   * The public URL for a bucket object key — the inverse of `keyFromUrl`, and
+   * the same address `storeBuffer`/`list` hand out. The public website is not
+   * authenticated and so cannot call `GET /media` to resolve the `media:<key>`
+   * tokens the admin editor stores inside a content record's `fields`; the
+   * public CMS reads use this to hand it directly renderable URLs instead.
+   */
+  urlFromKey(key: string): string {
+    return `${this.publicUrl}/${key}`;
+  }
+
   async remove(key: string): Promise<void> {
     await this.ensureBucket();
     await this.client.removeObject(this.bucket, key);

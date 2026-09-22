@@ -56,4 +56,14 @@ export class PublicController {
   getBins() {
     return this.publicService.getBins();
   }
+
+  // Takes no query parameters on purpose — see `PUBLIC_STATS_RANGE`.
+  @Get('stats')
+  @ApiOperation({
+    summary: 'Headline platform rates for the public website hero',
+  })
+  @ApiResponse({ status: 200, description: 'Public platform stats' })
+  getStats() {
+    return this.publicService.getStats();
+  }
 }
