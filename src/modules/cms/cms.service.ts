@@ -419,11 +419,53 @@ export class CmsService {
   // Public reads (published records only)
   // ---------------------------------------------------------------------------
 
-  findPublishedContent(page: CmsPublishPage): Promise<CmsContent[]> {
-    return this.contentRepo.find({
+  async findPublishedContent(page: CmsPublishPage): Promise<CmsContent[]> {
+    const records = await this.contentRepo.find({
       where: { page, status: CmsContentStatus.PUBLISHED },
       order: { section: 'ASC', createdAt: 'ASC' },
     });
+    return records.map((record) => this.withResolvedMediaUrls(record));
+  }
+
+  /**
+   * Rewrites every `media:<key>` token in a content record's `image`,
+   * `imageUrl` and `fields` into the public URL for that object.
+   *
+   * The admin editor stores bare tokens because it resolves them against the
+   * media library it loads from `GET /media`. That route is Super Admin only,
+   * so the public website has no way to do the same — without this it would
+   * render `src="media:hero.png"`. Read-only: the returned objects are detached
+   * copies, so this never writes a resolved URL back to the row.
+   */
+  private withResolvedMediaUrls(record: CmsContent): CmsContent {
+    const resolve = (value?: string | null) =>
+      value == null
+        ? value
+        : value
+            .split('|')
+            .map((token) => {
+              const trimmed = token.trim();
+              return trimmed.startsWith(MEDIA_REFERENCE_PREFIX)
+                ? this.minioService.urlFromKey(
+                    trimmed.slice(MEDIA_REFERENCE_PREFIX.length),
+                  )
+                : token;
+            })
+            .join('|');
+
+    return {
+      ...record,
+      image: resolve(record.image),
+      imageUrl: resolve(record.imageUrl),
+      fields: record.fields
+        ? Object.fromEntries(
+            Object.entries(record.fields).map(([key, value]) => [
+              key,
+              resolve(value) ?? '',
+            ]),
+          )
+        : record.fields,
+    };
   }
 
   findPublishedProducts(query: QueryPublicProductsDto): Promise<CmsProduct[]> {
