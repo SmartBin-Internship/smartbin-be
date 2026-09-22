@@ -267,6 +267,8 @@ export class UserService {
         passwordHash: true,
         district: true,
         location: true,
+        avatar_url: true,
+        phone: true,
       },
     });
   }

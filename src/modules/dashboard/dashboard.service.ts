@@ -75,6 +75,12 @@ export class DashboardService {
     // Query active SmartBins with status relation (respects soft deletes: deleted_at IS NULL)
     const binQb = this.binRepository
       .createQueryBuilder('bin')
+      .select([
+        'bin.id',
+        'bin.warningThreshold',
+        'bin.criticalThreshold',
+        'bin.district',
+      ])
       .leftJoinAndSelect('bin.status', 'status')
       .where('bin.deletedAt IS NULL');
 

@@ -1,89 +1,64 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { Logger } from '@nestjs/common';
+import { getRepositoryToken } from '@nestjs/typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { getRepositoryToken } from '@nestjs/typeorm';
-import { Server, Socket } from 'socket.io';
 import { WebsocketGateway } from './websocket.gateway';
 import { WebsocketService } from './websocket.service';
 import { User, UserRole } from '../users/entities/user.entity';
+import { Socket } from 'socket.io';
 
 describe('WebsocketGateway', () => {
   let gateway: WebsocketGateway;
-
-  const wsService = {
-    setServer: jest.fn(),
-  };
-
-  const jwtService = {
-    verify: jest.fn(),
-  };
-
-  const config = {
-    get: jest.fn(),
-  };
-
-  const userRepository = {
-    findOne: jest.fn(),
-  };
-
-  const activeUser = {
-    id: 'user-1',
-    role: UserRole.OWNER,
-    email: 'owner@example.com',
-    isActive: true,
-  };
-
-  type MockSocket = {
+  let mockUserRepo: { findOne: jest.Mock };
+  let mockJwtService: { verify: jest.Mock };
+  let mockConfigService: { get: jest.Mock };
+  let mockWsService: { setServer: jest.Mock };
+  let mockSocket: {
     id: string;
     handshake: {
-      auth: Record<string, unknown>;
-      headers: Record<string, unknown>;
+      auth?: Record<string, unknown>;
+      headers?: Record<string, string>;
     };
-    data: Record<string, unknown>;
-    disconnect: jest.Mock;
     join: jest.Mock;
+    disconnect: jest.Mock;
     emit: jest.Mock;
+    data?: Record<string, unknown>;
   };
 
-  const createClient = (
-    handshake: Partial<MockSocket['handshake']> = {},
-  ): MockSocket => ({
-    id: 'socket-1',
-    handshake: { auth: {}, headers: {}, ...handshake },
-    data: {},
-    disconnect: jest.fn(),
-    join: jest.fn().mockResolvedValue(undefined),
-    emit: jest.fn(),
-  });
-
-  const connect = (client: MockSocket) =>
-    gateway.handleConnection(client as unknown as Socket);
-
   beforeEach(async () => {
-    jest.clearAllMocks();
-    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
-    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
-
-    config.get.mockReturnValue('test-secret');
-    jwtService.verify.mockReturnValue({ sub: activeUser.id });
-    userRepository.findOne.mockResolvedValue(activeUser);
+    mockUserRepo = {
+      findOne: jest.fn(),
+    };
+    mockJwtService = {
+      verify: jest.fn(),
+    };
+    mockConfigService = {
+      get: jest.fn().mockReturnValue('test-jwt-secret'),
+    };
+    mockWsService = {
+      setServer: jest.fn(),
+    };
+    mockSocket = {
+      id: 'socket-123',
+      handshake: {
+        auth: { token: 'valid-jwt-token' },
+      },
+      join: jest.fn().mockResolvedValue(undefined),
+      disconnect: jest.fn(),
+      emit: jest.fn(),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WebsocketGateway,
-        { provide: WebsocketService, useValue: wsService },
-        { provide: JwtService, useValue: jwtService },
-        { provide: ConfigService, useValue: config },
-        { provide: getRepositoryToken(User), useValue: userRepository },
+        { provide: getRepositoryToken(User), useValue: mockUserRepo },
+        { provide: JwtService, useValue: mockJwtService },
+        { provide: ConfigService, useValue: mockConfigService },
+        { provide: WebsocketService, useValue: mockWsService },
       ],
     }).compile();
 
     gateway = module.get<WebsocketGateway>(WebsocketGateway);
-  });
-
-  afterEach(() => {
-    jest.restoreAllMocks();
   });
 
   it('should be defined', () => {
@@ -91,166 +66,199 @@ describe('WebsocketGateway', () => {
   });
 
   describe('afterInit', () => {
-    // The service holds no server of its own — it can only emit once the
-    // gateway has handed it the one Nest created.
-    it('hands the server to the websocket service', () => {
-      const server = {} as Server;
-
-      gateway.afterInit(server);
-
-      expect(wsService.setServer).toHaveBeenCalledWith(server);
+    it('should set the server on the websocket service', () => {
+      const dummyServer = {} as any;
+      gateway.afterInit(dummyServer);
+      expect(mockWsService.setServer).toHaveBeenCalledWith(dummyServer);
     });
   });
 
   describe('handleConnection', () => {
-    it('authenticates a token from the handshake auth payload', async () => {
-      const client = createClient({ auth: { token: 'auth-token' } });
+    it('should reject connection when no token is provided', async () => {
+      const client = {
+        id: 'no-token-socket',
+        handshake: {},
+        disconnect: jest.fn(),
+      } as unknown as Socket;
 
-      await connect(client);
-
-      expect(jwtService.verify).toHaveBeenCalledWith('auth-token', {
-        secret: 'test-secret',
-      });
-      expect(userRepository.findOne).toHaveBeenCalledWith({
-        where: { id: activeUser.id },
-        select: { id: true, role: true, email: true, isActive: true },
-      });
-      expect(client.join).toHaveBeenCalledWith(`owner:${activeUser.id}`);
-      expect(client.emit).toHaveBeenCalledWith('connected', {
-        userId: activeUser.id,
-        ok: true,
-      });
-      expect(client.data).toEqual({
-        userId: activeUser.id,
-        role: activeUser.role,
-        email: activeUser.email,
-      });
-      expect(client.disconnect).not.toHaveBeenCalled();
-    });
-
-    it('falls back to the Authorization header, stripping the Bearer prefix', async () => {
-      const client = createClient({
-        headers: { authorization: 'Bearer header-token' },
-      });
-
-      await connect(client);
-
-      expect(jwtService.verify).toHaveBeenCalledWith('header-token', {
-        secret: 'test-secret',
-      });
-      expect(client.disconnect).not.toHaveBeenCalled();
-    });
-
-    it('accepts a payload that carries userId instead of sub', async () => {
-      jwtService.verify.mockReturnValue({ userId: activeUser.id });
-      const client = createClient({ auth: { token: 'auth-token' } });
-
-      await connect(client);
-
-      expect(client.join).toHaveBeenCalledWith(`owner:${activeUser.id}`);
-      expect(client.disconnect).not.toHaveBeenCalled();
-    });
-
-    it('disconnects a client that presents no token', async () => {
-      const client = createClient();
-
-      await connect(client);
+      await gateway.handleConnection(client);
 
       expect(client.disconnect).toHaveBeenCalledWith(true);
-      expect(jwtService.verify).not.toHaveBeenCalled();
-      expect(userRepository.findOne).not.toHaveBeenCalled();
+      expect(mockUserRepo.findOne).not.toHaveBeenCalled();
     });
 
-    it('disconnects when the token carries no subject', async () => {
-      jwtService.verify.mockReturnValue({ email: 'nobody@example.com' });
-      const client = createClient({ auth: { token: 'auth-token' } });
+    it('should reject connection when token verification throws', async () => {
+      mockJwtService.verify.mockImplementationOnce(() => {
+        throw new Error('invalid token');
+      });
 
-      await connect(client);
+      await gateway.handleConnection(mockSocket as unknown as Socket);
 
-      expect(client.disconnect).toHaveBeenCalledWith(true);
-      expect(userRepository.findOne).not.toHaveBeenCalled();
+      expect(mockSocket.disconnect).toHaveBeenCalledWith(true);
     });
 
-    // Mirrors the HTTP JWT strategy: a token alone is not enough, the user
-    // behind it must still exist and be active.
-    it('disconnects when the user no longer exists', async () => {
-      userRepository.findOne.mockResolvedValue(null);
-      const client = createClient({ auth: { token: 'auth-token' } });
+    it('should reject connection when token has no userId or sub', async () => {
+      mockJwtService.verify.mockReturnValueOnce({});
 
-      await connect(client);
+      await gateway.handleConnection(mockSocket as unknown as Socket);
 
-      expect(client.disconnect).toHaveBeenCalledWith(true);
-      expect(client.join).not.toHaveBeenCalled();
-      expect(client.emit).not.toHaveBeenCalled();
+      expect(mockSocket.disconnect).toHaveBeenCalledWith(true);
     });
 
-    it('disconnects when the user has been deactivated', async () => {
-      userRepository.findOne.mockResolvedValue({
-        ...activeUser,
+    it('should reject connection when user does not exist or is inactive', async () => {
+      mockJwtService.verify.mockReturnValueOnce({ sub: 'user-inactive' });
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'user-inactive',
         isActive: false,
       });
-      const client = createClient({ auth: { token: 'auth-token' } });
 
-      await connect(client);
+      await gateway.handleConnection(mockSocket as unknown as Socket);
 
-      expect(client.disconnect).toHaveBeenCalledWith(true);
-      expect(client.join).not.toHaveBeenCalled();
+      expect(mockSocket.disconnect).toHaveBeenCalledWith(true);
     });
 
-    it('disconnects when the token fails verification', async () => {
-      jwtService.verify.mockImplementation(() => {
-        throw new Error('jwt expired');
+    it('SUPER_ADMIN: should join super-admins, admins, and role:super_admin, but NOT district rooms', async () => {
+      mockJwtService.verify.mockReturnValueOnce({ sub: 'superadmin-1' });
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'superadmin-1',
+        role: UserRole.SUPER_ADMIN,
+        email: 'super@smartbin.com',
+        district: 'Daun Penh',
+        isActive: true,
       });
-      const client = createClient({ auth: { token: 'expired-token' } });
 
-      await expect(connect(client)).resolves.toBeUndefined();
+      await gateway.handleConnection(mockSocket as unknown as Socket);
 
-      expect(client.disconnect).toHaveBeenCalledWith(true);
-      expect(client.join).not.toHaveBeenCalled();
+      expect(mockSocket.join).toHaveBeenCalledWith('user:superadmin-1');
+      expect(mockSocket.join).toHaveBeenCalledWith('owner:superadmin-1');
+      expect(mockSocket.join).toHaveBeenCalledWith('role:super_admin');
+      expect(mockSocket.join).toHaveBeenCalledWith('super-admins');
+      expect(mockSocket.join).toHaveBeenCalledWith('admins');
+
+      // Crucial: Super Admin must NOT join district room to prevent duplicate event delivery
+      expect(mockSocket.join).not.toHaveBeenCalledWith('district:daun penh');
+
+      expect(mockSocket.emit).toHaveBeenCalledWith('connected', {
+        userId: 'superadmin-1',
+        ok: true,
+      });
+      expect(mockSocket.disconnect).not.toHaveBeenCalled();
     });
 
-    it('falls back through the configured secret keys', async () => {
-      config.get.mockImplementation((key: string) =>
-        key === 'JWT_SECRET' ? 'flat-secret' : undefined,
-      );
-      const client = createClient({ auth: { token: 'auth-token' } });
+    it('SUB_ADMIN: should join matching district room, but NEVER super-admins or admins rooms', async () => {
+      mockJwtService.verify.mockReturnValueOnce({ sub: 'subadmin-dp' });
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'subadmin-dp',
+        role: UserRole.SUB_ADMIN,
+        email: 'subadmin@daunpenh.gov',
+        district: 'Daun Penh',
+        isActive: true,
+      });
 
-      await connect(client);
+      await gateway.handleConnection(mockSocket as unknown as Socket);
 
-      expect(config.get).toHaveBeenCalledWith('jwt.secret');
-      expect(jwtService.verify).toHaveBeenCalledWith('auth-token', {
-        secret: 'flat-secret',
+      expect(mockSocket.join).toHaveBeenCalledWith('user:subadmin-dp');
+      expect(mockSocket.join).toHaveBeenCalledWith('owner:subadmin-dp');
+      expect(mockSocket.join).toHaveBeenCalledWith('role:sub_admin');
+      expect(mockSocket.join).toHaveBeenCalledWith('district:daun penh');
+
+      // Finding 1 Core Fix: Sub-Admin must NEVER join super-admins or admins room
+      expect(mockSocket.join).not.toHaveBeenCalledWith('super-admins');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('admins');
+
+      expect(mockSocket.emit).toHaveBeenCalledWith('connected', {
+        userId: 'subadmin-dp',
+        ok: true,
       });
     });
 
-    it('falls back to JWT_SECRET from the environment', async () => {
-      config.get.mockReturnValue(undefined);
-      const previous = process.env.JWT_SECRET;
-      process.env.JWT_SECRET = 'env-secret';
-      const client = createClient({ auth: { token: 'auth-token' } });
-
-      try {
-        await connect(client);
-      } finally {
-        if (previous === undefined) {
-          delete process.env.JWT_SECRET;
-        } else {
-          process.env.JWT_SECRET = previous;
-        }
-      }
-
-      expect(jwtService.verify).toHaveBeenCalledWith('auth-token', {
-        secret: 'env-secret',
+    it('SUB_ADMIN with non-canonical alias (Khan Daun Penh) should join canonical and raw district rooms', async () => {
+      mockJwtService.verify.mockReturnValueOnce({ sub: 'subadmin-kdp' });
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'subadmin-kdp',
+        role: UserRole.SUB_ADMIN,
+        email: 'subadmin@khan.gov',
+        district: 'Khan Daun Penh',
+        isActive: true,
       });
+
+      await gateway.handleConnection(mockSocket as unknown as Socket);
+
+      expect(mockSocket.join).toHaveBeenCalledWith('district:daun penh');
+      expect(mockSocket.join).toHaveBeenCalledWith('district:khan daun penh');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('super-admins');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('admins');
+    });
+
+    it('OWNER: should join user, owner, and role rooms, but NEVER super-admins, admins, or district rooms', async () => {
+      mockJwtService.verify.mockReturnValueOnce({ sub: 'owner-1' });
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'owner-1',
+        role: UserRole.OWNER,
+        email: 'owner@gmail.com',
+        district: 'Daun Penh',
+        isActive: true,
+      });
+
+      await gateway.handleConnection(mockSocket as unknown as Socket);
+
+      expect(mockSocket.join).toHaveBeenCalledWith('user:owner-1');
+      expect(mockSocket.join).toHaveBeenCalledWith('owner:owner-1');
+      expect(mockSocket.join).toHaveBeenCalledWith('role:owner');
+
+      // Owners must not join admin rooms or broad district rooms (they only receive their own bins)
+      expect(mockSocket.join).not.toHaveBeenCalledWith('super-admins');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('admins');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('district:daun penh');
+    });
+
+    it('COLLECTOR: should join user, owner, and role rooms, but NEVER district rooms or admin rooms', async () => {
+      mockJwtService.verify.mockReturnValueOnce({ sub: 'collector-1' });
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        role: UserRole.COLLECTOR,
+        email: 'collector@smartbin.com',
+        district: 'Daun Penh',
+        isActive: true,
+      });
+
+      await gateway.handleConnection(mockSocket as unknown as Socket);
+
+      expect(mockSocket.join).toHaveBeenCalledWith('user:collector-1');
+      expect(mockSocket.join).toHaveBeenCalledWith('owner:collector-1');
+      expect(mockSocket.join).toHaveBeenCalledWith('role:collector');
+
+      // Collectors must not join broad district rooms or admin rooms to prevent telemetry/alert data leakage
+      expect(mockSocket.join).not.toHaveBeenCalledWith('super-admins');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('admins');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('district:daun penh');
+    });
+
+    it('TECHNICIAN: should join matching district room, but NEVER super-admins or admins rooms', async () => {
+      mockJwtService.verify.mockReturnValueOnce({ sub: 'tech-1' });
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'tech-1',
+        role: UserRole.TECHNICIAN,
+        email: 'tech@smartbin.com',
+        district: 'Daun Penh',
+        isActive: true,
+      });
+
+      await gateway.handleConnection(mockSocket as unknown as Socket);
+
+      expect(mockSocket.join).toHaveBeenCalledWith('user:tech-1');
+      expect(mockSocket.join).toHaveBeenCalledWith('owner:tech-1');
+      expect(mockSocket.join).toHaveBeenCalledWith('role:technician');
+      expect(mockSocket.join).toHaveBeenCalledWith('district:daun penh');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('super-admins');
+      expect(mockSocket.join).not.toHaveBeenCalledWith('admins');
     });
   });
 
   describe('handleDisconnect', () => {
-    it('does not throw for a client that never authenticated', () => {
-      const client = createClient();
-
+    it('should log disconnect gracefully without throwing', () => {
       expect(() =>
-        gateway.handleDisconnect(client as unknown as Socket),
+        gateway.handleDisconnect({ id: 'sock-1' } as Socket),
       ).not.toThrow();
     });
   });

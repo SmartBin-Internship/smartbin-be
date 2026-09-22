@@ -117,6 +117,8 @@ export class AuthService {
         email: user.email,
         role: user.role,
         district: userDistrict,
+        avatar_url: user.avatar_url ?? null,
+        phone: user.phone ?? null,
       },
     };
   }

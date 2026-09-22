@@ -12,7 +12,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Server, Socket } from 'socket.io';
 import { WebsocketService } from './websocket.service';
-import { User } from '../users/entities/user.entity';
+import { User, UserRole } from '../users/entities/user.entity';
+import { toCanonicalDistrictId } from '../../common/utils/district-jurisdiction.util';
 
 type JwtPayload = {
   sub?: string;
@@ -93,6 +94,7 @@ export class WebsocketGateway
           id: true,
           role: true,
           email: true,
+          district: true,
           isActive: true,
         },
       });
@@ -112,9 +114,41 @@ export class WebsocketGateway
         email: user.email,
       };
 
+      // 1. User & owner rooms
+      await client.join(`user:${user.id}`);
       await client.join(`owner:${user.id}`);
 
-      this.logger.log(`WS connected ${client.id} user=${user.id}`);
+      // 2. Role-based rooms
+      await client.join(`role:${user.role}`);
+      if (user.role === UserRole.SUPER_ADMIN) {
+        // Global administrative events are strictly restricted to Super-Admins
+        await client.join('super-admins');
+        await client.join('admins');
+      }
+
+      // 3. District-based room for localized notifications (Sub-Admins and authorized operational staff like Technicians)
+      // Super-Admins are excluded from district rooms because they receive global events via the super-admins room.
+      // Owners and Collectors are excluded from district rooms: owners only receive updates for their own bins via owner:${id},
+      // and collectors are excluded from telemetry/alert broadcasting to prevent authorization bypass.
+      if (
+        (user.role === UserRole.SUB_ADMIN ||
+          user.role === UserRole.TECHNICIAN) &&
+        user.district &&
+        user.district.trim()
+      ) {
+        const canonical = toCanonicalDistrictId(user.district);
+        if (canonical) {
+          await client.join(`district:${canonical}`);
+        }
+        const rawNormalized = user.district.trim().toLowerCase();
+        if (rawNormalized && rawNormalized !== canonical) {
+          await client.join(`district:${rawNormalized}`);
+        }
+      }
+
+      this.logger.log(
+        `WS connected ${client.id} user=${user.id} role=${user.role}`,
+      );
       client.emit('connected', { userId: user.id, ok: true });
     } catch (err) {
       this.logger.warn(`WS auth failed ${client.id}: ${String(err)}`);

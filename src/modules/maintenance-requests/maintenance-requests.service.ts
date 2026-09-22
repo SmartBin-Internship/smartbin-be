@@ -109,13 +109,15 @@ export class MaintenanceRequestsService {
       });
       const saved = await manager.save(request);
 
+      const alertMessage = dto.description?.trim()
+        ? dto.description.trim()
+        : `${dto.issueType.charAt(0).toUpperCase() + dto.issueType.slice(1)} issue`;
+
       const alert = manager.create(Alert, {
         binId: bin.id,
         type: AlertType.MAINTENANCE_REQUESTED,
         severity: getDefaultSeverityForType(AlertType.MAINTENANCE_REQUESTED),
-        message: `Owner requested maintenance for bin "${bin.name}" (${dto.issueType})${
-          dto.description ? `: ${dto.description}` : ''
-        }`,
+        message: alertMessage,
         isResolved: false,
         isAcknowledged: false,
         triggeredAt: new Date(),
