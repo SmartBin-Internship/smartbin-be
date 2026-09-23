@@ -33,6 +33,7 @@ import { SystemSettingsModule } from './modules/system-settings/system-settings.
 import { SystemSetting } from './modules/system-settings/entities/system-setting.entity';
 import { LoginAttempt } from './modules/system-settings/entities/login-attempt.entity';
 import { WebsocketModule } from './modules/websocket/websocket.module';
+import { UserLoginEvent } from './modules/users/entities/user-login-event.entity';
 
 @Module({
   imports: [
@@ -77,6 +78,7 @@ import { WebsocketModule } from './modules/websocket/websocket.module';
           ActivityLog,
           SystemSetting,
           LoginAttempt,
+          UserLoginEvent,
         ],
         autoLoadEntities: false,
         synchronize: config.get<string>('DB_SYNCHRONIZE', 'false') === 'true',

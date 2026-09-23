@@ -11,6 +11,7 @@ import * as bcrypt from 'bcrypt';
 import { promises as fs } from 'fs';
 import { UserService } from './users.service';
 import { User, UserRole } from './entities/user.entity';
+import { UserLoginEvent } from './entities/user-login-event.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import {
   getCanonicalDistrictVariants,
@@ -39,6 +40,12 @@ describe('UserService', () => {
     findBy: jest.fn(),
     count: jest.fn(),
     save: jest.fn(),
+  };
+
+  const mockLoginEventRepo = {
+    create: jest.fn(),
+    save: jest.fn(),
+    find: jest.fn(),
   };
 
   const mockUserRepo: any = {
@@ -95,6 +102,10 @@ describe('UserService', () => {
         {
           provide: getRepositoryToken(SmartBin),
           useValue: mockBinRepo,
+        },
+        {
+          provide: getRepositoryToken(UserLoginEvent),
+          useValue: mockLoginEventRepo,
         },
         {
           provide: DataSource,

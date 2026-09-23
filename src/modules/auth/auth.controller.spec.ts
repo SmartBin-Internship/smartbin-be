@@ -38,8 +38,13 @@ describe('AuthController', () => {
     };
     authService.login.mockResolvedValue(expected);
 
-    const result = await controller.login(loginDto);
-    expect(authService.login).toHaveBeenCalledWith(loginDto);
+    const request = {
+      headers: {},
+      ip: undefined,
+      socket: { remoteAddress: undefined },
+    } as any;
+    const result = await controller.login(loginDto, request);
+    expect(authService.login).toHaveBeenCalledWith(loginDto, undefined, null);
     expect(result).toEqual(expected);
   });
 });
