@@ -243,13 +243,70 @@ const contents: Array<Partial<CmsContent>> = [
     body: 'SmartBin brings sensors, live data, and actionable insights together so teams can monitor waste more effectively and respond faster.',
     status: CmsContentStatus.PUBLISHED,
   },
+  // The Contact page's three sections, matching the admin editor's schema
+  // (`pageContentSchema.ts`) and what smartbin-fe's Contact page renders. The
+  // `fields` map is what the site actually reads; `heading`/`body` are the
+  // derived summary the content list shows.
   {
     type: CmsContentType.PAGE,
-    title: 'Contact details',
+    title: 'Contact — Hero',
+    page: CmsPublishPage.CONTACT,
+    section: 'hero',
+    heading: 'Get in Touch',
+    body: "Have questions about Smart Bin solutions? We're here to help. Contact our team for product inquiries, support, or partnership opportunities.",
+    fields: {
+      eyebrow: 'Contact Us',
+      title: 'Get in Touch',
+      body: "Have questions about Smart Bin solutions? We're here to help. Contact our team for product inquiries, support, or partnership opportunities.",
+    },
+    status: CmsContentStatus.PUBLISHED,
+  },
+  {
+    type: CmsContentType.PAGE,
+    title: 'Contact — Contact Info Cards',
+    page: CmsPublishPage.CONTACT,
+    section: 'info',
+    heading: 'Contact information',
+    body: '',
+    fields: {
+      phone: '+855 12 345 678',
+      location: 'Phnom Penh, Cambodia',
+      hours: 'Mon-Fri: 8AM - 5PM',
+    },
+    status: CmsContentStatus.PUBLISHED,
+  },
+  {
+    type: CmsContentType.PAGE,
+    title: 'Contact — Why Contact Us',
     page: CmsPublishPage.CONTACT,
     section: 'details',
-    heading: 'Talk to the SmartBin team',
-    body: 'Phone: +855 12 345 678\nLocation: Phnom Penh, Cambodia\nHours: Mon–Fri, 8:00 AM – 5:00 PM',
+    heading: "Let's build something great together",
+    body: '',
+    fields: {
+      eyebrow: 'Why Contact Us?',
+      title: "Let's build something great together",
+      body: '',
+      cards: JSON.stringify([
+        {
+          icon: 'MessageSquare',
+          title: 'Product Inquiries',
+          description:
+            'Learn more about our Smart Bin products and find the right solution for your needs.',
+        },
+        {
+          icon: 'MapPin',
+          title: 'Installation Support',
+          description:
+            'Get assistance with deployment, setup, and integration of Smart Bin systems.',
+        },
+        {
+          icon: 'Clock',
+          title: 'Technical Support',
+          description:
+            'Our team is ready to help with any technical questions or issues.',
+        },
+      ]),
+    },
     status: CmsContentStatus.PUBLISHED,
   },
   {
