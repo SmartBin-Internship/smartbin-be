@@ -8,6 +8,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Query,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -150,6 +151,19 @@ export class UsersController {
     @Body() changePasswordDto: ChangePasswordDto,
   ) {
     return this.usersService.changePassword(userId, changePasswordDto);
+  }
+
+  @ApiOperation({ summary: 'Recent login history for the current user' })
+  @Get('me/login-history')
+  @UseGuards(JwtAuthGuard)
+  async getMyLoginHistory(
+    @CurrentUser('userId') userId: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.usersService.getMyLoginHistory(
+      userId,
+      limit ? Number(limit) : 20,
+    );
   }
 
   @ApiOperation({

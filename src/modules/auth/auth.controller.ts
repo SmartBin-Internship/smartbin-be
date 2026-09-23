@@ -9,17 +9,19 @@ export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
   /**
-   * Authenticate owner and receive JWT token
-   * Response envelope wraps { accessToken: string } payload
+   * Authenticate and receive JWT.
+   * IP must come from req.ip (trusted-proxy), never raw X-Forwarded-For.
    */
   @Post('login')
   @UseGuards(LoginRateLimiterGuard)
-  async login(@Body() loginDto: LoginDto, @Req() req?: Request) {
-    const clientIp = req
-      ? req.ip || req.socket?.remoteAddress || 'unknown-ip'
-      : undefined;
-    return clientIp
-      ? this.authService.login(loginDto, clientIp)
-      : this.authService.login(loginDto);
+  async login(@Body() loginDto: LoginDto, @Req() req: Request) {
+    const clientIp = req.ip || req.socket?.remoteAddress || undefined;
+
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string'
+        ? req.headers['user-agent']
+        : null;
+
+    return this.authService.login(loginDto, clientIp, userAgent);
   }
 }

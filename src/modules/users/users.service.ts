@@ -17,6 +17,7 @@ import {
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import { User, UserRole } from './entities/user.entity';
+import { UserLoginEvent } from './entities/user-login-event.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
@@ -87,6 +88,9 @@ export class UserService {
 
     @InjectRepository(SmartBin)
     private readonly binRepository: Repository<SmartBin>,
+
+    @InjectRepository(UserLoginEvent)
+    private readonly loginEventRepository: Repository<UserLoginEvent>,
 
     @Optional()
     private readonly dataSource?: DataSource,
@@ -275,6 +279,33 @@ export class UserService {
 
   async getProfile(userId: string): Promise<User> {
     return this.findOne(userId);
+  }
+
+  async recordLoginEvent(params: {
+    userId: string;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    success: boolean;
+  }): Promise<void> {
+    const row = this.loginEventRepository.create({
+      userId: params.userId,
+      ipAddress: params.ipAddress ?? null,
+      userAgent: params.userAgent ?? null,
+      success: params.success,
+    });
+    await this.loginEventRepository.save(row);
+  }
+
+  async getMyLoginHistory(
+    userId: string,
+    limit = 20,
+  ): Promise<UserLoginEvent[]> {
+    const take = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    return this.loginEventRepository.find({
+      where: { userId },
+      order: { createdAt: 'DESC' },
+      take,
+    });
   }
 
   async updateProfile(

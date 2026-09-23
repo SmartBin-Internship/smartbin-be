@@ -15,24 +15,35 @@ export class AuthService {
     private readonly settingsService?: SystemSettingsService,
   ) {}
 
-  async login(dto: LoginDto, clientIp?: string) {
-    // Normalize email
+  async login(dto: LoginDto, clientIp?: string, userAgent?: string | null) {
     const email = dto.email.trim().toLowerCase();
 
-    // Check account lockout status for this source if settings service is available.
-    // Stricter per-source control ensures an attacker cannot lock out a legitimate user.
+    // Already locked → still log a failed attempt for known users, then reject
     if (this.settingsService) {
       const lockStatus = clientIp
         ? await this.settingsService.isAccountLocked(email, clientIp)
         : await this.settingsService.isAccountLocked(email);
+
       if (lockStatus.isLocked) {
+        const lockedUser = await this.usersService.findByEmail(email);
+        if (lockedUser) {
+          try {
+            await this.usersService.recordLoginEvent({
+              userId: lockedUser.id,
+              ipAddress: clientIp ?? null,
+              userAgent: userAgent ?? null,
+              success: false,
+            });
+          } catch {
+            // never block auth on history write
+          }
+        }
         throw new UnauthorizedException(
           `Account is temporarily locked due to too many failed login attempts. Please try again after ${lockStatus.remainingMinutes} minute(s), or contact an administrator to reset your password.`,
         );
       }
     }
 
-    // Find user
     const user = await this.usersService.findByEmail(email);
 
     if (!user) {
@@ -49,26 +60,48 @@ export class AuthService {
           );
         }
       }
+      // No userId → cannot insert into user_login_events (FK)
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    // Check if user is active
+    const userId = user.id;
+
     if (!user.isActive) {
+      try {
+        await this.usersService.recordLoginEvent({
+          userId,
+          ipAddress: clientIp ?? null,
+          userAgent: userAgent ?? null,
+          success: false,
+        });
+      } catch {
+        // ignore
+      }
       throw new UnauthorizedException('Your account has been disabled');
     }
 
-    // Compare password
     const isPasswordMatch = await bcrypt.compare(
       dto.password,
       user.passwordHash,
     );
 
     if (!isPasswordMatch) {
+      // History first — so lockout-triggering attempt is still stored
+      try {
+        await this.usersService.recordLoginEvent({
+          userId,
+          ipAddress: clientIp ?? null,
+          userAgent: userAgent ?? null,
+          success: false,
+        });
+      } catch {
+        // ignore
+      }
+
       if (this.settingsService) {
         const result = clientIp
           ? await this.settingsService.recordFailedLogin(email, clientIp)
           : await this.settingsService.recordFailedLogin(email);
-        // Progressive delay to slow down brute force attacks without hard-locking the account globally
         if (result.delayMs && result.delayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, result.delayMs));
         }
@@ -78,13 +111,23 @@ export class AuthService {
           );
         }
       }
+
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    // Successful login: reset failed attempt counter across all sources for this account
     await this.settingsService?.resetFailedLogins(email);
 
-    // JWT Payload
+    try {
+      await this.usersService.recordLoginEvent({
+        userId,
+        ipAddress: clientIp ?? null,
+        userAgent: userAgent ?? null,
+        success: true,
+      });
+    } catch {
+      // ignore
+    }
+
     const userDistrict = user.district || user.location || null;
     const payload = {
       sub: user.id,
@@ -93,7 +136,6 @@ export class AuthService {
       district: userDistrict,
     };
 
-    // Generate Access Token with dynamic session timeout if configured
     let signOptions: JwtSignOptions | undefined = undefined;
     if (this.settingsService) {
       const authSettings =
