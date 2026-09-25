@@ -12,6 +12,7 @@ describe('AuthService', () => {
   let service: AuthService;
   let userService: {
     findByEmail: jest.Mock;
+    recordLoginEvent: jest.Mock;
   };
   let jwtService: {
     signAsync: jest.Mock;
@@ -21,6 +22,7 @@ describe('AuthService', () => {
     jest.clearAllMocks();
     userService = {
       findByEmail: jest.fn(),
+      recordLoginEvent: jest.fn().mockResolvedValue(undefined),
     };
 
     jwtService = {
@@ -168,16 +170,22 @@ describe('AuthService', () => {
       serviceWithSettings = module.get<AuthService>(AuthService);
     });
 
-    it('should reject login if account is locked', async () => {
+    it('should reject login if account is locked and record the failed attempt', async () => {
       mockSettingsService.isAccountLocked.mockResolvedValue({
         isLocked: true,
         remainingMinutes: 12,
       });
+      userService.findByEmail.mockResolvedValue(mockUser as any);
 
       await expect(serviceWithSettings.login(loginDto)).rejects.toThrow(
         /Account is temporarily locked/,
       );
-      expect(userService.findByEmail).not.toHaveBeenCalled();
+      // The lookup only feeds login history — no password check, no token.
+      expect(userService.recordLoginEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: mockUser.id, success: false }),
+      );
+      expect(bcrypt.compare).not.toHaveBeenCalled();
+      expect(jwtService.signAsync).not.toHaveBeenCalled();
     });
 
     it('should record failed attempt when password does not match and report lockout if threshold reached', async () => {

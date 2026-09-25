@@ -1905,6 +1905,7 @@ describe('UserService', () => {
       serviceWithSettings = new UserService(
         mockUserRepo,
         mockBinRepo as any,
+        mockLoginEventRepo as any,
         mockDataSource as any,
         mockSettingsService as any,
       );
