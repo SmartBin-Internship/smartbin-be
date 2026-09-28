@@ -233,14 +233,112 @@ const contents: Array<Partial<CmsContent>> = [
     body: 'Monitor fill levels, plan routes, and respond to alerts from a single connected system.',
     status: CmsContentStatus.PUBLISHED,
   },
+  // The About page's four sections, matching the admin editor's schema
+  // (`pageContentSchema.ts`) and what smartbin-fe's About page renders. As
+  // with Contact, `fields` is what the site reads; `heading`/`body` are the
+  // derived summary. Images are left unset so the site keeps its bundled
+  // defaults until an admin picks one from the Media Library.
   {
     type: CmsContentType.PAGE,
-    title: 'About hero',
+    title: 'About — Hero',
     page: CmsPublishPage.ABOUT,
     section: 'hero',
     heading:
       'Building smarter and cleaner cities with connected waste intelligence',
     body: 'SmartBin brings sensors, live data, and actionable insights together so teams can monitor waste more effectively and respond faster.',
+    fields: {
+      eyebrow: 'About SmartBin',
+      title:
+        'Building smarter and cleaner cities with connected waste intelligence',
+      body: 'SmartBin brings sensors, live data, and actionable insights together so teams can monitor waste more effectively and respond faster.',
+    },
+    status: CmsContentStatus.PUBLISHED,
+  },
+  {
+    type: CmsContentType.PAGE,
+    title: 'About — What is SmartBin + How it works',
+    page: CmsPublishPage.ABOUT,
+    section: 'whatIs',
+    heading: 'Waste operations you can actually see',
+    body: 'SmartBin combines connected sensors, communication networks, and a digital platform so operators know what is happening at every bin and can act with confidence — resulting in better planning and cleaner public spaces.',
+    fields: {
+      eyebrow: 'What is SmartBin?',
+      title: 'Waste operations you can actually see',
+      body: 'SmartBin combines connected sensors, communication networks, and a digital platform so operators know what is happening at every bin and can act with confidence — resulting in better planning and cleaner public spaces.',
+      steps: JSON.stringify([
+        {
+          icon: 'Radio',
+          title: 'Sense',
+          description:
+            'Sensors inside each bin measure fill level in real time.',
+        },
+        {
+          icon: 'Wifi',
+          title: 'Connect',
+          description: 'Readings are sent securely to the SmartBin platform.',
+        },
+        {
+          icon: 'BarChart3',
+          title: 'Act',
+          description:
+            'Teams see which bins need service and plan collection before overflow.',
+        },
+      ]),
+    },
+    status: CmsContentStatus.PUBLISHED,
+  },
+  {
+    type: CmsContentType.PAGE,
+    title: 'About — Why it matters',
+    page: CmsPublishPage.ABOUT,
+    section: 'why',
+    heading: 'Practical benefits for cities and teams',
+    body: 'To contribute to cleaner, smarter, and more sustainable cities through connected waste management technology.',
+    fields: {
+      eyebrow: 'Why it matters',
+      title: 'Practical benefits for cities and teams',
+      vision:
+        'To contribute to cleaner, smarter, and more sustainable cities through connected waste management technology.',
+      mission:
+        'To provide smart technology that helps organizations monitor waste more effectively, improve collection management, and make better use of data.',
+      cards: JSON.stringify([
+        {
+          icon: 'Activity',
+          title: 'Real-time monitoring',
+          description: "Know every bin's fill level without a site visit.",
+        },
+        {
+          icon: 'Truck',
+          title: 'Smarter collection',
+          description:
+            "Service the bins that need it, skip the ones that don't.",
+        },
+        {
+          icon: 'BarChart3',
+          title: 'Data-driven decisions',
+          description:
+            'Use fill history to plan routes, capacity, and placement.',
+        },
+        {
+          icon: 'Leaf',
+          title: 'Cleaner cities',
+          description: 'Prevent overflow and keep public spaces clean.',
+        },
+      ]),
+    },
+    status: CmsContentStatus.PUBLISHED,
+  },
+  {
+    type: CmsContentType.PAGE,
+    title: 'About — Call to Action',
+    page: CmsPublishPage.ABOUT,
+    section: 'cta',
+    heading: 'See SmartBin in action',
+    body: 'Check live bin status across the network, or talk to our team about bringing SmartBin to your city or organization.',
+    fields: {
+      title: 'See SmartBin in action',
+      body: 'Check live bin status across the network, or talk to our team about bringing SmartBin to your city or organization.',
+    },
     status: CmsContentStatus.PUBLISHED,
   },
   // The Contact page's three sections, matching the admin editor's schema
