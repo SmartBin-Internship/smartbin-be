@@ -152,7 +152,7 @@ describe('PublicService', () => {
       smartBins: { total: 120, avgFillLevelPct: 44 },
     };
 
-    it('keeps only the three hero rates', async () => {
+    it('keeps only the registered-bin count and collected waste', async () => {
       analyticsService.getPlatformStats.mockResolvedValue(platformStats);
 
       const result = await service.getStats();
@@ -160,9 +160,8 @@ describe('PublicService', () => {
       // Exact equality, not a subset match: a new key on the analytics payload
       // must not start leaking through this anonymous route by default.
       expect(result).toEqual({
-        gatewayOnlineRatePct: 91.7,
-        alertResolutionRatePct: 95,
-        overflowsTrendPct: 42.5,
+        registeredBins: 120,
+        wasteCollectedKg: 8200,
       });
     });
 
