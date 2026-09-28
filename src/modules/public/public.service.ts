@@ -9,14 +9,14 @@ import { DateRange } from '../analytics/dto/analytics-filter.dto';
 export type PublicBinStatus = 'available' | 'warning' | 'full' | 'offline';
 
 /**
- * The three headline percentages the public Home hero shows. Deliberately only
- * rates and trends — no bin, gateway, owner or tonnage counts, which would say
- * how large the deployment is and who is on it.
+ * The live figures the public Home hero shows: how many bins are registered and
+ * how much waste was collected over the window below. Nothing else — no
+ * gateway, owner or per-district numbers — leaves this anonymous route. The
+ * hero's third tile (24/7 alerting) is static copy on the frontend.
  */
 export interface PublicStats {
-  gatewayOnlineRatePct: number;
-  alertResolutionRatePct: number;
-  overflowsTrendPct: number;
+  registeredBins: number;
+  wasteCollectedKg: number;
 }
 
 /**
@@ -49,10 +49,10 @@ export class PublicService {
   ) {}
 
   /**
-   * The Home hero's three highlight numbers. Delegates to the same
+   * The Home hero's live highlight numbers. Delegates to the same
    * `getPlatformStats` the admin Reports page and the CMS content preview read,
    * with no `user`, so the figures are platform-wide and identical to what the
-   * editor saw — then keeps only the three rates the hero renders.
+   * editor saw — then keeps only the two counts the hero renders.
    */
   async getStats(): Promise<PublicStats> {
     const stats = await this.analyticsService.getPlatformStats({
@@ -60,9 +60,8 @@ export class PublicService {
     });
 
     return {
-      gatewayOnlineRatePct: stats.gateways.onlineRatePct,
-      alertResolutionRatePct: stats.alerts.resolutionRatePct,
-      overflowsTrendPct: stats.wasteAndOperations.overflowsTrendPct,
+      registeredBins: stats.smartBins.total,
+      wasteCollectedKg: stats.wasteAndOperations.totalWasteKg,
     };
   }
 
