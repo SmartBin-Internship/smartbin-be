@@ -7,6 +7,7 @@ import {
   Unique,
   UpdateDateColumn,
 } from 'typeorm';
+import type { CmsContentTranslation, CmsTranslations } from '../cms-locale';
 
 export enum CmsContentType {
   PAGE = 'page',
@@ -101,6 +102,14 @@ export class CmsContent {
    */
   @Column({ type: 'jsonb', nullable: true })
   fields?: Record<string, string> | null;
+
+  /**
+   * Khmer/Chinese overlays of the columns above, keyed by locale. English stays
+   * in the columns themselves; `/public/content?lang=` merges the requested
+   * locale over it field by field (see `localizeContent`).
+   */
+  @Column({ type: 'jsonb', default: {} })
+  translations!: CmsTranslations<CmsContentTranslation>;
 
   @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt!: Date;

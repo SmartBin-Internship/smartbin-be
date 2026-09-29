@@ -37,6 +37,13 @@ import {
   resolveQueryFaqType,
 } from './dto/query-public-faqs.dto';
 import { MinioService } from '../media/minio.service';
+import {
+  CmsLocale,
+  Localized,
+  localizeContent,
+  localizeFaq,
+  localizeProduct,
+} from './cms-locale';
 
 /** A content write's `image`/`imageUrl`/`fields` — the columns that can hold a media or record reference. */
 type ContentReferenceFields = Pick<
@@ -419,12 +426,22 @@ export class CmsService {
   // Public reads (published records only)
   // ---------------------------------------------------------------------------
 
-  async findPublishedContent(page: CmsPublishPage): Promise<CmsContent[]> {
+  /**
+   * A public page's published sections in `lang` (English when omitted), with
+   * media tokens resolved. Translations are merged before resolving, so a
+   * translated section still shows the section's shared images.
+   */
+  async findPublishedContent(
+    page: CmsPublishPage,
+    lang?: CmsLocale,
+  ): Promise<Localized<CmsContent>[]> {
     const records = await this.contentRepo.find({
       where: { page, status: CmsContentStatus.PUBLISHED },
       order: { section: 'ASC', createdAt: 'ASC' },
     });
-    return records.map((record) => this.withResolvedMediaUrls(record));
+    return records.map((record) =>
+      this.withResolvedMediaUrls(localizeContent(record, lang)),
+    );
   }
 
   /**
@@ -437,7 +454,9 @@ export class CmsService {
    * render `src="media:hero.png"`. Read-only: the returned objects are detached
    * copies, so this never writes a resolved URL back to the row.
    */
-  private withResolvedMediaUrls(record: CmsContent): CmsContent {
+  private withResolvedMediaUrls(
+    record: Localized<CmsContent>,
+  ): Localized<CmsContent> {
     const resolve = (value?: string | null) =>
       value == null
         ? value
@@ -468,7 +487,9 @@ export class CmsService {
     };
   }
 
-  findPublishedProducts(query: QueryPublicProductsDto): Promise<CmsProduct[]> {
+  async findPublishedProducts(
+    query: QueryPublicProductsDto,
+  ): Promise<Localized<CmsProduct>[]> {
     const qb = this.productRepo
       .createQueryBuilder('product')
       .where('product.status = :status', {
@@ -482,10 +503,23 @@ export class CmsService {
     }
 
     if (query.search?.trim()) {
-      qb.andWhere(
-        '(product.name ILIKE :search OR product.tagline ILIKE :search)',
-        { search: `%${query.search.trim()}%` },
-      );
+      const search = `%${query.search.trim()}%`;
+      // A visitor browsing in Khmer/Chinese types in that language, so match
+      // the translated name/tagline as well as the English ones. `lang` is a
+      // validated enum member, but it still goes in as a bound parameter.
+      if (query.lang && query.lang !== CmsLocale.EN) {
+        qb.andWhere(
+          `(product.name ILIKE :search OR product.tagline ILIKE :search
+            OR product.translations -> :lang ->> 'name' ILIKE :search
+            OR product.translations -> :lang ->> 'tagline' ILIKE :search)`,
+          { search, lang: query.lang },
+        );
+      } else {
+        qb.andWhere(
+          '(product.name ILIKE :search OR product.tagline ILIKE :search)',
+          { search },
+        );
+      }
     }
 
     const direction = query.sort === PublicProductSort.OLDEST ? 'ASC' : 'DESC';
@@ -494,10 +528,14 @@ export class CmsService {
       direction,
     );
 
-    return qb.getMany();
+    const products = await qb.getMany();
+    return products.map((product) => localizeProduct(product, query.lang));
   }
 
-  async findPublishedProduct(id: string): Promise<CmsProduct> {
+  async findPublishedProduct(
+    id: string,
+    lang?: CmsLocale,
+  ): Promise<Localized<CmsProduct>> {
     const product = await this.productRepo.findOne({
       where: { id, status: CmsProductStatus.PUBLISHED },
     });
@@ -506,21 +544,24 @@ export class CmsService {
       throw new NotFoundException(`Product with ID '${id}' not found`);
     }
 
-    return product;
+    return localizeProduct(product, lang);
   }
 
-  findPublishedFaqs(query: QueryPublicFaqsDto): Promise<CmsFaq[]> {
+  async findPublishedFaqs(
+    query: QueryPublicFaqsDto,
+  ): Promise<Localized<CmsFaq>[]> {
     // Either field can carry the filter while cached public bundles are still
     // sending the retired one — see `resolveQueryFaqType`.
     const type = resolveQueryFaqType(query);
 
-    return this.faqRepo.find({
+    const faqs = await this.faqRepo.find({
       where: {
         status: CmsFaqStatus.PUBLISHED,
         ...(type ? { type } : {}),
       },
       order: { order: 'ASC', createdAt: 'ASC' },
     });
+    return faqs.map((faq) => localizeFaq(faq, query.lang));
   }
 
   // ---------------------------------------------------------------------------

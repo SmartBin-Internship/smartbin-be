@@ -16,11 +16,21 @@ import {
   CmsProductCapacity,
   CmsProductStatus,
 } from '../modules/cms/entities/cms-product.entity';
+import {
+  contentTranslations,
+  faqTranslations,
+  productTranslations,
+} from './seed-cms-translations';
 
 /**
  * Seeds the CMS tables with the copy the public website (smartbin-fe) currently
  * ships as hardcoded mock data, all marked `published`. Idempotent: re-running
  * updates existing rows matched by a natural key.
+ *
+ * Each row also gets its Khmer/Chinese `translations` from
+ * `seed-cms-translations.ts`, looked up by that same natural key. Run
+ * `npm run migration:run` first — the `translations` column comes from
+ * `AddTranslationsToCms1788580000000`.
  */
 
 const products: Array<Partial<CmsProduct>> = [
@@ -427,7 +437,11 @@ async function seed() {
   const faqRepo = AppDataSource.getRepository(CmsFaq);
   const contentRepo = AppDataSource.getRepository(CmsContent);
 
-  for (const data of products) {
+  for (const english of products) {
+    const data = {
+      ...english,
+      translations: productTranslations[english.name!] ?? {},
+    };
     const existing = await productRepo.findOne({
       where: { name: data.name },
     });
@@ -441,7 +455,11 @@ async function seed() {
     }
   }
 
-  for (const data of faqs) {
+  for (const english of faqs) {
+    const data = {
+      ...english,
+      translations: faqTranslations[english.question!] ?? {},
+    };
     const existing = await faqRepo.findOne({
       where: { question: data.question },
     });
@@ -455,7 +473,12 @@ async function seed() {
     }
   }
 
-  for (const data of contents) {
+  for (const english of contents) {
+    const data = {
+      ...english,
+      translations:
+        contentTranslations[`${english.page}/${english.section}`] ?? {},
+    };
     const existing = await contentRepo.findOne({
       where: { page: data.page, section: data.section },
     });

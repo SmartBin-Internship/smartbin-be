@@ -1,6 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEnum, IsOptional } from 'class-validator';
 import { CmsFaqType } from '../entities/cms-faq.entity';
+import { PublicLangQueryDto } from './public-lang-query.dto';
 
 /**
  * The pre-`ReplaceCmsFaqCategoryWithType` classification, kept only so a
@@ -44,7 +45,7 @@ export const LEGACY_CATEGORY_TO_FAQ_TYPE: Record<
   [LegacyCmsFaqCategory.TROUBLESHOOTING]: CmsFaqType.SUPPORT,
 };
 
-export class QueryPublicFaqsDto {
+export class QueryPublicFaqsDto extends PublicLangQueryDto {
   @ApiPropertyOptional({
     description: 'Filter by question type',
     enum: CmsFaqType,

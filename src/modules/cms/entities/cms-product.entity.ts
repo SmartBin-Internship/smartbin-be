@@ -6,6 +6,7 @@ import {
   PrimaryGeneratedColumn,
   UpdateDateColumn,
 } from 'typeorm';
+import type { CmsProductTranslation, CmsTranslations } from '../cms-locale';
 
 export enum CmsProductCapacity {
   L5 = '5L',
@@ -68,6 +69,13 @@ export class CmsProduct {
     default: CmsProductStatus.DRAFT,
   })
   status!: CmsProductStatus;
+
+  /**
+   * Khmer/Chinese overlays of the product's copy — see `localizeProduct`.
+   * `images`, `price`, `capacity` and `releaseDate` are shared by every locale.
+   */
+  @Column({ type: 'jsonb', default: {} })
+  translations!: CmsTranslations<CmsProductTranslation>;
 
   @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt!: Date;

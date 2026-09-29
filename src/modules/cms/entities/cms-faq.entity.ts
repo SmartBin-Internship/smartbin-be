@@ -6,6 +6,7 @@ import {
   PrimaryGeneratedColumn,
   UpdateDateColumn,
 } from 'typeorm';
+import type { CmsFaqTranslation, CmsTranslations } from '../cms-locale';
 
 /**
  * The kind of question being asked, used to group the admin FAQ list.
@@ -65,6 +66,10 @@ export class CmsFaq {
     default: CmsFaqStatus.DRAFT,
   })
   status!: CmsFaqStatus;
+
+  /** Khmer/Chinese overlays of `question`/`answer` — see `localizeFaq`. */
+  @Column({ type: 'jsonb', default: {} })
+  translations!: CmsTranslations<CmsFaqTranslation>;
 
   @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt!: Date;
