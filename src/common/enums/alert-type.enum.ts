@@ -8,6 +8,8 @@ export enum AlertType {
   MAINTENANCE_REQUESTED = 'maintenance_requested',
   MAINTENANCE_UPDATED = 'maintenance_updated',
   BIN_COLLECTED = 'bin_collected',
+  GATEWAY_OFFLINE = 'gateway_offline',
+  GATEWAY_ONLINE = 'gateway_online',
 }
 
 export enum AlertSeverity {
@@ -24,6 +26,8 @@ export function getDefaultSeverityForType(type: AlertType): AlertSeverity {
       return AlertSeverity.HIGH;
     case AlertType.BIN_OFFLINE:
       return AlertSeverity.HIGH;
+    case AlertType.GATEWAY_OFFLINE:
+      return AlertSeverity.HIGH;
     case AlertType.SENSOR_FAULT:
       return AlertSeverity.CRITICAL;
     case AlertType.DAMAGE_REPORTED:
@@ -33,6 +37,8 @@ export function getDefaultSeverityForType(type: AlertType): AlertSeverity {
     case AlertType.BATTERY_LOW:
       return AlertSeverity.MEDIUM;
     case AlertType.BIN_COLLECTED:
+      return AlertSeverity.LOW;
+    case AlertType.GATEWAY_ONLINE:
       return AlertSeverity.LOW;
 
     // Maintenance types

@@ -39,6 +39,10 @@ export const DEFAULT_SYSTEM_SETTINGS: Record<
     alertDigestFrequency: AlertDigestFrequency.DAILY,
     criticalAlertNotification: true,
     senderDisplayName: 'SmartBin System',
+    gatewayOfflineAlert: true,
+    gatewayOnlineAlert: true,
+    notifySuperAdminGatewayAlerts: true,
+    notifySubAdminGatewayAlerts: true,
   },
   [SettingCategory.API]: {
     enablePublicApi: true,

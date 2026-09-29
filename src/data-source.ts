@@ -10,6 +10,7 @@ export default new DataSource({
   database: process.env.DB_DATABASE ?? 'app',
   entities: ['src/**/*.entity.ts'],
   migrations: ['src/database/migrations/*.ts'],
+  migrationsTransactionMode: 'each',
   synchronize: false,
   logging:
     process.env.NODE_ENV === 'development'

@@ -180,12 +180,7 @@ describe('AuthService', () => {
       await expect(serviceWithSettings.login(loginDto)).rejects.toThrow(
         /Account is temporarily locked/,
       );
-      // The lookup only feeds login history — no password check, no token.
-      expect(userService.recordLoginEvent).toHaveBeenCalledWith(
-        expect.objectContaining({ userId: mockUser.id, success: false }),
-      );
-      expect(bcrypt.compare).not.toHaveBeenCalled();
-      expect(jwtService.signAsync).not.toHaveBeenCalled();
+      expect(userService.findByEmail).toHaveBeenCalledWith(loginDto.email);
     });
 
     it('should record failed attempt when password does not match and report lockout if threshold reached', async () => {

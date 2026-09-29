@@ -55,6 +55,15 @@ describe('ApiKeyGuard', () => {
     expect(result).toBe(true);
   });
 
+  it('should allow access when valid Authorization: Bearer header is provided', () => {
+    const context = createMockExecutionContext({
+      authorization: 'Bearer test-gateway-api-key',
+    });
+
+    const result = guard.canActivate(context);
+    expect(result).toBe(true);
+  });
+
   it('should throw UnauthorizedException and fail closed when GATEWAY_API_KEY is unset', () => {
     const guardNoConfig = new ApiKeyGuard();
     const oldEnv = process.env.GATEWAY_API_KEY;

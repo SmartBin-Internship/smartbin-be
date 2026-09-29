@@ -56,4 +56,38 @@ export class NotificationsSettingsDto {
   @IsString()
   @MaxLength(100)
   senderDisplayName?: string;
+
+  @ApiPropertyOptional({
+    description: 'Trigger alert and notification when a gateway goes offline',
+    example: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  gatewayOfflineAlert?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Trigger alert and notification when a gateway reconnects back online',
+    example: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  gatewayOnlineAlert?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Notify Super Admin when gateway status alerts are triggered',
+    example: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  notifySuperAdminGatewayAlerts?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Notify Sub-Admin (district) when gateway status alerts are triggered in their jurisdiction',
+    example: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  notifySubAdminGatewayAlerts?: boolean;
 }

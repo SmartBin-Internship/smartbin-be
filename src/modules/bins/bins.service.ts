@@ -1,12 +1,17 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   ConflictException,
   BadRequestException,
   ForbiddenException,
+  OnModuleInit,
+  OnModuleDestroy,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { ConfigService } from '@nestjs/config';
+import { Repository, DataSource, Like } from 'typeorm';
 import { SmartBin } from './entities/bin.entity';
 import { BinStatus, BinStatusEnum } from './entities/bin-status.entity';
 import { CreateBinDto } from './dto/create-bin.dto';
@@ -54,8 +59,15 @@ export interface BinStats {
 const DEFAULT_WARNING_THRESHOLD = 80;
 const DEFAULT_CRITICAL_THRESHOLD = 90;
 
+export const DEFAULT_BIN_WARNING_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
+export const DEFAULT_BIN_OFFLINE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+
 @Injectable()
-export class BinsService {
+export class BinsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(BinsService.name);
+  private offlineCheckTimer: NodeJS.Timeout | null = null;
+  private isCheckingOfflineBins = false;
+
   constructor(
     @InjectRepository(SmartBin)
     private readonly binRepository: Repository<SmartBin>,
@@ -66,10 +78,706 @@ export class BinsService {
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
 
+    @InjectRepository(Alert)
+    private readonly alertRepository: Repository<Alert>,
+
     private readonly dataSource: DataSource,
 
     private readonly websocketService: WebsocketService,
+
+    @Optional()
+    private readonly configService?: ConfigService,
   ) {}
+
+  onModuleInit() {
+    void this.safeCheckOfflineBins();
+    this.offlineCheckTimer = setInterval(() => {
+      void this.safeCheckOfflineBins();
+    }, 30000);
+    if (this.offlineCheckTimer?.unref) {
+      this.offlineCheckTimer.unref();
+    }
+  }
+
+  onModuleDestroy() {
+    if (this.offlineCheckTimer) {
+      clearInterval(this.offlineCheckTimer);
+      this.offlineCheckTimer = null;
+    }
+  }
+
+  /**
+   * Safe wrapper around checkOfflineBins for interval/timer execution.
+   * Catches errors to prevent unhandled promise rejections that could crash Node.js,
+   * and provides a reentrancy guard so slow scans do not overlap.
+   */
+  async safeCheckOfflineBins(): Promise<void> {
+    if (this.isCheckingOfflineBins) {
+      this.logger.debug(
+        'Skipping periodic bin offline check: previous scan still in progress',
+      );
+      return;
+    }
+    this.isCheckingOfflineBins = true;
+    try {
+      await this.checkOfflineBins();
+    } catch (error) {
+      this.logger.error(
+        `Periodic bin offline check failed: ${error instanceof Error ? error.message : String(error)}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+    } finally {
+      this.isCheckingOfflineBins = false;
+    }
+  }
+
+  /**
+   * Inactivity warning timeout in milliseconds (defaults to 15 minutes)
+   */
+  getWarningTimeoutMs(): number {
+    const configTimeoutSec =
+      this.configService?.get<number>(
+        'BIN_INACTIVITY_WARNING_TIMEOUT_SECONDS',
+      ) ||
+      this.configService?.get<number>('BIN_WARNING_TIMEOUT_SECONDS') ||
+      (process.env.BIN_INACTIVITY_WARNING_TIMEOUT_SECONDS
+        ? parseInt(process.env.BIN_INACTIVITY_WARNING_TIMEOUT_SECONDS, 10)
+        : undefined);
+
+    if (configTimeoutSec && !isNaN(configTimeoutSec)) {
+      return configTimeoutSec * 1000;
+    }
+
+    return DEFAULT_BIN_WARNING_TIMEOUT_MS;
+  }
+
+  /**
+   * Inactivity warning cutoff date (defaults to 15 minutes ago)
+   */
+  getWarningThreshold(): Date {
+    return new Date(Date.now() - this.getWarningTimeoutMs());
+  }
+
+  /**
+   * Bin offline inactivity timeout in milliseconds (defaults to 30 minutes)
+   */
+  getOfflineTimeoutMs(): number {
+    const configTimeoutSec =
+      this.configService?.get<number>('BIN_OFFLINE_TIMEOUT_SECONDS') ||
+      this.configService?.get<number>('BIN_OFFLINE_TIMEOUT') ||
+      (process.env.BIN_OFFLINE_TIMEOUT_SECONDS
+        ? parseInt(process.env.BIN_OFFLINE_TIMEOUT_SECONDS, 10)
+        : undefined);
+
+    if (configTimeoutSec && !isNaN(configTimeoutSec)) {
+      return configTimeoutSec * 1000;
+    }
+
+    const configTimeoutMs =
+      this.configService?.get<number>('BIN_OFFLINE_TIMEOUT_MS') ||
+      (process.env.BIN_OFFLINE_TIMEOUT_MS
+        ? parseInt(process.env.BIN_OFFLINE_TIMEOUT_MS, 10)
+        : undefined);
+
+    if (configTimeoutMs && !isNaN(configTimeoutMs)) {
+      return configTimeoutMs;
+    }
+
+    return DEFAULT_BIN_OFFLINE_TIMEOUT_MS;
+  }
+
+  /**
+   * Inactivity cutoff date for smart bin offline detection (defaults to 30 minutes ago)
+   */
+  getOfflineThreshold(): Date {
+    return new Date(Date.now() - this.getOfflineTimeoutMs());
+  }
+
+  /**
+   * Check if a bin is offline based on its status and recorded/created dates (inactive >= 30 minutes)
+   */
+  isBinOffline(
+    status?: BinStatus | null,
+    binCreatedAt?: Date,
+    cutoff?: Date,
+  ): boolean {
+    if (status?.status === BinStatusEnum.MAINTENANCE) {
+      return false;
+    }
+    if (status?.status === BinStatusEnum.OFFLINE) {
+      return true;
+    }
+    const threshold = cutoff || this.getOfflineThreshold();
+    if (status?.recordedAt) {
+      const rec =
+        status.recordedAt instanceof Date
+          ? status.recordedAt
+          : new Date(status.recordedAt);
+      if (!isNaN(rec.getTime())) {
+        return rec.getTime() < threshold.getTime();
+      }
+    }
+    if (binCreatedAt) {
+      const created =
+        binCreatedAt instanceof Date ? binCreatedAt : new Date(binCreatedAt);
+      if (!isNaN(created.getTime())) {
+        return created.getTime() < threshold.getTime();
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Check if a bin is in the inactivity warning stage (inactive >= 15 minutes and < 30 minutes)
+   */
+  isBinInactivityWarning(
+    status?: BinStatus | null,
+    binCreatedAt?: Date,
+    warningCutoff?: Date,
+    offlineCutoff?: Date,
+  ): boolean {
+    if (
+      status?.status === BinStatusEnum.MAINTENANCE ||
+      status?.status === BinStatusEnum.OFFLINE
+    ) {
+      return false;
+    }
+    const warnThresh = warningCutoff || this.getWarningThreshold();
+    const offThresh = offlineCutoff || this.getOfflineThreshold();
+
+    let lastTime: number | null = null;
+    if (status?.recordedAt) {
+      const rec =
+        status.recordedAt instanceof Date
+          ? status.recordedAt
+          : new Date(status.recordedAt);
+      if (!isNaN(rec.getTime())) {
+        lastTime = rec.getTime();
+      }
+    } else if (binCreatedAt) {
+      const created =
+        binCreatedAt instanceof Date ? binCreatedAt : new Date(binCreatedAt);
+      if (!isNaN(created.getTime())) {
+        lastTime = created.getTime();
+      }
+    }
+
+    if (lastTime !== null) {
+      return lastTime < warnThresh.getTime() && lastTime >= offThresh.getTime();
+    }
+    return false;
+  }
+
+  /**
+   * Dynamically applies offline state (inactive > 30 minutes) or warning state
+   * (inactive > 15 minutes) to a SmartBin object unless bin is in MAINTENANCE mode.
+   */
+  applyDynamicBinStatus(bin: SmartBin, threshold?: Date): SmartBin {
+    if (!bin) return bin;
+
+    if (!bin.status) {
+      if (this.isBinOffline(null, bin.createdAt, threshold)) {
+        bin.status = {
+          binId: bin.id,
+          fillLevelPct: 0,
+          status: BinStatusEnum.OFFLINE,
+          recordedAt: bin.createdAt,
+        } as BinStatus;
+      } else if (this.isBinInactivityWarning(null, bin.createdAt)) {
+        bin.status = {
+          binId: bin.id,
+          fillLevelPct: 0,
+          status: BinStatusEnum.WARNING,
+          recordedAt: bin.createdAt,
+        } as BinStatus;
+      }
+      return bin;
+    }
+
+    if (bin.status.status === BinStatusEnum.MAINTENANCE) {
+      return bin;
+    }
+
+    if (this.isBinOffline(bin.status, bin.createdAt, threshold)) {
+      bin.status.status = BinStatusEnum.OFFLINE;
+    } else if (
+      this.isBinInactivityWarning(bin.status, bin.createdAt) &&
+      bin.status.status === BinStatusEnum.AVAILABLE
+    ) {
+      bin.status.status = BinStatusEnum.WARNING;
+    }
+
+    return bin;
+  }
+
+  /**
+   * Resolves the latest telemetry timestamp for a bin:
+   * 1. Existing bin.status.recordedAt
+   * 2. Latest SensorReading recordedAt
+   * 3. Fallback to bin.createdAt
+   */
+  private async getLatestTelemetryTimestamp(
+    bin: SmartBin,
+  ): Promise<Date | null> {
+    if (bin.status?.recordedAt) {
+      const rec =
+        bin.status.recordedAt instanceof Date
+          ? bin.status.recordedAt
+          : new Date(bin.status.recordedAt);
+      if (!isNaN(rec.getTime())) {
+        return rec;
+      }
+    }
+
+    if (this.dataSource) {
+      try {
+        const latestReading = await this.dataSource
+          .getRepository(SensorReading)
+          .findOne({
+            where: { binId: bin.id },
+            order: { recordedAt: 'DESC' },
+          });
+        if (latestReading?.recordedAt) {
+          const rec =
+            latestReading.recordedAt instanceof Date
+              ? latestReading.recordedAt
+              : new Date(latestReading.recordedAt);
+          if (!isNaN(rec.getTime())) {
+            return rec;
+          }
+        }
+      } catch {
+        // DataSource or repo might be unavailable in some unit test mocks
+      }
+    }
+
+    if (bin.createdAt) {
+      const created =
+        bin.createdAt instanceof Date ? bin.createdAt : new Date(bin.createdAt);
+      if (!isNaN(created.getTime())) {
+        return created;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Scan for smart bins that have not sent telemetry data:
+   * - Inactive >= 30 minutes: Marks them OFFLINE and raises BIN_OFFLINE alerts.
+   * - Inactive >= 15 minutes: Marks them WARNING and raises BIN_WARNING alerts.
+   */
+  async checkOfflineBins(): Promise<SmartBin[]> {
+    const offlineCutoff = this.getOfflineThreshold();
+    const warningCutoff = this.getWarningThreshold();
+    const now = new Date();
+
+    // 1. Process Offline Bins (>= 30 mins)
+    const staleBins = await this.binRepository
+      .createQueryBuilder('bin')
+      .leftJoinAndSelect('bin.status', 'status')
+      .leftJoinAndSelect('bin.gateway', 'gateway')
+      .where('bin.deletedAt IS NULL')
+      .andWhere(
+        '(status.status IS NULL OR status.status NOT IN (:...excludedStatuses))',
+        {
+          excludedStatuses: [BinStatusEnum.OFFLINE, BinStatusEnum.MAINTENANCE],
+        },
+      )
+      .andWhere(
+        '((status.recordedAt IS NOT NULL AND status.recordedAt < :offlineCutoff) OR (status.recordedAt IS NULL AND bin.createdAt < :offlineCutoff))',
+        { offlineCutoff },
+      )
+      .getMany();
+
+    const markedOffline: SmartBin[] = [];
+
+    for (const bin of staleBins) {
+      let binStatus = bin.status;
+      if (!binStatus) {
+        // No status row exists yet. Verify the bin is still stale before
+        // creating the OFFLINE status record (guarding against concurrent uplinks).
+        try {
+          const originalTimestamp = await this.getLatestTelemetryTimestamp(bin);
+          if (originalTimestamp && originalTimestamp >= offlineCutoff) {
+            // A concurrent uplink has already provided fresh telemetry
+            continue;
+          }
+          binStatus = this.binStatusRepository.create({
+            binId: bin.id,
+            fillLevelPct: 0,
+            status: BinStatusEnum.OFFLINE,
+            recordedAt: originalTimestamp,
+          });
+          await this.binStatusRepository.save(binStatus);
+        } catch {
+          // Another concurrent process created the status
+          continue;
+        }
+      } else {
+        // Atomically claim the status transition from non-OFFLINE to OFFLINE.
+        // Include the staleness guard (recorded_at < :offlineCutoff) so that a
+        // concurrent IoT uplink that refreshed recorded_at after the initial
+        // SELECT but before this UPDATE will make affected = 0, preventing a
+        // false-offline transition.
+        if (typeof this.binStatusRepository.createQueryBuilder === 'function') {
+          const updateResult = await this.binStatusRepository
+            .createQueryBuilder()
+            .update(BinStatus)
+            .set({ status: BinStatusEnum.OFFLINE })
+            .where('bin_id = :binId', { binId: bin.id })
+            .andWhere(
+              '(status IS NULL OR status NOT IN (:...excludedStatuses))',
+              {
+                excludedStatuses: [
+                  BinStatusEnum.OFFLINE,
+                  BinStatusEnum.MAINTENANCE,
+                ],
+              },
+            )
+            // Guard: only transition when telemetry is still stale.
+            .andWhere('(recorded_at IS NULL OR recorded_at < :offlineCutoff)', {
+              offlineCutoff,
+            })
+            .returning('*')
+            .execute();
+
+          if (
+            updateResult?.affected !== undefined &&
+            updateResult.affected === 0
+          ) {
+            // A concurrent uplink refreshed recorded_at (or another scan
+            // already claimed the transition); skip this bin.
+            continue;
+          }
+        }
+
+        binStatus.status = BinStatusEnum.OFFLINE;
+        if (!binStatus.recordedAt) {
+          binStatus.recordedAt = await this.getLatestTelemetryTimestamp(bin);
+        }
+        await this.binStatusRepository.save(binStatus);
+      }
+      bin.status = binStatus;
+
+      const updatePayload = {
+        binId: bin.id,
+        fillLevelPct: binStatus.fillLevelPct,
+        batteryPct: binStatus.batteryPct ?? null,
+        status: BinStatusEnum.OFFLINE,
+        recordedAt: (
+          binStatus.recordedAt ??
+          bin.createdAt ??
+          now
+        ).toISOString(),
+        district: bin.district,
+      };
+
+      if (bin.ownerId) {
+        this.websocketService.emitToOwner(
+          bin.ownerId,
+          'bin:updated',
+          updatePayload,
+        );
+      }
+      this.websocketService.emitToSuperAdmins('bin:updated', updatePayload);
+      if (bin.district) {
+        this.websocketService.emitToDistrict(
+          bin.district,
+          'bin:updated',
+          updatePayload,
+        );
+      }
+
+      // Check if an unresolved BIN_OFFLINE alert already exists
+      const existingAlert = await this.alertRepository.findOne({
+        where: {
+          binId: bin.id,
+          type: AlertType.BIN_OFFLINE,
+          isResolved: false,
+        },
+      });
+
+      // Auto-resolve any existing inactivity warning alert now that bin has transitioned to offline
+      const existingWarningAlert = await this.alertRepository.findOne({
+        where: {
+          binId: bin.id,
+          type: AlertType.BIN_WARNING,
+          message: Like('%not sent data%'),
+          isResolved: false,
+        },
+      });
+      if (existingWarningAlert) {
+        existingWarningAlert.isResolved = true;
+        existingWarningAlert.resolvedAt = now;
+        existingWarningAlert.resolutionNotes =
+          'Superseded: bin transitioned to OFFLINE after 30 minutes.';
+        await this.alertRepository.save(existingWarningAlert);
+      }
+
+      if (!existingAlert) {
+        const gatewayInfo =
+          bin.gateway && !bin.gateway.isOnline
+            ? ` (assigned gateway "${bin.gateway.name}" is offline)`
+            : '';
+        const timeoutMinutes = Math.round(this.getOfflineTimeoutMs() / 60000);
+        const durationText =
+          timeoutMinutes >= 60
+            ? `${Math.round(timeoutMinutes / 60)} hour(s)`
+            : `${timeoutMinutes} minutes`;
+        const message = `Bin "${bin.name}" is offline${gatewayInfo} (no data received for over ${durationText}).`;
+
+        const newAlert = this.alertRepository.create({
+          binId: bin.id,
+          type: AlertType.BIN_OFFLINE,
+          severity: getDefaultSeverityForType(AlertType.BIN_OFFLINE),
+          message,
+          isResolved: false,
+          isAcknowledged: false,
+          triggeredAt: now,
+        });
+
+        let savedAlert: Alert | null = null;
+        try {
+          savedAlert = await this.alertRepository.save(newAlert);
+        } catch (err: unknown) {
+          const dbErr = err as { code?: string };
+          if (dbErr?.code === '23505') {
+            // Unique constraint violation (IDX_alerts_unique_active_bin_offline):
+            // Another concurrent process created the alert right after our findOne check.
+            savedAlert = null;
+          } else {
+            throw err;
+          }
+        }
+
+        if (savedAlert) {
+          const alertPayload = {
+            id: savedAlert.id,
+            binId: bin.id,
+            type: savedAlert.type,
+            severity: savedAlert.severity,
+            message: savedAlert.message,
+            isResolved: false,
+            isAcknowledged: false,
+            triggeredAt: now.toISOString(),
+          };
+
+          if (bin.ownerId) {
+            this.websocketService.emitToOwner(
+              bin.ownerId,
+              'alert:created',
+              alertPayload,
+            );
+          }
+          this.websocketService.emitToSuperAdmins(
+            'alert:created',
+            alertPayload,
+          );
+          if (bin.district) {
+            this.websocketService.emitToDistrict(
+              bin.district,
+              'alert:created',
+              alertPayload,
+            );
+          }
+        }
+      }
+
+      markedOffline.push(bin);
+    }
+
+    // 2. Process Inactivity Warning Bins (>= 15 mins and < 30 mins)
+    const warningBins = await this.binRepository
+      .createQueryBuilder('bin')
+      .leftJoinAndSelect('bin.status', 'status')
+      .where('bin.deletedAt IS NULL')
+      .andWhere(
+        '(status.status IS NULL OR status.status NOT IN (:...excludedStatuses))',
+        {
+          excludedStatuses: [
+            BinStatusEnum.OFFLINE,
+            BinStatusEnum.MAINTENANCE,
+            BinStatusEnum.FULL,
+          ],
+        },
+      )
+      .andWhere(
+        '((status.recordedAt IS NOT NULL AND status.recordedAt < :warningCutoff AND status.recordedAt >= :offlineCutoff) OR (status.recordedAt IS NULL AND bin.createdAt < :warningCutoff AND bin.createdAt >= :offlineCutoff))',
+        { warningCutoff, offlineCutoff },
+      )
+      .getMany();
+
+    for (const bin of warningBins) {
+      let statusUpdated = false;
+      let binStatus = bin.status;
+      if (!binStatus) {
+        // No status row exists yet. Verify the bin is still stale before
+        // creating the WARNING status record (guarding against concurrent uplinks).
+        try {
+          const originalTimestamp = await this.getLatestTelemetryTimestamp(bin);
+          if (originalTimestamp && originalTimestamp >= warningCutoff) {
+            // A concurrent uplink has already provided fresh telemetry
+            continue;
+          }
+          binStatus = this.binStatusRepository.create({
+            binId: bin.id,
+            fillLevelPct: 0,
+            status: BinStatusEnum.WARNING,
+            recordedAt: originalTimestamp,
+          });
+          await this.binStatusRepository.save(binStatus);
+          statusUpdated = true;
+        } catch {
+          // Another concurrent process created the status
+          continue;
+        }
+      } else if (binStatus.status === BinStatusEnum.AVAILABLE) {
+        // Atomically claim the status transition from AVAILABLE to WARNING.
+        // Include the staleness guard (recorded_at < :warningCutoff) so that a
+        // concurrent IoT uplink that refreshed recorded_at after the initial
+        // SELECT but before this UPDATE will make affected = 0, preventing a
+        // false-warning transition that overwrites fresh telemetry.
+        if (typeof this.binStatusRepository.createQueryBuilder === 'function') {
+          const updateResult = await this.binStatusRepository
+            .createQueryBuilder()
+            .update(BinStatus)
+            .set({ status: BinStatusEnum.WARNING })
+            .where('bin_id = :binId', { binId: bin.id })
+            .andWhere('status = :availableStatus', {
+              availableStatus: BinStatusEnum.AVAILABLE,
+            })
+            // Guard: only transition when telemetry is still stale.
+            .andWhere('(recorded_at IS NULL OR recorded_at < :warningCutoff)', {
+              warningCutoff,
+            })
+            .returning('*')
+            .execute();
+
+          if (
+            updateResult?.affected !== undefined &&
+            updateResult.affected === 0
+          ) {
+            // A concurrent uplink refreshed recorded_at (or status changed);
+            // skip this bin.
+            continue;
+          }
+        }
+
+        binStatus.status = BinStatusEnum.WARNING;
+        if (!binStatus.recordedAt) {
+          binStatus.recordedAt = await this.getLatestTelemetryTimestamp(bin);
+        }
+        statusUpdated = true;
+      }
+
+      if (statusUpdated) {
+        bin.status = binStatus;
+
+        const updatePayload = {
+          binId: bin.id,
+          fillLevelPct: binStatus.fillLevelPct,
+          batteryPct: binStatus.batteryPct ?? null,
+          status: BinStatusEnum.WARNING,
+          recordedAt: (
+            binStatus.recordedAt ??
+            bin.createdAt ??
+            now
+          ).toISOString(),
+          district: bin.district,
+        };
+
+        if (bin.ownerId) {
+          this.websocketService.emitToOwner(
+            bin.ownerId,
+            'bin:updated',
+            updatePayload,
+          );
+        }
+        this.websocketService.emitToSuperAdmins('bin:updated', updatePayload);
+        if (bin.district) {
+          this.websocketService.emitToDistrict(
+            bin.district,
+            'bin:updated',
+            updatePayload,
+          );
+        }
+      }
+
+      // Check if an unresolved BIN_WARNING inactivity alert already exists
+      const existingWarningAlert = await this.alertRepository.findOne({
+        where: {
+          binId: bin.id,
+          type: AlertType.BIN_WARNING,
+          message: Like('%not sent data%'),
+          isResolved: false,
+        },
+      });
+
+      if (!existingWarningAlert) {
+        const timeoutMinutes = Math.round(this.getWarningTimeoutMs() / 60000);
+        const message = `Bin "${bin.name}" has not sent data for over ${timeoutMinutes} minutes (communication delay).`;
+
+        const newAlert = this.alertRepository.create({
+          binId: bin.id,
+          type: AlertType.BIN_WARNING,
+          severity: getDefaultSeverityForType(AlertType.BIN_WARNING),
+          message,
+          isResolved: false,
+          isAcknowledged: false,
+          triggeredAt: now,
+        });
+
+        let savedAlert: Alert | null = null;
+        try {
+          savedAlert = await this.alertRepository.save(newAlert);
+        } catch (err: unknown) {
+          const dbErr = err as { code?: string };
+          if (dbErr?.code === '23505') {
+            // Unique constraint violation (IDX_alerts_unique_active_bin_inactivity_warning):
+            // Another concurrent scan created the alert right after our findOne check.
+            savedAlert = null;
+          } else {
+            throw err;
+          }
+        }
+
+        if (savedAlert) {
+          const alertPayload = {
+            id: savedAlert.id,
+            binId: bin.id,
+            type: savedAlert.type,
+            severity: savedAlert.severity,
+            message: savedAlert.message,
+            isResolved: false,
+            isAcknowledged: false,
+            triggeredAt: now.toISOString(),
+          };
+
+          if (bin.ownerId) {
+            this.websocketService.emitToOwner(
+              bin.ownerId,
+              'alert:created',
+              alertPayload,
+            );
+          }
+          this.websocketService.emitToSuperAdmins(
+            'alert:created',
+            alertPayload,
+          );
+          if (bin.district) {
+            this.websocketService.emitToDistrict(
+              bin.district,
+              'alert:created',
+              alertPayload,
+            );
+          }
+        }
+      }
+    }
+
+    return markedOffline;
+  }
 
   private async assertDeviceEuiAvailable(
     deviceEui: string,
@@ -267,7 +975,9 @@ export class BinsService {
 
     query.orderBy('bin.createdAt', 'DESC');
 
-    return query.getMany();
+    const bins = await query.getMany();
+    const threshold = this.getOfflineThreshold();
+    return bins.map((bin) => this.applyDynamicBinStatus(bin, threshold));
   }
 
   async getStatsForUser(
@@ -305,6 +1015,7 @@ export class BinsService {
     }
 
     const bins = await query.getMany();
+    const threshold = this.getOfflineThreshold();
 
     const stats: BinStats = {
       total: bins.length,
@@ -317,10 +1028,14 @@ export class BinsService {
 
     for (const bin of bins) {
       const s = bin.status;
-      if (!s || s.status === BinStatusEnum.OFFLINE) {
-        stats.offline++;
-      } else if (s.status === BinStatusEnum.MAINTENANCE) {
+      if (s?.status === BinStatusEnum.MAINTENANCE) {
         stats.maintenance++;
+      } else if (
+        !s ||
+        s.status === BinStatusEnum.OFFLINE ||
+        this.isBinOffline(s, bin.createdAt, threshold)
+      ) {
+        stats.offline++;
       } else {
         const warning = bin.warningThreshold ?? DEFAULT_WARNING_THRESHOLD;
         const critical = bin.criticalThreshold ?? DEFAULT_CRITICAL_THRESHOLD;
@@ -353,7 +1068,7 @@ export class BinsService {
     if (!bin) {
       throw new NotFoundException(`Bin with id "${id}" not found`);
     }
-    return bin;
+    return this.applyDynamicBinStatus(bin);
   }
 
   async findOneForUser(id: string, user: RequestUser): Promise<SmartBin> {
@@ -469,6 +1184,75 @@ export class BinsService {
     }
 
     await this.binStatusRepository.save(binStatus);
+
+    if (newStatus !== BinStatusEnum.OFFLINE) {
+      const openOfflineAlerts = await this.alertRepository.find({
+        where: {
+          binId: id,
+          type: AlertType.BIN_OFFLINE,
+          isResolved: false,
+        },
+      });
+
+      for (const alert of openOfflineAlerts) {
+        alert.isResolved = true;
+        alert.resolvedAt = now;
+        alert.resolutionNotes = `Auto-resolved: status manually changed to ${newStatus}.`;
+        await this.alertRepository.save(alert);
+
+        const alertPayload = {
+          id: alert.id,
+          binId: id,
+          type: alert.type,
+          severity: alert.severity,
+          message: alert.message,
+          isResolved: true,
+          resolvedAt: now.toISOString(),
+        };
+
+        if (bin.ownerId) {
+          this.websocketService.emitToOwner(
+            bin.ownerId,
+            'alert:updated',
+            alertPayload,
+          );
+        }
+        this.websocketService.emitToSuperAdmins('alert:updated', alertPayload);
+        if (bin.district) {
+          this.websocketService.emitToDistrict(
+            bin.district,
+            'alert:updated',
+            alertPayload,
+          );
+        }
+      }
+    }
+
+    const updatedPayload = {
+      binId: id,
+      fillLevelPct: binStatus.fillLevelPct,
+      batteryPct: binStatus.batteryPct ?? null,
+      status: newStatus,
+      recordedAt: now.toISOString(),
+      district: bin.district,
+    };
+
+    if (bin.ownerId) {
+      this.websocketService.emitToOwner(
+        bin.ownerId,
+        'bin:updated',
+        updatedPayload,
+      );
+    }
+    this.websocketService.emitToSuperAdmins('bin:updated', updatedPayload);
+    if (bin.district) {
+      this.websocketService.emitToDistrict(
+        bin.district,
+        'bin:updated',
+        updatedPayload,
+      );
+    }
+
     return this.findOneById(id);
   }
 

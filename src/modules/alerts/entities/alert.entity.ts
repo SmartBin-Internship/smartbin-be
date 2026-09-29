@@ -7,6 +7,7 @@ import {
   Index,
 } from 'typeorm';
 import { SmartBin } from '../../bins/entities/bin.entity';
+import { Gateway } from '../../gateways/entities/gateway.entity';
 import {
   AlertType,
   AlertSeverity,
@@ -18,18 +19,44 @@ export { AlertType, AlertSeverity, getDefaultSeverityForType };
 
 @Entity('alerts')
 @Index('IDX_alerts_bin_id', ['binId'])
+@Index('IDX_alerts_gateway_id', ['gatewayId'])
 @Index('IDX_alerts_is_resolved', ['isResolved'])
 @Index('IDX_alerts_triggered_at', ['triggeredAt'])
+@Index('IDX_alerts_unique_active_gateway_offline', ['gatewayId'], {
+  unique: true,
+  where: `"type" = 'gateway_offline' AND "is_resolved" = false AND "gateway_id" IS NOT NULL`,
+})
+@Index('IDX_alerts_unique_active_bin_offline', ['binId'], {
+  unique: true,
+  where: `"type" = 'bin_offline' AND "is_resolved" = false AND "bin_id" IS NOT NULL`,
+})
+@Index('IDX_alerts_unique_active_bin_inactivity_warning', ['binId'], {
+  unique: true,
+  where: `"type" = 'bin_warning' AND "is_resolved" = false AND "bin_id" IS NOT NULL AND "message" LIKE '%not sent data%'`,
+})
 export class Alert {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
 
-  @Column({ name: 'bin_id' })
-  binId!: string;
+  @Column({ name: 'bin_id', type: 'uuid', nullable: true })
+  binId?: string | null;
 
-  @ManyToOne(() => SmartBin, (bin) => bin.alerts, { onDelete: 'CASCADE' })
+  @ManyToOne(() => SmartBin, (bin) => bin.alerts, {
+    onDelete: 'CASCADE',
+    nullable: true,
+  })
   @JoinColumn({ name: 'bin_id' })
-  bin!: SmartBin;
+  bin?: SmartBin | null;
+
+  @Column({ name: 'gateway_id', type: 'uuid', nullable: true })
+  gatewayId?: string | null;
+
+  @ManyToOne(() => Gateway, (gateway) => gateway.alerts, {
+    onDelete: 'CASCADE',
+    nullable: true,
+  })
+  @JoinColumn({ name: 'gateway_id' })
+  gateway?: Gateway | null;
 
   @Column({ type: 'enum', enum: AlertType })
   type!: AlertType;

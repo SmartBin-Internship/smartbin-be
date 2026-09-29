@@ -32,6 +32,17 @@ export class BulkResolveAlertsDto {
   binId?: string;
 
   @ApiPropertyOptional({
+    description: 'Resolve all active alerts associated with this gateway ID',
+    example: 'd9b2d63d-a233-4123-8478-f033a3ef5611',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  @IsUUID('4', { message: 'gatewayId must be a valid UUID' })
+  gatewayId?: string;
+
+  @ApiPropertyOptional({
     description: 'Optional resolution notes applied to resolved alerts',
     example: 'Cleared after general area sweep',
   })

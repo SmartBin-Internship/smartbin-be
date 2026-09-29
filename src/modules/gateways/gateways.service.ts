@@ -1,16 +1,21 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   ConflictException,
   BadRequestException,
   ForbiddenException,
   Optional,
+  OnModuleInit,
+  OnModuleDestroy,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Repository, In, DataSource } from 'typeorm';
 import { Gateway } from './entities/gateway.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
+import { AlertsService } from '../alerts/alerts.service';
+import { WebsocketService } from '../websocket/websocket.service';
 import { CreateGatewayDto } from './dto/create-gateway.dto';
 import { UpdateGatewayDto } from './dto/update-gateway.dto';
 import { QueryGatewaysDto } from './dto/query-gateways.dto';
@@ -24,8 +29,13 @@ import {
   extractDistrictFromLocation,
   toCanonicalDistrictName,
 } from '../../common/utils/district-jurisdiction.util';
+import { getGatewayHeartbeatTimeoutMs } from '../../common/utils/gateway-heartbeat.util';
 
-export const DEFAULT_GATEWAY_HEARTBEAT_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+export {
+  DEFAULT_GATEWAY_HEARTBEAT_TIMEOUT_SECONDS,
+  DEFAULT_GATEWAY_HEARTBEAT_TIMEOUT_MS,
+  getGatewayHeartbeatTimeoutMs,
+} from '../../common/utils/gateway-heartbeat.util';
 
 export interface RequestUser {
   userId: string;
@@ -34,8 +44,34 @@ export interface RequestUser {
   district?: string | null;
 }
 
+interface RawGatewayRow {
+  id: string;
+  eui: string;
+  name: string;
+  description?: string | null;
+  location_name?: string | null;
+  locationName?: string | null;
+  district?: string | null;
+  latitude?: string | number | null;
+  longitude?: string | number | null;
+  is_online?: boolean;
+  isOnline?: boolean;
+  last_seen_at?: string | number | Date | null;
+  lastSeenAt?: string | number | Date | null;
+  created_at?: string | number | Date;
+  createdAt?: string | number | Date;
+  updated_at?: string | number | Date;
+  updatedAt?: string | number | Date;
+  deleted_at?: string | number | Date | null;
+  deletedAt?: string | number | Date | null;
+}
+
 @Injectable()
-export class GatewaysService {
+export class GatewaysService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(GatewaysService.name);
+  private offlineCheckTimer: NodeJS.Timeout | null = null;
+  private isCheckingOfflineGateways = false;
+
   constructor(
     @InjectRepository(Gateway)
     private readonly gatewayRepository: Repository<Gateway>,
@@ -44,24 +80,58 @@ export class GatewaysService {
     private readonly dataSource: DataSource,
     @Optional()
     private readonly configService?: ConfigService,
+    @Optional()
+    private readonly alertsService?: AlertsService,
+    @Optional()
+    private readonly websocketService?: WebsocketService,
   ) {}
 
+  onModuleInit() {
+    this.offlineCheckTimer = setInterval(() => {
+      void this.safeCheckOfflineGateways();
+    }, 30000);
+    if (this.offlineCheckTimer?.unref) {
+      this.offlineCheckTimer.unref();
+    }
+  }
+
+  onModuleDestroy() {
+    if (this.offlineCheckTimer) {
+      clearInterval(this.offlineCheckTimer);
+      this.offlineCheckTimer = null;
+    }
+  }
+
   /**
-   * Heartbeat timeout in milliseconds (defaults to 5 minutes)
+   * Safe wrapper around checkOfflineGateways for interval/timer execution.
+   * Catches errors to prevent unhandled promise rejections that could crash Node.js,
+   * and provides a reentrancy guard so slow scans do not overlap.
+   */
+  async safeCheckOfflineGateways(): Promise<void> {
+    if (this.isCheckingOfflineGateways) {
+      this.logger.debug(
+        'Skipping periodic gateway offline check: previous scan still in progress',
+      );
+      return;
+    }
+    this.isCheckingOfflineGateways = true;
+    try {
+      await this.checkOfflineGateways();
+    } catch (error) {
+      this.logger.error(
+        `Periodic gateway offline check failed: ${error instanceof Error ? error.message : String(error)}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+    } finally {
+      this.isCheckingOfflineGateways = false;
+    }
+  }
+
+  /**
+   * Heartbeat timeout in milliseconds (defaults to 15 minutes, matching ChirpStack sync)
    */
   getHeartbeatTimeoutMs(): number {
-    const configTimeoutSec =
-      this.configService?.get<number>('GATEWAY_HEARTBEAT_TIMEOUT_SECONDS') ||
-      this.configService?.get<number>('GATEWAY_HEARTBEAT_TIMEOUT') ||
-      (process.env.GATEWAY_HEARTBEAT_TIMEOUT_SECONDS
-        ? parseInt(process.env.GATEWAY_HEARTBEAT_TIMEOUT_SECONDS, 10)
-        : undefined);
-
-    if (configTimeoutSec && !isNaN(configTimeoutSec)) {
-      return configTimeoutSec * 1000;
-    }
-
-    return DEFAULT_GATEWAY_HEARTBEAT_TIMEOUT_MS;
+    return getGatewayHeartbeatTimeoutMs(this.configService);
   }
 
   /**
@@ -655,6 +725,17 @@ export class GatewaysService {
         }
       }
 
+      // Ensure bins are free (not assigned to any other gateway)
+      const conflictBins = bins.filter(
+        (b) => b.gatewayId && b.gatewayId !== id,
+      );
+      if (conflictBins.length > 0) {
+        const names = conflictBins.map((b) => `'${b.name}'`).join(', ');
+        throw new BadRequestException(
+          `Cannot assign smart bin(s) ${names} because they are already assigned to another gateway. Unassign them first.`,
+        );
+      }
+
       await manager.update(SmartBin, { id: In(binIds) }, { gatewayId: id });
     });
 
@@ -760,11 +841,17 @@ export class GatewaysService {
       }
     }
 
+    const wasOnline = gateway.isOnline && this.isGatewayOnline(gateway);
     gateway.isOnline = true;
     gateway.lastSeenAt = new Date();
 
     const saved = await this.gatewayRepository.save(gateway);
     saved.isOnline = this.isGatewayOnline(saved);
+
+    if (!wasOnline && this.alertsService) {
+      await this.alertsService.handleGatewayStatusChange(saved, true);
+    }
+
     return saved;
   }
 
@@ -791,6 +878,7 @@ export class GatewaysService {
       );
     }
 
+    const previousOnline = gateway.isOnline;
     gateway.isOnline = isOnline;
     if (isOnline) {
       gateway.lastSeenAt = new Date();
@@ -798,6 +886,135 @@ export class GatewaysService {
 
     const saved = await this.gatewayRepository.save(gateway);
     saved.isOnline = this.isGatewayOnline(saved);
+
+    if (previousOnline !== isOnline) {
+      if (this.alertsService) {
+        await this.alertsService.handleGatewayStatusChange(saved, isOnline);
+      }
+      if (this.websocketService) {
+        const updatePayload = {
+          gatewayId: saved.id,
+          eui: saved.eui,
+          name: saved.name,
+          isOnline: isOnline,
+          lastSeenAt: saved.lastSeenAt?.toISOString() ?? null,
+          district: saved.district ?? null,
+          latitude: saved.latitude != null ? Number(saved.latitude) : null,
+          longitude: saved.longitude != null ? Number(saved.longitude) : null,
+        };
+        this.websocketService.emitToSuperAdmins(
+          'gateway:updated',
+          updatePayload,
+        );
+        if (saved.district) {
+          this.websocketService.emitToDistrict(
+            saved.district,
+            'gateway:updated',
+            updatePayload,
+          );
+        }
+      }
+    }
+
     return saved;
+  }
+
+  /**
+   * Scan for gateways that were online but have not sent a heartbeat
+   * within the heartbeat timeout threshold. Mark them offline, emit websocket update,
+   * and trigger formal gateway offline alerts.
+   *
+   * Performs an atomic conditional UPDATE ... WHERE is_online = true RETURNING *
+   * to guarantee that concurrent timeout scans or multi-instance deployments
+   * only transition and alert for gateways that were actually online, preventing
+   * duplicate alerts and duplicate websocket broadcasts.
+   */
+  async checkOfflineGateways(): Promise<Gateway[]> {
+    const threshold = this.getHeartbeatThreshold();
+    const updateResult = await this.gatewayRepository
+      .createQueryBuilder()
+      .update(Gateway)
+      .set({ isOnline: false })
+      .where('is_online = :isOnline', { isOnline: true })
+      .andWhere('deleted_at IS NULL')
+      .andWhere('(last_seen_at IS NULL OR last_seen_at < :threshold)', {
+        threshold,
+      })
+      .returning('*')
+      .execute();
+
+    const rawResult: unknown = updateResult.raw;
+    const returnedRows: RawGatewayRow[] = Array.isArray(rawResult)
+      ? (rawResult as RawGatewayRow[])
+      : [];
+    if (returnedRows.length === 0) {
+      return [];
+    }
+
+    const markedOffline: Gateway[] = [];
+    for (const row of returnedRows) {
+      const gw = new Gateway();
+      gw.id = row.id;
+      gw.eui = row.eui;
+      gw.name = row.name;
+      gw.description = row.description ?? null;
+      gw.locationName = row.location_name ?? row.locationName ?? null;
+      gw.district = row.district ?? null;
+      gw.latitude = row.latitude != null ? Number(row.latitude) : null;
+      gw.longitude = row.longitude != null ? Number(row.longitude) : null;
+      gw.isOnline = false;
+      gw.lastSeenAt = row.last_seen_at
+        ? new Date(row.last_seen_at)
+        : row.lastSeenAt
+          ? new Date(row.lastSeenAt)
+          : null;
+      gw.createdAt = row.created_at
+        ? new Date(row.created_at)
+        : row.createdAt
+          ? new Date(row.createdAt)
+          : new Date();
+      gw.updatedAt = row.updated_at
+        ? new Date(row.updated_at)
+        : row.updatedAt
+          ? new Date(row.updatedAt)
+          : new Date();
+      gw.deletedAt = row.deleted_at
+        ? new Date(row.deleted_at)
+        : row.deletedAt
+          ? new Date(row.deletedAt)
+          : null;
+
+      if (this.websocketService) {
+        const updatePayload = {
+          gatewayId: gw.id,
+          eui: gw.eui,
+          name: gw.name,
+          isOnline: false,
+          lastSeenAt: gw.lastSeenAt?.toISOString() ?? null,
+          district: gw.district ?? null,
+          latitude: gw.latitude != null ? Number(gw.latitude) : null,
+          longitude: gw.longitude != null ? Number(gw.longitude) : null,
+        };
+        this.websocketService.emitToSuperAdmins(
+          'gateway:updated',
+          updatePayload,
+        );
+        if (gw.district) {
+          this.websocketService.emitToDistrict(
+            gw.district,
+            'gateway:updated',
+            updatePayload,
+          );
+        }
+      }
+
+      if (this.alertsService) {
+        await this.alertsService.handleGatewayStatusChange(gw, false);
+      }
+
+      markedOffline.push(gw);
+    }
+
+    return markedOffline;
   }
 }
