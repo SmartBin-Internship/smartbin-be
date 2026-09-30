@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as mqtt from 'mqtt';
+import * as os from 'os';
 import { IotService } from './iot.service';
 import { ChirpStackUplinkDto } from './dto/chirpstack-uplink.dto';
 
@@ -87,12 +88,26 @@ export class ChirpstackMqttService
    * Persistent sessions (clean: false) require the client ID to remain stable across
    * reconnects and process restarts so the broker can correlate the subscription and
    * replay unacknowledged QoS 1 uplinks.
+   *
+   * When no explicit CHIRPSTACK_MQTT_CLIENT_ID is configured the ID is made unique
+   * per replica by appending the hostname and PID. This prevents multiple replicas
+   * from sharing the same ID, which would cause the broker to disconnect each
+   * replica as the next one connects (continuous reconnect loop).
    */
   getClientId(): string {
-    return (
-      this.configService.get<string>('CHIRPSTACK_MQTT_CLIENT_ID')?.trim() ||
-      'smartbin-backend-subscriber'
-    );
+    const configured = this.configService
+      .get<string>('CHIRPSTACK_MQTT_CLIENT_ID')
+      ?.trim();
+    if (configured) {
+      return configured;
+    }
+    // Generate a replica-unique fallback: hostname + PID ensures each process
+    // gets its own MQTT session even when horizontally scaled.
+    const hostname = os
+      .hostname()
+      .replace(/[^a-zA-Z0-9-]/g, '-')
+      .slice(0, 23);
+    return `smartbin-sub-${hostname}-${process.pid}`;
   }
 
   /**
@@ -190,6 +205,30 @@ export class ChirpstackMqttService
         connectTimeout: 10000,
         keepalive: 30,
         rejectUnauthorized,
+        // customHandleAcks replaces the standard 'message' event for QoS 1/2 messages.
+        // MQTT.js calls this handler with a `cb` that sends PUBACK when invoked.
+        // We defer cb() until handleChirpstackEvent() settles so the broker only
+        // marks the message acknowledged after durable processing — not before.
+        customHandleAcks: (
+          receivedTopic: string,
+          payloadBuffer: Buffer,
+          _packet: mqtt.IPublishPacket,
+          cb: (error: Error | number, code?: number) => void,
+        ) => {
+          this.handleIncomingMessage(receivedTopic, payloadBuffer)
+            .catch((err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              this.logger.error(
+                `Unhandled error processing MQTT message on topic "${receivedTopic}": ${msg}`,
+              );
+            })
+            .finally(() => {
+              // Acknowledge only after processing completes (success or failure).
+              // MQTT 3.1.1 has no NACK; we acknowledge to prevent infinite redelivery
+              // loops, but the error is logged for alerting/dead-letter analysis.
+              cb(null as unknown as Error);
+            });
+        },
         properties: {
           sessionExpiryInterval,
         },
@@ -211,17 +250,24 @@ export class ChirpstackMqttService
           `Connected to ChirpStack MQTT broker (clientId: "${clientId}", clean: ${cleanSession}, sessionPresent: ${sessionPresent}). Subscribing to topic: "${topic}" (QoS: ${qos})`,
         );
 
-        this.client?.subscribe(topic, { qos }, (err, granted) => {
-          if (err) {
-            this.logger.error(
-              `Failed to subscribe to MQTT topic "${topic}": ${err.message}`,
-            );
-          } else {
-            this.logger.log(
-              `Successfully subscribed to topic "${topic}". Granted: ${JSON.stringify(granted)}`,
-            );
-          }
-        });
+        // customHandleAcks: true defers QoS 1 PUBACK until our handler calls done().
+        // This ensures the broker only marks the message as acknowledged after it has
+        // been durably processed, so unprocessed messages are redelivered on reconnect.
+        this.client?.subscribe(
+          topic,
+          { qos, nl: false, rap: false, rh: 0 },
+          (err, granted) => {
+            if (err) {
+              this.logger.error(
+                `Failed to subscribe to MQTT topic "${topic}": ${err.message}`,
+              );
+            } else {
+              this.logger.log(
+                `Successfully subscribed to topic "${topic}". Granted: ${JSON.stringify(granted)}`,
+              );
+            }
+          },
+        );
       });
 
       this.client.on('reconnect', () => {
@@ -240,6 +286,8 @@ export class ChirpstackMqttService
         this.logger.error(`ChirpStack MQTT error: ${err.message}`);
       });
 
+      // QoS 1/2 messages are handled via customHandleAcks (see IClientOptions above).
+      // QoS 0 messages still fire the standard 'message' event; handle them too.
       this.client.on('message', (receivedTopic, payloadBuffer) => {
         void this.handleIncomingMessage(receivedTopic, payloadBuffer);
       });
