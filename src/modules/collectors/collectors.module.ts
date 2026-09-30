@@ -8,11 +8,13 @@ import { CollectionLog } from './entities/collection_log.entity';
 import { CollectorsService } from './collectors.service';
 import { CollectorsController } from './collectors.controller';
 import { SystemSettingsModule } from '../system-settings/system-settings.module';
+import { WebsocketModule } from '../websocket/websocket.module';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([User, SmartBin, BinStatus, Alert, CollectionLog]),
     SystemSettingsModule,
+    WebsocketModule,
   ],
   controllers: [CollectorsController],
   providers: [CollectorsService],

@@ -17,6 +17,7 @@ import { SmartBin } from '../bins/entities/bin.entity';
 import { Alert } from '../alerts/entities/alert.entity';
 import { UserRole } from '../../common/enums/role.enum';
 import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
+import { WebsocketService } from '../websocket/websocket.service';
 
 describe('MaintenanceRequestsService', () => {
   let service: MaintenanceRequestsService;
@@ -65,6 +66,14 @@ describe('MaintenanceRequestsService', () => {
     transaction: jest.fn(async (cb: any) => cb(mockManager)),
   };
 
+  // ✅ Mock WebsocketService — required constructor dependency
+  const mockWebsocketService = {
+    emitToOwner: jest.fn(),
+    emitToAdmins: jest.fn(),
+    emitToSuperAdmins: jest.fn(),
+    emitToDistrict: jest.fn(),
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
     mockMaintenanceRepo.createQueryBuilder.mockReturnValue(mockQueryBuilder);
@@ -89,6 +98,11 @@ describe('MaintenanceRequestsService', () => {
         {
           provide: DataSource,
           useValue: mockDataSource,
+        },
+        // ✅ NEW: satisfy the required WebsocketService constructor arg
+        {
+          provide: WebsocketService,
+          useValue: mockWebsocketService,
         },
       ],
     }).compile();
