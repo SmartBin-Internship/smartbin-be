@@ -24,6 +24,7 @@ import {
   buildDistrictWhereClause,
   isMatchingDistrict,
 } from '../../common/utils/district-jurisdiction.util';
+import { WebsocketService } from '../websocket/websocket.service';
 
 const ALLOWED_TRANSITIONS: Record<MaintenanceStatus, MaintenanceStatus[]> = {
   [MaintenanceStatus.PENDING]: [MaintenanceStatus.IN_PROGRESS],
@@ -49,6 +50,8 @@ export class MaintenanceRequestsService {
     private readonly alertRepo: Repository<Alert>,
 
     private readonly dataSource: DataSource,
+
+    private readonly websocketService: WebsocketService,
   ) {}
 
   /**
@@ -102,12 +105,12 @@ export class MaintenanceRequestsService {
       );
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const saved = await this.dataSource.transaction(async (manager) => {
       const request = manager.create(MaintenanceRequest, {
         ...dto,
         reportedBy,
       });
-      const saved = await manager.save(request);
+      const created = await manager.save(request);
 
       const alertMessage = dto.description?.trim()
         ? dto.description.trim()
@@ -121,12 +124,35 @@ export class MaintenanceRequestsService {
         isResolved: false,
         isAcknowledged: false,
         triggeredAt: new Date(),
-        maintenanceRequestId: saved.id,
+        maintenanceRequestId: created.id,
       });
       await manager.save(alert);
 
-      return saved;
+      return created;
     });
+
+    // Emit AFTER the transaction commits so listeners see the new rows.
+    // MAINTENANCE_REQUESTED is admin-facing; still nudge owner list/polls if needed.
+    if (bin.ownerId) {
+      this.websocketService.emitToOwner(bin.ownerId, 'alerts-updated', {
+        reason: 'maintenance:created',
+        requestId: saved.id,
+      });
+    }
+    this.websocketService.emitToAdmins('maintenance-updated', {
+      id: saved.id,
+      status: saved.status,
+    });
+    const district = bin.district || null;
+    if (district) {
+      this.websocketService.emitToDistrict(district, 'maintenance-updated', {
+        requestId: saved.id,
+        binId: saved.binId,
+        status: saved.status,
+      });
+    }
+
+    return saved;
   }
 
   async findAll(
@@ -245,7 +271,7 @@ export class MaintenanceRequestsService {
     dto: UpdateMaintenanceRequestDto,
     currentUser?: { userId: string; role: UserRole; district?: string | null },
   ): Promise<MaintenanceRequest> {
-    return this.dataSource.transaction(async (manager) => {
+    const result = await this.dataSource.transaction(async (manager) => {
       const request = await manager
         .createQueryBuilder(MaintenanceRequest, 'request')
         .setLock('pessimistic_write')
@@ -275,6 +301,7 @@ export class MaintenanceRequestsService {
 
       const previousStatus = request.status;
 
+      // enforce pending → in_progress → completed only
       if (dto.status && dto.status !== request.status) {
         const allowedNext = ALLOWED_TRANSITIONS[request.status];
         if (!allowedNext.includes(dto.status)) {
@@ -285,7 +312,14 @@ export class MaintenanceRequestsService {
       }
 
       Object.assign(request, dto);
-      const saved = await manager.save(request);
+      const updated = await manager.save(request);
+
+      let ownerNotify: {
+        ownerId: string;
+        alert: Alert;
+        bin: { id: string; name: string };
+      } | null = null;
+      let district: string | null = null;
 
       // Admin/Technician updates status → alert for Owner
       if (
@@ -303,6 +337,7 @@ export class MaintenanceRequestsService {
             'Cannot update maintenance status: the related bin has been deleted.',
           );
         }
+        district = bin.district || null;
 
         const binName = bin.name || request.binId;
         const statusLabel =
@@ -320,10 +355,67 @@ export class MaintenanceRequestsService {
           triggeredAt: new Date(),
           maintenanceRequestId: request.id,
         });
-        await manager.save(alert);
+        const savedAlert = await manager.save(alert);
+
+        if (bin.ownerId) {
+          ownerNotify = {
+            ownerId: bin.ownerId,
+            alert: savedAlert,
+            bin: { id: bin.id, name: bin.name },
+          };
+        }
       }
 
-      return saved;
+      return { updated, ownerNotify, district };
     });
+
+    // Emit AFTER commit so listeners see the updated rows.
+    if (result.ownerNotify) {
+      const { ownerId, alert, bin } = result.ownerNotify;
+
+      // 1) Full alert payload → owner bell can show message immediately
+      this.websocketService.emitToOwner(ownerId, 'alert:created', {
+        id: alert.id,
+        binId: alert.binId,
+        type: alert.type,
+        severity: alert.severity,
+        message: alert.message,
+        isResolved: false,
+        isAcknowledged: false,
+        triggeredAt: alert.triggeredAt,
+        maintenanceRequestId: alert.maintenanceRequestId,
+        bin,
+      });
+
+      // 2) Simple refresh signal (navbar / alerts list refetch)
+      this.websocketService.emitToOwner(ownerId, 'alerts-updated', {
+        reason: 'maintenance:status-changed',
+        requestId: result.updated.id,
+      });
+
+      // 3) Status signal (maintenance table live update)
+      this.websocketService.emitToOwner(ownerId, 'maintenance-updated', {
+        id: result.updated.id,
+        status: result.updated.status,
+      });
+    }
+
+    this.websocketService.emitToAdmins('maintenance-updated', {
+      id: result.updated.id,
+      status: result.updated.status,
+    });
+    if (result.district) {
+      this.websocketService.emitToDistrict(
+        result.district,
+        'maintenance-updated',
+        {
+          requestId: result.updated.id,
+          binId: result.updated.binId,
+          status: result.updated.status,
+        },
+      );
+    }
+
+    return result.updated;
   }
 }
