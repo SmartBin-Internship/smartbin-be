@@ -83,6 +83,56 @@ export class ChirpstackMqttService
   }
 
   /**
+   * Configures a stable and unique client ID.
+   * Persistent sessions (clean: false) require the client ID to remain stable across
+   * reconnects and process restarts so the broker can correlate the subscription and
+   * replay unacknowledged QoS 1 uplinks.
+   */
+  getClientId(): string {
+    return (
+      this.configService.get<string>('CHIRPSTACK_MQTT_CLIENT_ID')?.trim() ||
+      'smartbin-backend-subscriber'
+    );
+  }
+
+  /**
+   * Whether to use clean session. Defaults to false (persistent session) to ensure
+   * broker queues QoS 1 events while subscriber reconnects.
+   */
+  isCleanSession(): boolean {
+    const val = this.configService.get<string>('CHIRPSTACK_MQTT_CLEAN_SESSION');
+    return val?.trim().toLowerCase() === 'true'; // Default is false (persistent session)
+  }
+
+  /**
+   * MQTT session expiry interval in seconds (MQTT 5.0).
+   * Dictates how long the broker queues QoS 1 events during subscriber disconnection.
+   * Defaults to 86400 (24 hours).
+   */
+  getSessionExpiryInterval(): number {
+    const val = parseInt(
+      this.configService
+        .get<string>('CHIRPSTACK_MQTT_SESSION_EXPIRY_INTERVAL_SECONDS')
+        ?.trim() || '86400',
+      10,
+    );
+    return isNaN(val) || val < 0 ? 86400 : val;
+  }
+
+  /**
+   * Reconnect interval in milliseconds (default: 5000ms).
+   */
+  getReconnectPeriod(): number {
+    const val = parseInt(
+      this.configService
+        .get<string>('CHIRPSTACK_MQTT_RECONNECT_PERIOD_MS')
+        ?.trim() || '5000',
+      10,
+    );
+    return isNaN(val) || val < 0 ? 5000 : val;
+  }
+
+  /**
    * Connect to the MQTT broker and subscribe to the configured topic.
    */
   connectMqtt(brokerUrl: string) {
@@ -91,24 +141,58 @@ export class ChirpstackMqttService
       return;
     }
 
+    const isTls =
+      brokerUrl.startsWith('mqtts://') ||
+      brokerUrl.startsWith('ssl://') ||
+      brokerUrl.startsWith('wss://');
+
+    if (!isTls) {
+      this.logger.warn(
+        `INSECURE MQTT CONNECTION: Broker URL "${brokerUrl}" uses plaintext TCP instead of TLS (mqtts://). Telemetry and credentials are exposed to eavesdropping and manipulation.`,
+      );
+    }
+
     const username = this.configService
       .get<string>('CHIRPSTACK_MQTT_USERNAME')
       ?.trim();
     const password = this.configService
       .get<string>('CHIRPSTACK_MQTT_PASSWORD')
       ?.trim();
+
+    if (!username || !password) {
+      this.logger.warn(
+        'ChirpStack MQTT credentials are not set. Ensure deployment-provided secrets are supplied.',
+      );
+    }
+
     const topic = this.getTopic();
     const qos = this.getQos();
+    const clientId = this.getClientId();
+    const cleanSession = this.isCleanSession();
+    const sessionExpiryInterval = this.getSessionExpiryInterval();
+    const reconnectPeriod = this.getReconnectPeriod();
+    const rejectUnauthorized =
+      this.configService
+        .get<string>('CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED')
+        ?.trim()
+        .toLowerCase() !== 'false';
 
-    this.logger.log(`Connecting to ChirpStack MQTT broker: ${brokerUrl}...`);
+    this.logger.log(
+      `Connecting to ChirpStack MQTT broker: ${brokerUrl} (clientId: "${clientId}", clean: ${cleanSession}, TLS: ${isTls})...`,
+    );
     this.isConnecting = true;
 
     try {
       const options: mqtt.IClientOptions = {
-        reconnectPeriod: 5000,
+        clientId,
+        clean: cleanSession,
+        reconnectPeriod,
         connectTimeout: 10000,
         keepalive: 30,
-        clean: true,
+        rejectUnauthorized,
+        properties: {
+          sessionExpiryInterval,
+        },
       };
 
       if (username) {
@@ -120,10 +204,11 @@ export class ChirpstackMqttService
 
       this.client = mqtt.connect(brokerUrl, options);
 
-      this.client.on('connect', () => {
+      this.client.on('connect', (connack?: { sessionPresent?: boolean }) => {
         this.isConnecting = false;
+        const sessionPresent = connack?.sessionPresent ?? false;
         this.logger.log(
-          `Connected to ChirpStack MQTT broker. Subscribing to topic: "${topic}" (QoS: ${qos})`,
+          `Connected to ChirpStack MQTT broker (clientId: "${clientId}", clean: ${cleanSession}, sessionPresent: ${sessionPresent}). Subscribing to topic: "${topic}" (QoS: ${qos})`,
         );
 
         this.client?.subscribe(topic, { qos }, (err, granted) => {
@@ -246,11 +331,14 @@ export class ChirpstackMqttService
 
   /**
    * Disconnect cleanly from the MQTT broker.
+   * If connected and force is false, graceful disconnect informs the broker to maintain persistent session state.
+   * If already offline or force is true, immediately cancels reconnect timers.
    */
-  disconnect() {
+  disconnect(force = false) {
     if (this.client) {
       this.logger.log('Disconnecting from ChirpStack MQTT broker...');
-      this.client.end(true);
+      const shouldForce = force || !this.client.connected;
+      this.client.end(shouldForce);
       this.client = null;
       this.isConnecting = false;
     }
@@ -263,6 +351,9 @@ export class ChirpstackMqttService
     enabled: boolean;
     brokerUrl?: string;
     topic: string;
+    clientId: string;
+    clean: boolean;
+    sessionExpiryInterval: number;
     isConnected: boolean;
     isConnecting: boolean;
   } {
@@ -270,6 +361,9 @@ export class ChirpstackMqttService
       enabled: this.isMqttEnabled(),
       brokerUrl: this.getBrokerUrl(),
       topic: this.getTopic(),
+      clientId: this.getClientId(),
+      clean: this.isCleanSession(),
+      sessionExpiryInterval: this.getSessionExpiryInterval(),
       isConnected: this.client?.connected || false,
       isConnecting: this.isConnecting,
     };

@@ -10,9 +10,28 @@ const mqtt = require('mqtt');
 require('dotenv').config();
 
 const brokerUrl =
-  process.env.CHIRPSTACK_MQTT_BROKER_URL || 'mqtt://lora-dev.saatwash.com:1883';
-const username = process.env.CHIRPSTACK_MQTT_USERNAME || 'chirpstack';
-const password = process.env.CHIRPSTACK_MQTT_PASSWORD || 'chirpstack';
+  process.env.CHIRPSTACK_MQTT_BROKER_URL || 'mqtts://lora-dev.saatwash.com:8883';
+const username = process.env.CHIRPSTACK_MQTT_USERNAME;
+const password = process.env.CHIRPSTACK_MQTT_PASSWORD;
+
+if (!username || !password) {
+  console.error(
+    'Error: Missing MQTT credentials (CHIRPSTACK_MQTT_USERNAME and CHIRPSTACK_MQTT_PASSWORD).',
+  );
+  console.error(
+    'Do not use committed plaintext credentials. Provide deployment secrets via environment variables or your local .env file.',
+  );
+  process.exit(1);
+}
+
+if (!brokerUrl.startsWith('mqtts://') && !brokerUrl.startsWith('ssl://') && !brokerUrl.startsWith('wss://')) {
+  console.warn(
+    'WARNING: Insecure broker URL detected. Telemetry and credentials will be sent over unencrypted TCP. Use mqtts:// in production.',
+  );
+}
+
+const rejectUnauthorized =
+  process.env.CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED !== 'false';
 
 // Default to a real registered bin in the database ('0080e115061bf98c' or 'EUI-PP-001005')
 const devEui = process.argv[2] || '0080e115061bf98c';
@@ -54,6 +73,7 @@ console.log(`Connecting to MQTT broker: ${brokerUrl}...`);
 const client = mqtt.connect(brokerUrl, {
   username,
   password,
+  rejectUnauthorized,
   connectTimeout: 5000,
 });
 

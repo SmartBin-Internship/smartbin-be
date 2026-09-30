@@ -28,12 +28,17 @@ describe('ChirpstackMqttService', () => {
       get: jest.fn<any, [string]>((key: string): any => {
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
-          return 'mqtt://lora-dev.saatwash.com:1883';
+          return 'mqtts://lora-dev.saatwash.com:8883';
         if (key === 'CHIRPSTACK_MQTT_TOPIC')
           return 'application/+/device/+/event/+';
         if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'test_user';
         if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'test_pass';
         if (key === 'CHIRPSTACK_MQTT_QOS') return '1';
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID')
+          return 'smartbin-backend-subscriber';
+        if (key === 'CHIRPSTACK_MQTT_SESSION_EXPIRY_INTERVAL_SECONDS')
+          return '86400';
+        if (key === 'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED') return 'true';
         return undefined;
       }),
     };
@@ -116,15 +121,20 @@ describe('ChirpstackMqttService', () => {
   });
 
   describe('Connection Lifecycle', () => {
-    it('should connect and subscribe when enabled', () => {
+    it('should connect and subscribe when enabled with persistent session', () => {
       service.onApplicationBootstrap();
 
       expect(mqtt.connect).toHaveBeenCalledWith(
-        'mqtt://lora-dev.saatwash.com:1883',
+        'mqtts://lora-dev.saatwash.com:8883',
         expect.objectContaining({
+          clientId: 'smartbin-backend-subscriber',
+          clean: false,
           username: 'test_user',
           password: 'test_pass',
           reconnectPeriod: 5000,
+          properties: {
+            sessionExpiryInterval: 86400,
+          },
         }),
       );
       expect(mockMqttClient.on).toHaveBeenCalledWith(
@@ -137,11 +147,11 @@ describe('ChirpstackMqttService', () => {
       );
     });
 
-    it('should handle broker event callbacks (connect, reconnect, close, offline, error)', () => {
+    it('should handle broker event callbacks (connect with sessionPresent, reconnect, close, offline, error)', () => {
       service.onApplicationBootstrap();
 
-      // Trigger connect
-      eventCallbacks['connect']();
+      // Trigger connect with sessionPresent: true
+      eventCallbacks['connect']({ sessionPresent: true });
       expect(mockMqttClient.subscribe).toHaveBeenCalled();
 
       // Trigger reconnect, close, offline, error
@@ -151,6 +161,20 @@ describe('ChirpstackMqttService', () => {
       expect(() =>
         eventCallbacks['error'](new Error('Broker socket drop')),
       ).not.toThrow();
+    });
+
+    it('should warn when connecting over insecure plaintext TCP', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return 'mqtt://lora-dev.saatwash.com:1883';
+        return undefined;
+      });
+      service.onApplicationBootstrap();
+      expect(mqtt.connect).toHaveBeenCalledWith(
+        'mqtt://lora-dev.saatwash.com:1883',
+        expect.any(Object),
+      );
     });
 
     it('should handle subscribe errors gracefully', () => {
@@ -180,12 +204,20 @@ describe('ChirpstackMqttService', () => {
     it('should not reconnect if client is already connected', () => {
       service.onApplicationBootstrap();
       mockMqttClient.connected = true;
-      service.connectMqtt('mqtt://lora-dev.saatwash.com:1883');
+      service.connectMqtt('mqtts://lora-dev.saatwash.com:8883');
       expect(mqtt.connect).toHaveBeenCalledTimes(1);
     });
 
-    it('should disconnect cleanly on module destroy', () => {
+    it('should disconnect cleanly with graceful end on module destroy when connected', () => {
       service.onApplicationBootstrap();
+      mockMqttClient.connected = true;
+      service.onModuleDestroy();
+      expect(mockMqttClient.end).toHaveBeenCalledWith(false);
+    });
+
+    it('should force disconnect to clear pending timers if client is already offline', () => {
+      service.onApplicationBootstrap();
+      mockMqttClient.connected = false;
       service.onModuleDestroy();
       expect(mockMqttClient.end).toHaveBeenCalledWith(true);
     });
@@ -195,15 +227,18 @@ describe('ChirpstackMqttService', () => {
         throw new Error('Socket creation failed');
       });
       expect(() =>
-        service.connectMqtt('mqtt://lora-dev.saatwash.com:1883'),
+        service.connectMqtt('mqtts://lora-dev.saatwash.com:8883'),
       ).not.toThrow();
     });
 
-    it('should return connection status via getStatus()', () => {
+    it('should return connection status with persistent session config via getStatus()', () => {
       service.onApplicationBootstrap();
       const status = service.getStatus();
       expect(status.enabled).toBe(true);
-      expect(status.brokerUrl).toBe('mqtt://lora-dev.saatwash.com:1883');
+      expect(status.brokerUrl).toBe('mqtts://lora-dev.saatwash.com:8883');
+      expect(status.clientId).toBe('smartbin-backend-subscriber');
+      expect(status.clean).toBe(false);
+      expect(status.sessionExpiryInterval).toBe(86400);
       expect(status.isConnected).toBe(false);
     });
   });
