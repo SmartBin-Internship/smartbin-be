@@ -33,6 +33,7 @@ import { SystemSettingsModule } from './modules/system-settings/system-settings.
 import { SystemSetting } from './modules/system-settings/entities/system-setting.entity';
 import { LoginAttempt } from './modules/system-settings/entities/login-attempt.entity';
 import { WebsocketModule } from './modules/websocket/websocket.module';
+import { IotModule } from './modules/iot/iot.module';
 import { UserLoginEvent } from './modules/users/entities/user-login-event.entity';
 
 @Module({
@@ -54,6 +55,7 @@ import { UserLoginEvent } from './modules/users/entities/user-login-event.entity
     SensorReadingsModule,
     SystemSettingsModule,
     WebsocketModule,
+    IotModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({

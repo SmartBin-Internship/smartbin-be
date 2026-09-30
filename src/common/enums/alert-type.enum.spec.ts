@@ -11,7 +11,9 @@ describe('getDefaultSeverityForType', () => {
     [AlertType.SENSOR_FAULT, AlertSeverity.CRITICAL],
     [AlertType.DAMAGE_REPORTED, AlertSeverity.CRITICAL],
     [AlertType.BIN_WARNING, AlertSeverity.MEDIUM],
-    [AlertType.BATTERY_LOW, AlertSeverity.MEDIUM],
+    [AlertType.BIN_COLLECTED, AlertSeverity.LOW],
+    [AlertType.GATEWAY_OFFLINE, AlertSeverity.HIGH],
+    [AlertType.GATEWAY_ONLINE, AlertSeverity.LOW],
     [AlertType.MAINTENANCE_REQUESTED, AlertSeverity.HIGH],
     [AlertType.MAINTENANCE_UPDATED, AlertSeverity.MEDIUM],
   ])('maps %s to %s', (type, expected) => {

@@ -37,6 +37,13 @@ import {
   resolveQueryFaqType,
 } from './dto/query-public-faqs.dto';
 import { MinioService } from '../media/minio.service';
+import { CmsTranslatorService } from './cms-translator.service';
+import {
+  CONTENT_TRANSLATION_SCHEMA,
+  FAQ_TRANSLATION_SCHEMA,
+  PRODUCT_TRANSLATION_SCHEMA,
+  type TranslationSchema,
+} from './dto/is-cms-translations.validator';
 import {
   CmsLocale,
   Localized,
@@ -84,7 +91,67 @@ export class CmsService {
     private readonly faqRepo: Repository<CmsFaq>,
     private readonly minioService: MinioService,
     private readonly dataSource: DataSource,
+    private readonly translator: CmsTranslatorService,
   ) {}
+
+  // ---------------------------------------------------------------------------
+  // Machine translation of admin writes
+  // ---------------------------------------------------------------------------
+
+  /**
+   * `dto` with its Khmer/Chinese `translations` machine-generated from its
+   * English (see `CmsTranslatorService`), so a record the admin writes in
+   * English still reaches `?lang=km|zh` visitors. Called before any lock or
+   * transaction is taken: a translation request can take seconds, and nothing
+   * should be held while it waits.
+   *
+   * `dto` is returned untouched when the admin sent `translations` themselves,
+   * when `CMS_AUTO_TRANSLATE=false`, or when an update changes no translatable
+   * field (a publish toggle keeps the overlays it has). An update loads the
+   * stored row so fields whose English did not change keep their existing
+   * overlays; a missing row or stale `version` skips translating, since that
+   * write is about to 404/409 anyway.
+   */
+  private async withTranslations<
+    Dto extends { translations?: object; version?: number },
+    Entity extends { version: number },
+  >(
+    dto: Dto,
+    schema: TranslationSchema,
+    translate: (
+      english: Dto & Partial<Entity>,
+      previous?: Entity,
+    ) => Promise<object>,
+    loadPrevious?: () => Promise<Entity | null>,
+  ): Promise<Dto> {
+    if (dto.translations !== undefined || !this.translator.enabled) return dto;
+    const fields = Object.fromEntries(
+      Object.entries(dto).filter(([, value]) => value !== undefined),
+    ) as Dto;
+    if (!Object.keys(schema).some((key) => key in fields)) return dto;
+
+    let previous: Entity | undefined;
+    if (loadPrevious) {
+      const found = await loadPrevious();
+      if (!found || found.version !== dto.version) return dto;
+      previous = found;
+    }
+
+    const english = { ...previous, ...fields } as Dto & Partial<Entity>;
+    return { ...dto, translations: await translate(english, previous) };
+  }
+
+  private withContentTranslations<
+    Dto extends CreateCmsContentDto | UpdateCmsContentDto,
+  >(dto: Dto, id?: string): Promise<Dto> {
+    return this.withTranslations(
+      dto,
+      CONTENT_TRANSLATION_SCHEMA,
+      (english, previous?: CmsContent) =>
+        this.translator.translateContent(english, previous),
+      id ? () => this.contentRepo.findOne({ where: { id } }) : undefined,
+    );
+  }
 
   // ---------------------------------------------------------------------------
   // Reference locking (media delete vs. content/product write)
@@ -653,7 +720,8 @@ export class CmsService {
     return content;
   }
 
-  createContent(dto: CreateCmsContentDto): Promise<CmsContent> {
+  async createContent(input: CreateCmsContentDto): Promise<CmsContent> {
+    const dto = await this.withContentTranslations(input);
     return this.withReferenceLock(this.referenceLockKeys(dto), async () => {
       await this.assertReferencesExist(dto);
       return this.rejectDuplicateSection(dto.page, dto.section, () =>
@@ -664,8 +732,9 @@ export class CmsService {
 
   async updateContent(
     id: string,
-    dto: UpdateCmsContentDto,
+    input: UpdateCmsContentDto,
   ): Promise<CmsContent> {
+    const dto = await this.withContentTranslations(input, id);
     return this.withReferenceLock(this.referenceLockKeys(dto), async () => {
       await this.assertReferencesExist(dto);
       // A PATCH can move a record onto a `(page, section)` pair another
@@ -707,8 +776,19 @@ export class CmsService {
   async batchUpdateContent(
     dto: BatchUpdateCmsContentDto,
   ): Promise<CmsContent[]> {
-    const creates = dto.creates ?? [];
-    const items = dto.items ?? [];
+    // Translated up front, outside the transaction — see `withTranslations`.
+    const [creates, items] = await Promise.all([
+      Promise.all(
+        (dto.creates ?? []).map((create) =>
+          this.withContentTranslations(create),
+        ),
+      ),
+      Promise.all(
+        (dto.items ?? []).map((item) =>
+          this.withContentTranslations(item, item.id),
+        ),
+      ),
+    ]);
     const lockKeys = [
       ...new Set(
         [...creates, ...items].flatMap((record) =>
@@ -785,7 +865,12 @@ export class CmsService {
     return product;
   }
 
-  createProduct(dto: CreateCmsProductDto): Promise<CmsProduct> {
+  async createProduct(input: CreateCmsProductDto): Promise<CmsProduct> {
+    const dto = await this.withTranslations(
+      input,
+      PRODUCT_TRANSLATION_SCHEMA,
+      (english) => this.translator.translateProduct(english),
+    );
     return this.withReferenceLock(
       this.productReferenceLockKeys(dto.images),
       async () => {
@@ -799,8 +884,15 @@ export class CmsService {
 
   async updateProduct(
     id: string,
-    dto: UpdateCmsProductDto,
+    input: UpdateCmsProductDto,
   ): Promise<CmsProduct> {
+    const dto = await this.withTranslations(
+      input,
+      PRODUCT_TRANSLATION_SCHEMA,
+      (english, previous?: CmsProduct) =>
+        this.translator.translateProduct(english, previous),
+      () => this.productRepo.findOne({ where: { id } }),
+    );
     return this.withReferenceLock(
       this.productReferenceLockKeys(dto.images),
       async () => {
@@ -855,7 +947,12 @@ export class CmsService {
     return faq;
   }
 
-  createFaq(dto: CreateCmsFaqDto): Promise<CmsFaq> {
+  async createFaq(input: CreateCmsFaqDto): Promise<CmsFaq> {
+    const dto = await this.withTranslations(
+      input,
+      FAQ_TRANSLATION_SCHEMA,
+      (english) => this.translator.translateFaq(english),
+    );
     return this.faqRepo.save(this.faqRepo.create(dto));
   }
 
@@ -867,7 +964,14 @@ export class CmsService {
    * three from values read before the earlier one landed, silently reverting
    * it. `applyVersionedUpdate` rejects that write with a 409 instead.
    */
-  async updateFaq(id: string, dto: UpdateCmsFaqDto): Promise<CmsFaq> {
+  async updateFaq(id: string, input: UpdateCmsFaqDto): Promise<CmsFaq> {
+    const dto = await this.withTranslations(
+      input,
+      FAQ_TRANSLATION_SCHEMA,
+      (english, previous?: CmsFaq) =>
+        this.translator.translateFaq(english, previous),
+      () => this.faqRepo.findOne({ where: { id } }),
+    );
     return this.applyVersionedUpdate(
       this.faqRepo,
       id,

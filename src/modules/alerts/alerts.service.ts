@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
@@ -14,6 +15,7 @@ import {
 } from 'typeorm';
 import { Alert } from './entities/alert.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
+import { Gateway } from '../gateways/entities/gateway.entity';
 import { UserRole } from '../users/entities/user.entity';
 import {
   MaintenanceRequest,
@@ -41,6 +43,9 @@ import {
   assertDistrictJurisdiction,
   buildDistrictWhereClause,
 } from '../../common/utils/district-jurisdiction.util';
+import { WebsocketService } from '../websocket/websocket.service';
+import { SystemSettingsService } from '../system-settings/system-settings.service';
+import { SettingCategory } from '../system-settings/enums/setting-category.enum';
 
 export interface RequestUser {
   userId: string;
@@ -91,13 +96,24 @@ export class AlertsService {
     private readonly maintenanceRepo: Repository<MaintenanceRequest>,
 
     private readonly dataSource: DataSource,
+
+    @Optional()
+    @InjectRepository(Gateway)
+    private readonly gatewayRepository?: Repository<Gateway>,
+
+    @Optional()
+    private readonly websocketService?: WebsocketService,
+
+    @Optional()
+    private readonly systemSettingsService?: SystemSettingsService,
   ) {}
 
   /**
-   * Used by other modules (bins simulator, maintenance create, etc.)
+   * Used by other modules (bins simulator, maintenance create, gateways, etc.)
    */
   async createAlert(params: {
-    binId: string;
+    binId?: string | null;
+    gatewayId?: string | null;
     type: AlertType;
     message: string;
     severity?: AlertSeverity;
@@ -106,7 +122,8 @@ export class AlertsService {
     const severity = params.severity ?? getDefaultSeverityForType(params.type);
 
     const alert = this.alertRepository.create({
-      binId: params.binId,
+      binId: params.binId ?? null,
+      gatewayId: params.gatewayId ?? null,
       type: params.type,
       severity,
       message: params.message,
@@ -117,6 +134,301 @@ export class AlertsService {
     });
 
     return this.alertRepository.save(alert);
+  }
+
+  /**
+   * Handle gateway online/offline status change:
+   * - Evaluates system notification settings / triggers
+   * - When offline: generates GATEWAY_OFFLINE alert (if not already active) and notifies admins
+   * - When online: auto-resolves open GATEWAY_OFFLINE alerts and generates GATEWAY_ONLINE alert
+   */
+  async handleGatewayStatusChange(
+    gateway: Gateway,
+    isOnline: boolean,
+  ): Promise<Alert | null> {
+    let offlineAlertEnabled = true;
+    let onlineAlertEnabled = true;
+    let notifySuperAdmin = true;
+    let notifySubAdmin = true;
+
+    if (this.systemSettingsService) {
+      try {
+        const settings = await this.systemSettingsService.getCategory(
+          SettingCategory.NOTIFICATIONS,
+        );
+        const values = settings?.values as Record<string, unknown> | undefined;
+        if (values) {
+          if (typeof values.gatewayOfflineAlert === 'boolean') {
+            offlineAlertEnabled = values.gatewayOfflineAlert;
+          }
+          if (typeof values.gatewayOnlineAlert === 'boolean') {
+            onlineAlertEnabled = values.gatewayOnlineAlert;
+          }
+          if (typeof values.notifySuperAdminGatewayAlerts === 'boolean') {
+            notifySuperAdmin = values.notifySuperAdminGatewayAlerts;
+          }
+          if (typeof values.notifySubAdminGatewayAlerts === 'boolean') {
+            notifySubAdmin = values.notifySubAdminGatewayAlerts;
+          }
+        }
+      } catch {
+        // Fallback to default enabled behavior
+      }
+    }
+
+    const now = new Date();
+
+    if (!isOnline) {
+      // Gateway went offline
+      if (!offlineAlertEnabled) {
+        return null;
+      }
+
+      // Avoid duplicate unresolved gateway_offline alert
+      const existingAlert = await this.alertRepository.findOne({
+        where: {
+          gatewayId: gateway.id,
+          type: AlertType.GATEWAY_OFFLINE,
+          isResolved: false,
+        },
+      });
+
+      if (existingAlert) {
+        return existingAlert;
+      }
+
+      const locationInfo = gateway.district ? ` in ${gateway.district}` : '';
+      const lastSeenInfo = gateway.lastSeenAt
+        ? ` Last seen at ${new Date(gateway.lastSeenAt).toISOString()}.`
+        : '';
+      const message = `Gateway "${gateway.name}" (${gateway.eui}) is offline${locationInfo}.${lastSeenInfo}`;
+
+      const alert = this.alertRepository.create({
+        gatewayId: gateway.id,
+        binId: null,
+        type: AlertType.GATEWAY_OFFLINE,
+        severity: getDefaultSeverityForType(AlertType.GATEWAY_OFFLINE),
+        message,
+        isResolved: false,
+        isAcknowledged: false,
+        triggeredAt: now,
+      });
+
+      let savedAlert: Alert;
+      try {
+        savedAlert = await this.alertRepository.save(alert);
+      } catch (error: unknown) {
+        const dbErr = error as { code?: string };
+        if (dbErr?.code === '23505') {
+          const concurrentAlert = await this.alertRepository.findOne({
+            where: {
+              gatewayId: gateway.id,
+              type: AlertType.GATEWAY_OFFLINE,
+              isResolved: false,
+            },
+          });
+          if (concurrentAlert) {
+            return concurrentAlert;
+          }
+        }
+        throw error;
+      }
+      savedAlert.gateway = gateway;
+
+      // Broadcast live WebSocket notifications
+      if (this.websocketService) {
+        const payload = {
+          id: savedAlert.id,
+          gatewayId: gateway.id,
+          binId: null,
+          type: savedAlert.type,
+          severity: savedAlert.severity,
+          message: savedAlert.message,
+          isResolved: false,
+          isAcknowledged: false,
+          triggeredAt: savedAlert.triggeredAt.toISOString(),
+          district: gateway.district ?? null,
+          gateway: {
+            id: gateway.id,
+            name: gateway.name,
+            eui: gateway.eui,
+            district: gateway.district ?? null,
+            locationName: gateway.locationName ?? null,
+          },
+        };
+
+        if (notifySuperAdmin) {
+          this.websocketService.emitToSuperAdmins('alert:created', payload);
+        }
+        if (notifySubAdmin && gateway.district) {
+          this.websocketService.emitToDistrict(
+            gateway.district,
+            'alert:created',
+            payload,
+          );
+        }
+      }
+
+      return savedAlert;
+    } else {
+      // Gateway is back online
+      // 1. Auto-resolve any existing unresolved offline alerts
+      const openOfflineAlerts = await this.alertRepository.find({
+        where: {
+          gatewayId: gateway.id,
+          type: AlertType.GATEWAY_OFFLINE,
+          isResolved: false,
+        },
+      });
+
+      for (const openAlert of openOfflineAlerts) {
+        openAlert.isResolved = true;
+        openAlert.resolvedAt = now;
+        openAlert.resolutionNotes =
+          'Auto-resolved: Gateway reconnected and is back online.';
+        await this.alertRepository.save(openAlert);
+
+        if (this.websocketService) {
+          const updatePayload = {
+            id: openAlert.id,
+            gatewayId: gateway.id,
+            binId: null,
+            type: openAlert.type,
+            severity: openAlert.severity,
+            message: openAlert.message,
+            isResolved: true,
+            isAcknowledged: openAlert.isAcknowledged,
+            resolvedAt: now.toISOString(),
+            resolutionNotes: openAlert.resolutionNotes,
+            district: gateway.district ?? null,
+          };
+
+          if (notifySuperAdmin) {
+            this.websocketService.emitToSuperAdmins(
+              'alert:updated',
+              updatePayload,
+            );
+          }
+          if (notifySubAdmin && gateway.district) {
+            this.websocketService.emitToDistrict(
+              gateway.district,
+              'alert:updated',
+              updatePayload,
+            );
+          }
+        }
+      }
+
+      // 2. Auto-resolve any prior unresolved GATEWAY_ONLINE alerts to prevent unbounded accumulation
+      const priorOnlineAlerts = await this.alertRepository.find({
+        where: {
+          gatewayId: gateway.id,
+          type: AlertType.GATEWAY_ONLINE,
+          isResolved: false,
+        },
+      });
+
+      for (const priorAlert of priorOnlineAlerts) {
+        priorAlert.isResolved = true;
+        priorAlert.resolvedAt = now;
+        priorAlert.resolutionNotes =
+          'Auto-resolved: superseded by a newer gateway recovery event.';
+        await this.alertRepository.save(priorAlert);
+
+        if (this.websocketService) {
+          const updatePayload = {
+            id: priorAlert.id,
+            gatewayId: gateway.id,
+            binId: null,
+            type: priorAlert.type,
+            severity: priorAlert.severity,
+            message: priorAlert.message,
+            isResolved: true,
+            isAcknowledged: priorAlert.isAcknowledged,
+            resolvedAt: now.toISOString(),
+            resolutionNotes: priorAlert.resolutionNotes,
+            district: gateway.district ?? null,
+          };
+
+          if (notifySuperAdmin) {
+            this.websocketService.emitToSuperAdmins(
+              'alert:updated',
+              updatePayload,
+            );
+          }
+          if (notifySubAdmin && gateway.district) {
+            this.websocketService.emitToDistrict(
+              gateway.district,
+              'alert:updated',
+              updatePayload,
+            );
+          }
+        }
+      }
+
+      // 3. Generate formal GATEWAY_ONLINE alert if enabled (notification-only, immediately resolved)
+      if (!onlineAlertEnabled) {
+        return null;
+      }
+
+      const locationInfo = gateway.district ? ` in ${gateway.district}` : '';
+      const message = `Gateway "${gateway.name}" (${gateway.eui}) is back online${locationInfo}.`;
+
+      const onlineAlert = this.alertRepository.create({
+        gatewayId: gateway.id,
+        binId: null,
+        type: AlertType.GATEWAY_ONLINE,
+        severity: getDefaultSeverityForType(AlertType.GATEWAY_ONLINE),
+        message,
+        isResolved: true,
+        isAcknowledged: false,
+        triggeredAt: now,
+        resolvedAt: now,
+        resolutionNotes:
+          'Notification-only: gateway recovery event auto-resolved on creation.',
+      });
+
+      const savedOnlineAlert = await this.alertRepository.save(onlineAlert);
+      savedOnlineAlert.gateway = gateway;
+
+      if (this.websocketService) {
+        const payload = {
+          id: savedOnlineAlert.id,
+          gatewayId: gateway.id,
+          binId: null,
+          type: savedOnlineAlert.type,
+          severity: savedOnlineAlert.severity,
+          message: savedOnlineAlert.message,
+          isResolved: true,
+          isAcknowledged: false,
+          triggeredAt: savedOnlineAlert.triggeredAt.toISOString(),
+          resolvedAt: savedOnlineAlert.resolvedAt
+            ? savedOnlineAlert.resolvedAt.toISOString()
+            : now.toISOString(),
+          district: gateway.district ?? null,
+          gateway: {
+            id: gateway.id,
+            name: gateway.name,
+            eui: gateway.eui,
+            district: gateway.district ?? null,
+            locationName: gateway.locationName ?? null,
+          },
+        };
+
+        if (notifySuperAdmin) {
+          this.websocketService.emitToSuperAdmins('alert:created', payload);
+        }
+        if (notifySubAdmin && gateway.district) {
+          this.websocketService.emitToDistrict(
+            gateway.district,
+            'alert:created',
+            payload,
+          );
+        }
+      }
+
+      return savedOnlineAlert;
+    }
   }
 
   /**
@@ -204,8 +516,10 @@ export class AlertsService {
 
     const bin =
       alert.bin ??
-      (await manager.findOne(SmartBin, { where: { id: alert.binId } }));
-    const binName = bin?.name || alert.binId;
+      (alert.binId
+        ? await manager.findOne(SmartBin, { where: { id: alert.binId } })
+        : null);
+    const binName = bin?.name || alert.binId || 'Smart Bin';
     const statusLabel =
       nextStatus === MaintenanceStatus.IN_PROGRESS
         ? 'In Progress'
@@ -231,6 +545,8 @@ export class AlertsService {
       severity?: string | AlertSeverity;
       category?: AlertCategoryFilter;
       binId?: string;
+      gatewayId?: string;
+      excludeGateways?: boolean;
       search?: string;
       startDate?: string;
       endDate?: string;
@@ -241,7 +557,8 @@ export class AlertsService {
       .createQueryBuilder('alert')
       .leftJoinAndSelect('alert.bin', 'bin')
       .leftJoinAndSelect('bin.owner', 'binOwner')
-      .leftJoinAndSelect('bin.status', 'binStatus');
+      .leftJoinAndSelect('bin.status', 'binStatus')
+      .leftJoinAndSelect('alert.gateway', 'gateway');
 
     if (user.role === UserRole.OWNER) {
       query
@@ -257,7 +574,7 @@ export class AlertsService {
 
     if (user.role === UserRole.SUB_ADMIN) {
       const distClause = buildDistrictWhereClause(
-        'bin.district',
+        'COALESCE(bin.district, gateway.district)',
         'subAdminDist',
         user.district,
       );
@@ -322,7 +639,12 @@ export class AlertsService {
           break;
         case AlertCategoryFilter.CONNECTIVITY:
           query.andWhere('alert.type IN (:...connectivityTypes)', {
-            connectivityTypes: [AlertType.BIN_OFFLINE, AlertType.BATTERY_LOW],
+            connectivityTypes: [
+              AlertType.BIN_OFFLINE,
+              AlertType.BATTERY_LOW,
+              AlertType.GATEWAY_OFFLINE,
+              AlertType.GATEWAY_ONLINE,
+            ],
           });
           break;
         case AlertCategoryFilter.HARDWARE:
@@ -346,10 +668,23 @@ export class AlertsService {
       query.andWhere('alert.binId = :binId', { binId: dto.binId });
     }
 
+    if (dto.gatewayId) {
+      query.andWhere('alert.gatewayId = :gatewayId', {
+        gatewayId: dto.gatewayId,
+      });
+    }
+
+    if (
+      dto.excludeGateways === true ||
+      (dto.excludeGateways as unknown) === 'true'
+    ) {
+      query.andWhere('alert.gatewayId IS NULL');
+    }
+
     if (dto.search && dto.search.trim() !== '') {
       const searchTerm = `%${dto.search.trim().toLowerCase()}%`;
       query.andWhere(
-        '(LOWER(bin.name) LIKE :search OR LOWER(bin.locationName) LIKE :search OR LOWER(alert.message) LIKE :search)',
+        '(LOWER(bin.name) LIKE :search OR LOWER(bin.locationName) LIKE :search OR LOWER(gateway.name) LIKE :search OR LOWER(gateway.locationName) LIKE :search OR LOWER(gateway.eui) LIKE :search OR LOWER(alert.message) LIKE :search)',
         { search: searchTerm },
       );
     }
@@ -390,7 +725,7 @@ export class AlertsService {
         query.orderBy('alert.type', sortOrder);
         break;
       case AlertSortBy.BIN_NAME:
-        query.orderBy('bin.name', sortOrder);
+        query.orderBy('COALESCE(bin.name, gateway.name)', sortOrder);
         break;
       case AlertSortBy.TRIGGERED_AT:
       default:
@@ -481,7 +816,9 @@ export class AlertsService {
       (typeCountMap[AlertType.BIN_FULL] || 0);
     const connectivity =
       (typeCountMap[AlertType.BIN_OFFLINE] || 0) +
-      (typeCountMap[AlertType.BATTERY_LOW] || 0);
+      (typeCountMap[AlertType.BATTERY_LOW] || 0) +
+      (typeCountMap[AlertType.GATEWAY_OFFLINE] || 0) +
+      (typeCountMap[AlertType.GATEWAY_ONLINE] || 0);
     const hardware = typeCountMap[AlertType.SENSOR_FAULT] || 0;
     const incident =
       (typeCountMap[AlertType.DAMAGE_REPORTED] || 0) +
@@ -561,96 +898,190 @@ export class AlertsService {
     user: RequestUser,
     dto?: ResolveAlertDto,
   ): Promise<Alert> {
-    return this.dataSource.transaction(async (manager) => {
-      const alert = await manager
-        .createQueryBuilder(Alert, 'alert')
-        .setLock('pessimistic_write')
-        .where('alert.id = :id', { id: alertId })
-        .getOne();
+    const { saved, ownerId, maintenanceStatusChanged } =
+      await this.dataSource.transaction(async (manager) => {
+        const alert = await manager
+          .createQueryBuilder(Alert, 'alert')
+          .setLock('pessimistic_write')
+          .where('alert.id = :id', { id: alertId })
+          .getOne();
 
-      if (!alert) {
-        throw new NotFoundException(`Alert with id "${alertId}" not found`);
-      }
+        if (!alert) {
+          throw new NotFoundException(`Alert with id "${alertId}" not found`);
+        }
 
-      // Distinguish "bin missing entirely" (data integrity problem) from
-      // "bin exists but soft-deleted" (valid state, but alert actions must
-      // not proceed) — reject both instead of silently continuing with
-      // alert.bin left undefined.
-      const bin = await manager.findOne(SmartBin, {
-        where: { id: alert.binId },
-        withDeleted: true,
+        // Distinguish "bin missing entirely" (data integrity problem) from
+        // "bin exists but soft-deleted" (valid state, but alert actions must
+        // not proceed) — reject both instead of silently continuing with
+        // alert.bin left undefined.
+        if (alert.binId) {
+          const bin = await manager.findOne(SmartBin, {
+            where: { id: alert.binId },
+            withDeleted: true,
+          });
+
+          if (!bin) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          if (bin.deletedAt) {
+            throw new BadRequestException(
+              'This bin has been deleted. Alert actions are no longer available for it.',
+            );
+          }
+
+          alert.bin = bin;
+
+          // Auth checks
+          if (
+            user.role === UserRole.OWNER &&
+            alert.type === AlertType.MAINTENANCE_REQUESTED
+          ) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          if (
+            user.role !== UserRole.OWNER &&
+            alert.type === AlertType.MAINTENANCE_UPDATED
+          ) {
+            throw new ForbiddenException(
+              'This alert is intended for the bin owner and cannot be resolved by an administrator or technician.',
+            );
+          }
+
+          if (
+            user.role === UserRole.OWNER &&
+            alert.bin?.ownerId !== user.userId
+          ) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          if (user.role === UserRole.SUB_ADMIN) {
+            assertDistrictJurisdiction(
+              user,
+              bin.district,
+              bin.locationName,
+              'resolve alert',
+            );
+          }
+        } else if (alert.gatewayId) {
+          if (user.role === UserRole.OWNER) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          const gateway = await manager.findOne(Gateway, {
+            where: { id: alert.gatewayId },
+            withDeleted: true,
+          });
+
+          if (!gateway) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          if (gateway.deletedAt) {
+            throw new BadRequestException(
+              'This gateway has been deleted. Alert actions are no longer available for it.',
+            );
+          }
+
+          alert.gateway = gateway;
+
+          if (user.role === UserRole.SUB_ADMIN) {
+            assertDistrictJurisdiction(
+              user,
+              gateway.district,
+              gateway.locationName,
+              'resolve alert',
+            );
+          }
+        } else {
+          throw new NotFoundException(`Alert with id "${alertId}" not found`);
+        }
+
+        if (alert.isResolved) {
+          throw new BadRequestException('Alert is already resolved.');
+        }
+
+        alert.isResolved = true;
+        alert.resolvedAt = new Date();
+        alert.resolvedBy = user.userId;
+        if (dto?.resolutionNotes !== undefined) {
+          alert.resolutionNotes = dto.resolutionNotes;
+        }
+        await manager.save(alert);
+
+        if (
+          user.role !== UserRole.OWNER &&
+          alert.type === AlertType.MAINTENANCE_REQUESTED
+        ) {
+          await this.syncMaintenanceFromAlert(
+            alert,
+            MaintenanceStatus.COMPLETED,
+            manager,
+          );
+        }
+
+        if (this.websocketService) {
+          const district =
+            alert.bin?.district || alert.gateway?.district || null;
+          const updatePayload = {
+            id: alert.id,
+            binId: alert.binId ?? null,
+            gatewayId: alert.gatewayId ?? null,
+            type: alert.type,
+            severity: alert.severity,
+            message: alert.message,
+            isResolved: true,
+            isAcknowledged: alert.isAcknowledged,
+            resolvedAt: alert.resolvedAt
+              ? alert.resolvedAt.toISOString()
+              : null,
+            resolutionNotes: alert.resolutionNotes ?? null,
+            district,
+          };
+
+          this.websocketService.emitToSuperAdmins(
+            'alert:updated',
+            updatePayload,
+          );
+          if (district) {
+            this.websocketService.emitToDistrict(
+              district,
+              'alert:updated',
+              updatePayload,
+            );
+          }
+          if (alert.bin?.ownerId) {
+            this.websocketService.emitToOwner(
+              alert.bin.ownerId,
+              'alert:updated',
+              updatePayload,
+            );
+          }
+        }
+
+        const savedAlert = await manager.findOneOrFail(Alert, {
+          where: { id: alertId },
+          relations: { bin: true, gateway: true },
+        });
+
+        return {
+          saved: savedAlert,
+          ownerId: alert.bin?.ownerId ?? null,
+          maintenanceStatusChanged:
+            user.role !== UserRole.OWNER &&
+            alert.type === AlertType.MAINTENANCE_REQUESTED,
+        };
       });
 
-      if (!bin) {
-        throw new NotFoundException(`Alert with id "${alertId}" not found`);
-      }
-
-      if (bin.deletedAt) {
-        throw new BadRequestException(
-          'This bin has been deleted. Alert actions are no longer available for it.',
-        );
-      }
-
-      alert.bin = bin;
-
-      // Auth checks
-      if (
-        user.role === UserRole.OWNER &&
-        alert.type === AlertType.MAINTENANCE_REQUESTED
-      ) {
-        throw new NotFoundException(`Alert with id "${alertId}" not found`);
-      }
-
-      if (
-        user.role !== UserRole.OWNER &&
-        alert.type === AlertType.MAINTENANCE_UPDATED
-      ) {
-        throw new ForbiddenException(
-          'This alert is intended for the bin owner and cannot be resolved by an administrator or technician.',
-        );
-      }
-
-      if (user.role === UserRole.OWNER && alert.bin?.ownerId !== user.userId) {
-        throw new NotFoundException(`Alert with id "${alertId}" not found`);
-      }
-
-      if (user.role === UserRole.SUB_ADMIN) {
-        assertDistrictJurisdiction(
-          user,
-          bin.district,
-          bin.locationName,
-          'resolve alert',
-        );
-      }
-
-      if (alert.isResolved) {
-        throw new BadRequestException('Alert is already resolved.');
-      }
-
-      alert.isResolved = true;
-      alert.resolvedAt = new Date();
-      alert.resolvedBy = user.userId;
-      if (dto?.resolutionNotes !== undefined) {
-        alert.resolutionNotes = dto.resolutionNotes;
-      }
-      await manager.save(alert);
-
-      if (
-        user.role !== UserRole.OWNER &&
-        alert.type === AlertType.MAINTENANCE_REQUESTED
-      ) {
-        await this.syncMaintenanceFromAlert(
-          alert,
-          MaintenanceStatus.COMPLETED,
-          manager,
-        );
-      }
-
-      return manager.findOneOrFail(Alert, {
-        where: { id: alertId },
-        relations: { bin: true },
+    if (maintenanceStatusChanged && ownerId) {
+      this.websocketService?.emitToOwner(ownerId, 'maintenance-updated', {
+        id: saved.maintenanceRequestId,
+        status: MaintenanceStatus.COMPLETED,
       });
-    });
+    }
+
+    return saved;
   }
 
   /**
@@ -662,86 +1093,174 @@ export class AlertsService {
     user: RequestUser,
     dto?: AcknowledgeAlertDto,
   ): Promise<Alert> {
-    return this.dataSource.transaction(async (manager) => {
-      const alert = await manager
-        .createQueryBuilder(Alert, 'alert')
-        .setLock('pessimistic_write')
-        .where('alert.id = :id', { id: alertId })
-        .getOne();
+    const { saved, ownerId, maintenanceStatusChanged } =
+      await this.dataSource.transaction(async (manager) => {
+        const alert = await manager
+          .createQueryBuilder(Alert, 'alert')
+          .setLock('pessimistic_write')
+          .where('alert.id = :id', { id: alertId })
+          .getOne();
 
-      if (!alert) {
-        throw new NotFoundException(`Alert with id "${alertId}" not found`);
-      }
+        if (!alert) {
+          throw new NotFoundException(`Alert with id "${alertId}" not found`);
+        }
 
-      const bin = await manager.findOne(SmartBin, {
-        where: { id: alert.binId },
-        withDeleted: true,
+        if (alert.binId) {
+          const bin = await manager.findOne(SmartBin, {
+            where: { id: alert.binId },
+            withDeleted: true,
+          });
+
+          if (!bin) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          if (bin.deletedAt) {
+            throw new BadRequestException(
+              'This bin has been deleted. Alert actions are no longer available for it.',
+            );
+          }
+
+          alert.bin = bin;
+
+          if (
+            user.role === UserRole.OWNER &&
+            (alert.bin?.ownerId !== user.userId ||
+              alert.type === AlertType.MAINTENANCE_REQUESTED)
+          ) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          if (
+            user.role !== UserRole.OWNER &&
+            alert.type === AlertType.MAINTENANCE_UPDATED
+          ) {
+            throw new ForbiddenException(
+              'This alert is intended for the bin owner and cannot be acknowledged by an administrator or technician.',
+            );
+          }
+
+          if (user.role === UserRole.SUB_ADMIN) {
+            assertDistrictJurisdiction(
+              user,
+              bin.district,
+              bin.locationName,
+              'acknowledge alert',
+            );
+          }
+        } else if (alert.gatewayId) {
+          if (user.role === UserRole.OWNER) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          const gateway = await manager.findOne(Gateway, {
+            where: { id: alert.gatewayId },
+            withDeleted: true,
+          });
+
+          if (!gateway) {
+            throw new NotFoundException(`Alert with id "${alertId}" not found`);
+          }
+
+          if (gateway.deletedAt) {
+            throw new BadRequestException(
+              'This gateway has been deleted. Alert actions are no longer available for it.',
+            );
+          }
+
+          alert.gateway = gateway;
+
+          if (user.role === UserRole.SUB_ADMIN) {
+            assertDistrictJurisdiction(
+              user,
+              gateway.district,
+              gateway.locationName,
+              'acknowledge alert',
+            );
+          }
+        } else {
+          throw new NotFoundException(`Alert with id "${alertId}" not found`);
+        }
+
+        if (alert.isAcknowledged) {
+          throw new BadRequestException('Alert is already acknowledged.');
+        }
+
+        alert.isAcknowledged = true;
+        alert.acknowledgedAt = new Date();
+        alert.acknowledgedBy = user.userId;
+        alert.acknowledgementNote = dto?.note ?? null;
+        await manager.save(alert);
+
+        if (
+          user.role !== UserRole.OWNER &&
+          alert.type === AlertType.MAINTENANCE_REQUESTED
+        ) {
+          await this.syncMaintenanceFromAlert(
+            alert,
+            MaintenanceStatus.IN_PROGRESS,
+            manager,
+          );
+        }
+
+        if (this.websocketService) {
+          const district =
+            alert.bin?.district || alert.gateway?.district || null;
+          const ackPayload = {
+            id: alert.id,
+            binId: alert.binId ?? null,
+            gatewayId: alert.gatewayId ?? null,
+            type: alert.type,
+            severity: alert.severity,
+            message: alert.message,
+            isResolved: alert.isResolved,
+            isAcknowledged: true,
+            acknowledgedAt: alert.acknowledgedAt
+              ? alert.acknowledgedAt.toISOString()
+              : null,
+            acknowledgementNote: alert.acknowledgementNote ?? null,
+            district,
+          };
+
+          this.websocketService.emitToSuperAdmins('alert:updated', ackPayload);
+          if (district) {
+            this.websocketService.emitToDistrict(
+              district,
+              'alert:updated',
+              ackPayload,
+            );
+          }
+          if (alert.bin?.ownerId) {
+            this.websocketService.emitToOwner(
+              alert.bin.ownerId,
+              'alert:updated',
+              ackPayload,
+            );
+          }
+        }
+
+        const savedAlert = await manager.findOneOrFail(Alert, {
+          where: { id: alertId },
+          relations: { bin: true, gateway: true },
+        });
+
+        return {
+          saved: savedAlert,
+          ownerId: alert.bin?.ownerId ?? null,
+          maintenanceStatusChanged:
+            user.role !== UserRole.OWNER &&
+            alert.type === AlertType.MAINTENANCE_REQUESTED,
+        };
       });
 
-      if (!bin) {
-        throw new NotFoundException(`Alert with id "${alertId}" not found`);
-      }
-
-      if (bin.deletedAt) {
-        throw new BadRequestException(
-          'This bin has been deleted. Alert actions are no longer available for it.',
-        );
-      }
-
-      alert.bin = bin;
-
-      if (
-        user.role === UserRole.OWNER &&
-        (alert.bin?.ownerId !== user.userId ||
-          alert.type === AlertType.MAINTENANCE_REQUESTED)
-      ) {
-        throw new NotFoundException(`Alert with id "${alertId}" not found`);
-      }
-
-      if (
-        user.role !== UserRole.OWNER &&
-        alert.type === AlertType.MAINTENANCE_UPDATED
-      ) {
-        throw new ForbiddenException(
-          'This alert is intended for the bin owner and cannot be acknowledged by an administrator or technician.',
-        );
-      }
-
-      if (user.role === UserRole.SUB_ADMIN) {
-        assertDistrictJurisdiction(
-          user,
-          bin.district,
-          bin.locationName,
-          'acknowledge alert',
-        );
-      }
-
-      if (alert.isAcknowledged) {
-        throw new BadRequestException('Alert is already acknowledged.');
-      }
-
-      alert.isAcknowledged = true;
-      alert.acknowledgedAt = new Date();
-      alert.acknowledgedBy = user.userId;
-      alert.acknowledgementNote = dto?.note ?? null;
-      await manager.save(alert);
-
-      if (
-        user.role !== UserRole.OWNER &&
-        alert.type === AlertType.MAINTENANCE_REQUESTED
-      ) {
-        await this.syncMaintenanceFromAlert(
-          alert,
-          MaintenanceStatus.IN_PROGRESS,
-          manager,
-        );
-      }
-
-      return manager.findOneOrFail(Alert, {
-        where: { id: alertId },
-        relations: { bin: true },
+    if (maintenanceStatusChanged && ownerId) {
+      this.websocketService?.emitToOwner(ownerId, 'maintenance-updated', {
+        id: saved.maintenanceRequestId,
+        status: MaintenanceStatus.IN_PROGRESS,
       });
-    });
+    }
+
+    return saved;
   }
 
   /**
@@ -776,6 +1295,7 @@ export class AlertsService {
     const query = this.alertRepository
       .createQueryBuilder('alert')
       .leftJoinAndSelect('alert.bin', 'bin')
+      .leftJoinAndSelect('alert.gateway', 'gateway')
       .where('alert.id IN (:...ids)', { ids: dto.ids })
       .andWhere('alert.isAcknowledged = false');
 
@@ -793,7 +1313,7 @@ export class AlertsService {
 
     if (user.role === UserRole.SUB_ADMIN) {
       const distClause = buildDistrictWhereClause(
-        'bin.district',
+        'COALESCE(bin.district, gateway.district)',
         'subAdminDist',
         user.district,
       );
@@ -823,6 +1343,20 @@ export class AlertsService {
     );
 
     const count = result.affected ?? 0;
+
+    // Emit to each affected owner so their bell refreshes.
+    const ownerIds = new Set(
+      alerts
+        .map((a) => a.bin?.ownerId)
+        .filter((id): id is string => typeof id === 'string'),
+    );
+    for (const ownerId of ownerIds) {
+      this.websocketService?.emitToOwner(ownerId, 'alerts-updated', {
+        reason: 'alerts:batch-acknowledged',
+        count,
+      });
+    }
+
     return {
       count,
       message: `Successfully acknowledged ${count} alert(s).`,
@@ -833,9 +1367,9 @@ export class AlertsService {
     dto: BulkResolveAlertsDto,
     user: RequestUser,
   ): Promise<{ resolvedCount: number; message: string }> {
-    if (!dto.alertIds?.length && !dto.binId) {
+    if (!dto.alertIds?.length && !dto.binId && !dto.gatewayId) {
       throw new BadRequestException(
-        'Please provide either alertIds array or a binId to bulk resolve alerts.',
+        'Please provide either alertIds array, a binId, or a gatewayId to bulk resolve alerts.',
       );
     }
 
@@ -858,6 +1392,7 @@ export class AlertsService {
     const query = this.alertRepository
       .createQueryBuilder('alert')
       .leftJoinAndSelect('alert.bin', 'bin')
+      .leftJoinAndSelect('alert.gateway', 'gateway')
       .where('alert.isResolved = false');
 
     if (user.role === UserRole.OWNER) {
@@ -877,7 +1412,7 @@ export class AlertsService {
 
     if (user.role === UserRole.SUB_ADMIN) {
       const distClause = buildDistrictWhereClause(
-        'bin.district',
+        'COALESCE(bin.district, gateway.district)',
         'subAdminDist',
         user.district,
       );
@@ -890,6 +1425,12 @@ export class AlertsService {
 
     if (dto.binId) {
       query.andWhere('alert.binId = :binId', { binId: dto.binId });
+    }
+
+    if (dto.gatewayId) {
+      query.andWhere('alert.gatewayId = :gatewayId', {
+        gatewayId: dto.gatewayId,
+      });
     }
 
     if (dto.alertIds?.length) {
@@ -924,6 +1465,19 @@ export class AlertsService {
     );
 
     const resolvedCount = updateResult.affected ?? 0;
+
+    // Emit to each affected owner so their bell refreshes.
+    const ownerIds = new Set(
+      activeAlerts
+        .map((a) => a.bin?.ownerId)
+        .filter((id): id is string => typeof id === 'string'),
+    );
+    for (const ownerId of ownerIds) {
+      this.websocketService?.emitToOwner(ownerId, 'alerts-updated', {
+        reason: 'alerts:bulk-resolved',
+        count: resolvedCount,
+      });
+    }
 
     return {
       resolvedCount,
@@ -989,9 +1543,15 @@ export class AlertsService {
 
     const rows = alerts.map((a) => [
       escapeCsv(a.id),
-      escapeCsv(a.binId),
-      escapeCsv(a.bin ? a.bin.name : ''),
-      escapeCsv(a.bin ? a.bin.locationName || '' : ''),
+      escapeCsv(a.binId || a.gatewayId || ''),
+      escapeCsv(a.bin ? a.bin.name : a.gateway ? a.gateway.name : ''),
+      escapeCsv(
+        a.bin
+          ? a.bin.locationName || ''
+          : a.gateway
+            ? a.gateway.locationName || ''
+            : '',
+      ),
       escapeCsv(a.type),
       escapeCsv(a.severity),
       escapeCsv(a.message),

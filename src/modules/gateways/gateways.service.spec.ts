@@ -4,6 +4,8 @@ import { Repository, ObjectLiteral, DataSource, In } from 'typeorm';
 import { GatewaysService, RequestUser } from './gateways.service';
 import { Gateway } from './entities/gateway.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
+import { AlertsService } from '../alerts/alerts.service';
+import { WebsocketService } from '../websocket/websocket.service';
 import { UserRole } from '../users/entities/user.entity';
 import {
   ConflictException,
@@ -35,6 +37,10 @@ type MockQueryBuilder = {
   getCount: jest.Mock;
   skip: jest.Mock;
   take: jest.Mock;
+  update: jest.Mock;
+  set: jest.Mock;
+  returning: jest.Mock;
+  execute: jest.Mock;
 };
 
 const createMockQueryBuilder = (
@@ -54,6 +60,10 @@ const createMockQueryBuilder = (
     getCount: jest.fn().mockResolvedValue(0),
     skip: jest.fn().mockReturnThis(),
     take: jest.fn().mockReturnThis(),
+    update: jest.fn().mockReturnThis(),
+    set: jest.fn().mockReturnThis(),
+    returning: jest.fn().mockReturnThis(),
+    execute: jest.fn().mockResolvedValue({ affected: 0, raw: [] }),
     ...overrides,
   };
   return qb;
@@ -74,6 +84,13 @@ describe('GatewaysService', () => {
   let mockDataSource: {
     transaction: jest.Mock;
   };
+  let mockAlertsService: {
+    handleGatewayStatusChange: jest.Mock;
+  };
+  let mockWebsocketService: {
+    emitToSuperAdmins: jest.Mock;
+    emitToDistrict: jest.Mock;
+  };
   let mockGateway: Gateway;
 
   const mockAdminUser: RequestUser = {
@@ -89,6 +106,15 @@ describe('GatewaysService', () => {
   };
 
   beforeEach(async () => {
+    mockAlertsService = {
+      handleGatewayStatusChange: jest.fn().mockResolvedValue(null),
+    };
+
+    mockWebsocketService = {
+      emitToSuperAdmins: jest.fn(),
+      emitToDistrict: jest.fn(),
+    };
+
     mockGateway = {
       id: 'gw-uuid-1',
       eui: 'AA555A0000000001',
@@ -103,6 +129,7 @@ describe('GatewaysService', () => {
       updatedAt: new Date(),
       deletedAt: null,
       bins: [],
+      alerts: [],
     };
 
     gatewayRepo = {
@@ -190,6 +217,8 @@ describe('GatewaysService', () => {
         { provide: getRepositoryToken(Gateway), useValue: gatewayRepo },
         { provide: getRepositoryToken(SmartBin), useValue: binRepo },
         { provide: DataSource, useValue: mockDataSource },
+        { provide: AlertsService, useValue: mockAlertsService },
+        { provide: WebsocketService, useValue: mockWebsocketService },
       ],
     }).compile();
 
@@ -425,7 +454,7 @@ describe('GatewaysService', () => {
     });
 
     it('should derive isOnline as false when lastSeenAt exceeds timeout', async () => {
-      const expiredDate = new Date(Date.now() - 10 * 60 * 1000); // 10 mins ago
+      const expiredDate = new Date(Date.now() - 20 * 60 * 1000); // 20 mins ago (> 15 mins default)
       const mockExpiredGateway = {
         ...mockGateway,
         isOnline: true,
@@ -710,6 +739,100 @@ describe('GatewaysService', () => {
         service.assignBins('gw-uuid-1', ['bin-1', 'bin-nonexistent']),
       ).rejects.toThrow(NotFoundException);
     });
+
+    it('should throw BadRequestException if any bin is already assigned to a different gateway', async () => {
+      gatewayRepo.findOne!.mockResolvedValue(mockGateway);
+      binRepo.findBy!.mockResolvedValue([
+        {
+          id: 'bin-1',
+          name: 'Bin 1',
+          gatewayId: 'other-gw-uuid',
+        } as SmartBin,
+      ]);
+
+      await expect(service.assignBins('gw-uuid-1', ['bin-1'])).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('should allow assigning bins if they have no gateway or already belong to this gateway', async () => {
+      gatewayRepo.findOne!.mockResolvedValue(mockGateway);
+      binRepo.findBy!.mockResolvedValue([
+        { id: 'bin-1', name: 'Bin 1', gatewayId: null } as SmartBin,
+        { id: 'bin-2', name: 'Bin 2', gatewayId: 'gw-uuid-1' } as SmartBin,
+      ]);
+      binRepo.update!.mockResolvedValue({
+        raw: [],
+        affected: 2,
+        generatedMaps: [],
+      });
+
+      const qb = createMockQueryBuilder({
+        getOne: jest.fn().mockResolvedValue(mockGateway),
+      });
+      (gatewayRepo.createQueryBuilder as jest.Mock).mockReturnValue(qb);
+
+      const result = await service.assignBins('gw-uuid-1', ['bin-1', 'bin-2']);
+      expect(result).toEqual(mockGateway);
+    });
+
+    it('should allow SUB_ADMIN to assign bins within their district', async () => {
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        district: 'Daun Penh',
+      });
+      binRepo.findBy!.mockResolvedValue([
+        {
+          id: 'bin-1',
+          name: 'Bin 1',
+          gatewayId: null,
+          district: 'Daun Penh',
+        } as SmartBin,
+      ]);
+      binRepo.update!.mockResolvedValue({
+        raw: [],
+        affected: 1,
+        generatedMaps: [],
+      });
+      const qb = createMockQueryBuilder({
+        getOne: jest.fn().mockResolvedValue(mockGateway),
+      });
+      (gatewayRepo.createQueryBuilder as jest.Mock).mockReturnValue(qb);
+
+      const result = await service.assignBins('gw-uuid-1', ['bin-1'], subAdmin);
+      expect(result).toEqual(mockGateway);
+    });
+
+    it('should throw ForbiddenException if SUB_ADMIN attempts to assign bins outside their district', async () => {
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        district: 'Daun Penh',
+      });
+      binRepo.findBy!.mockResolvedValue([
+        {
+          id: 'bin-1',
+          name: 'Bin 1',
+          gatewayId: null,
+          district: 'Chamkar Mon',
+        } as SmartBin,
+      ]);
+
+      await expect(
+        service.assignBins('gw-uuid-1', ['bin-1'], subAdmin),
+      ).rejects.toThrow(ForbiddenException);
+    });
   });
 
   describe('unassignBin', () => {
@@ -733,6 +856,50 @@ describe('GatewaysService', () => {
         { gatewayId: null },
       );
       expect(result.message).toContain('successfully unassigned');
+    });
+
+    it('should allow SUB_ADMIN to unassign bin within their district', async () => {
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        district: 'Daun Penh',
+      });
+      binRepo.findOne!.mockResolvedValue({
+        id: 'bin-1',
+        name: 'Bin 1',
+        gatewayId: 'gw-uuid-1',
+        district: 'Daun Penh',
+      });
+      binRepo.update!.mockResolvedValue({
+        raw: [],
+        affected: 1,
+        generatedMaps: [],
+      });
+
+      const result = await service.unassignBin('gw-uuid-1', 'bin-1', subAdmin);
+      expect(result.message).toContain('successfully unassigned');
+    });
+
+    it('should throw ForbiddenException if SUB_ADMIN unassigns bin on gateway outside district', async () => {
+      const subAdmin = {
+        userId: 'sub-1',
+        email: 'sub@smartbin.com',
+        role: UserRole.SUB_ADMIN,
+        district: 'Daun Penh',
+      };
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        district: 'Chamkar Mon',
+      });
+
+      await expect(
+        service.unassignBin('gw-uuid-1', 'bin-1', subAdmin),
+      ).rejects.toThrow(ForbiddenException);
     });
 
     it('should throw NotFoundException if gateway does not exist', async () => {
@@ -877,6 +1044,48 @@ describe('GatewaysService', () => {
         BadRequestException,
       );
     });
+
+    it('should trigger handleGatewayStatusChange when gateway transitions from offline to online via heartbeat', async () => {
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        isOnline: false,
+      });
+      gatewayRepo.save!.mockImplementation((gw) =>
+        Promise.resolve(gw as Gateway),
+      );
+
+      await service.recordHeartbeat(
+        '11111111-1111-1111-1111-111111111111',
+        undefined,
+        'id',
+      );
+
+      expect(mockAlertsService.handleGatewayStatusChange).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'gw-uuid-1' }),
+        true,
+      );
+    });
+
+    it('should not trigger handleGatewayStatusChange when gateway was already online', async () => {
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        isOnline: true,
+        lastSeenAt: new Date(),
+      });
+      gatewayRepo.save!.mockImplementation((gw) =>
+        Promise.resolve(gw as Gateway),
+      );
+
+      await service.recordHeartbeat(
+        '11111111-1111-1111-1111-111111111111',
+        undefined,
+        'id',
+      );
+
+      expect(
+        mockAlertsService.handleGatewayStatusChange,
+      ).not.toHaveBeenCalled();
+    });
   });
 
   describe('updateStatus', () => {
@@ -890,6 +1099,52 @@ describe('GatewaysService', () => {
 
       expect(result.isOnline).toBe(false);
       expect(gatewayRepo.save).toHaveBeenCalled();
+    });
+
+    it('should call handleGatewayStatusChange and emit gateway:updated when status changes to offline', async () => {
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        isOnline: true,
+        district: 'Daun Penh',
+      });
+      gatewayRepo.save!.mockImplementation((gw) =>
+        Promise.resolve(gw as Gateway),
+      );
+
+      const result = await service.updateStatus('gw-uuid-1', false);
+
+      expect(result.isOnline).toBe(false);
+      expect(mockAlertsService.handleGatewayStatusChange).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'gw-uuid-1' }),
+        false,
+      );
+      expect(mockWebsocketService.emitToSuperAdmins).toHaveBeenCalledWith(
+        'gateway:updated',
+        expect.objectContaining({ gatewayId: 'gw-uuid-1', isOnline: false }),
+      );
+      expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+        'Daun Penh',
+        'gateway:updated',
+        expect.objectContaining({ gatewayId: 'gw-uuid-1', isOnline: false }),
+      );
+    });
+
+    it('should not call handleGatewayStatusChange or emit websocket if status did not change', async () => {
+      gatewayRepo.findOne!.mockResolvedValue({
+        ...mockGateway,
+        isOnline: true,
+        lastSeenAt: new Date(),
+      });
+      gatewayRepo.save!.mockImplementation((gw) =>
+        Promise.resolve(gw as Gateway),
+      );
+
+      await service.updateStatus('gw-uuid-1', true);
+
+      expect(
+        mockAlertsService.handleGatewayStatusChange,
+      ).not.toHaveBeenCalled();
+      expect(mockWebsocketService.emitToSuperAdmins).not.toHaveBeenCalled();
     });
 
     it('should manually update gateway status to online and update lastSeenAt', async () => {
@@ -964,21 +1219,189 @@ describe('GatewaysService', () => {
     });
   });
 
+  describe('checkOfflineGateways', () => {
+    it('should perform conditional UPDATE WHERE is_online = true and only alert for returned rows', async () => {
+      const timedOutGw = {
+        ...mockGateway,
+        id: 'gw-timed-out',
+        name: 'Timed Out GW',
+        eui: 'AA555A0000000099',
+        is_online: false,
+        last_seen_at: new Date(Date.now() - 10 * 60 * 1000), // 10 minutes ago
+        district: 'Daun Penh',
+      };
+
+      const qb = createMockQueryBuilder({
+        execute: jest.fn().mockResolvedValue({
+          affected: 1,
+          raw: [timedOutGw],
+        }),
+      });
+      gatewayRepo.createQueryBuilder!.mockReturnValue(qb as any);
+
+      const result = await service.checkOfflineGateways();
+
+      expect(result).toHaveLength(1);
+      expect(result[0].isOnline).toBe(false);
+      expect(qb.update).toHaveBeenCalledWith(Gateway);
+      expect(qb.set).toHaveBeenCalledWith({ isOnline: false });
+      expect(qb.where).toHaveBeenCalledWith('is_online = :isOnline', {
+        isOnline: true,
+      });
+      expect(qb.andWhere).toHaveBeenCalledWith('deleted_at IS NULL');
+      expect(qb.returning).toHaveBeenCalledWith('*');
+      expect(qb.execute).toHaveBeenCalled();
+      expect(mockWebsocketService.emitToSuperAdmins).toHaveBeenCalledWith(
+        'gateway:updated',
+        expect.objectContaining({ gatewayId: 'gw-timed-out', isOnline: false }),
+      );
+      expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+        'Daun Penh',
+        'gateway:updated',
+        expect.objectContaining({ gatewayId: 'gw-timed-out', isOnline: false }),
+      );
+      expect(mockAlertsService.handleGatewayStatusChange).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'gw-timed-out' }),
+        false,
+      );
+    });
+
+    it('should exclude soft-deleted gateways (deleted_at IS NULL) and not alert if an online gateway was deleted', async () => {
+      // Regression test: A gateway was online when soft-deleted.
+      // In the database, is_online remains true on the row, but deleted_at is set.
+      // checkOfflineGateways must filter out deleted gateways via 'deleted_at IS NULL',
+      // preventing the scanner from marking it offline, broadcasting websocket updates, or raising false alerts.
+      const onlineGateway = {
+        ...mockGateway,
+        id: 'gw-online-deleted',
+        name: 'Online GW Soft Deleted',
+        isOnline: true,
+        deletedAt: null,
+      };
+
+      gatewayRepo.findOne!.mockResolvedValue(onlineGateway);
+      await service.remove('gw-online-deleted');
+
+      // The gateway is now soft deleted in DB (deleted_at IS NOT NULL).
+      // When checkOfflineGateways runs, the query builder ensures deleted_at IS NULL predicate is present,
+      // so the soft-deleted gateway is excluded by the database update.
+      const qb = createMockQueryBuilder({
+        execute: jest.fn().mockResolvedValue({ affected: 0, raw: [] }),
+      });
+      gatewayRepo.createQueryBuilder!.mockReturnValue(qb as any);
+
+      const result = await service.checkOfflineGateways();
+
+      expect(result).toEqual([]);
+      expect(qb.where).toHaveBeenCalledWith('is_online = :isOnline', {
+        isOnline: true,
+      });
+      expect(qb.andWhere).toHaveBeenCalledWith('deleted_at IS NULL');
+      expect(mockWebsocketService.emitToSuperAdmins).not.toHaveBeenCalled();
+      expect(mockWebsocketService.emitToDistrict).not.toHaveBeenCalled();
+      expect(
+        mockAlertsService.handleGatewayStatusChange,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('should return empty array if no gateways timed out', async () => {
+      const qb = createMockQueryBuilder({
+        execute: jest.fn().mockResolvedValue({ affected: 0, raw: [] }),
+      });
+      gatewayRepo.createQueryBuilder!.mockReturnValue(qb as any);
+
+      const result = await service.checkOfflineGateways();
+
+      expect(result).toEqual([]);
+      expect(mockWebsocketService.emitToSuperAdmins).not.toHaveBeenCalled();
+      expect(
+        mockAlertsService.handleGatewayStatusChange,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('should not emit alerts or websocket events if concurrent scan already updated gateways', async () => {
+      // Simulate concurrent scan: Another instance updated the gateway just before this instance,
+      // so WHERE is_online = true matched 0 rows.
+      const qb = createMockQueryBuilder({
+        execute: jest.fn().mockResolvedValue({ affected: 0, raw: [] }),
+      });
+      gatewayRepo.createQueryBuilder!.mockReturnValue(qb as any);
+
+      const result = await service.checkOfflineGateways();
+
+      expect(result).toEqual([]);
+      expect(
+        mockAlertsService.handleGatewayStatusChange,
+      ).not.toHaveBeenCalled();
+      expect(mockWebsocketService.emitToSuperAdmins).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('safeCheckOfflineGateways', () => {
+    it('should catch database errors and not throw unhandled rejection', async () => {
+      jest
+        .spyOn(service, 'checkOfflineGateways')
+        .mockRejectedValueOnce(new Error('Connection terminated'));
+      const loggerErrorSpy = jest
+        .spyOn((service as any).logger, 'error')
+        .mockImplementation();
+
+      await expect(service.safeCheckOfflineGateways()).resolves.toBeUndefined();
+      expect(loggerErrorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'Periodic gateway offline check failed: Connection terminated',
+        ),
+        expect.anything(),
+      );
+    });
+
+    it('should prevent overlapping executions with reentrancy guard', async () => {
+      let resolveFirstScan: () => void;
+      const firstScanPromise = new Promise<Gateway[]>((resolve) => {
+        resolveFirstScan = () => resolve([]);
+      });
+
+      jest
+        .spyOn(service, 'checkOfflineGateways')
+        .mockImplementationOnce(() => firstScanPromise);
+      const loggerDebugSpy = jest
+        .spyOn((service as any).logger, 'debug')
+        .mockImplementation();
+
+      const run1 = service.safeCheckOfflineGateways();
+      const run2 = service.safeCheckOfflineGateways();
+
+      await run2;
+      expect(loggerDebugSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'Skipping periodic gateway offline check: previous scan still in progress',
+        ),
+      );
+
+      resolveFirstScan!();
+      await run1;
+    });
+  });
+
   describe('isGatewayOnline & heartbeat expiration', () => {
-    it('should return true if gateway isOnline is true and lastSeenAt is within timeout', () => {
+    it('should default to 15 minutes (900,000 ms) heartbeat timeout matching ChirpStack sync', () => {
+      expect(service.getHeartbeatTimeoutMs()).toBe(15 * 60 * 1000);
+    });
+
+    it('should return true if gateway isOnline is true and lastSeenAt is within 15 minutes (e.g. 10 mins ago)', () => {
       const recentGateway: Gateway = {
         ...mockGateway,
         isOnline: true,
-        lastSeenAt: new Date(),
+        lastSeenAt: new Date(Date.now() - 10 * 60 * 1000), // 10 minutes ago is within 15 mins
       };
       expect(service.isGatewayOnline(recentGateway)).toBe(true);
     });
 
-    it('should return false if gateway isOnline is true but lastSeenAt is older than timeout', () => {
+    it('should return false if gateway isOnline is true but lastSeenAt is older than timeout (e.g. 20 mins ago)', () => {
       const expiredGateway: Gateway = {
         ...mockGateway,
         isOnline: true,
-        lastSeenAt: new Date(Date.now() - 10 * 60 * 1000), // 10 minutes ago
+        lastSeenAt: new Date(Date.now() - 20 * 60 * 1000), // 20 minutes ago (> 15 minutes default)
       };
       expect(service.isGatewayOnline(expiredGateway)).toBe(false);
     });
@@ -1005,7 +1428,7 @@ describe('GatewaysService', () => {
       const expiredGateway: Gateway = {
         ...mockGateway,
         isOnline: true,
-        lastSeenAt: new Date(Date.now() - 10 * 60 * 1000),
+        lastSeenAt: new Date(Date.now() - 20 * 60 * 1000), // 20 minutes ago
       };
 
       const qb = createMockQueryBuilder({

@@ -9,6 +9,7 @@ import {
   Index,
 } from 'typeorm';
 import { SmartBin } from '../../bins/entities/bin.entity';
+import { Alert } from '../../alerts/entities/alert.entity';
 
 @Entity('gateways')
 @Index('IDX_gateways_district', ['district'])
@@ -60,4 +61,7 @@ export class Gateway {
 
   @OneToMany(() => SmartBin, (bin) => bin.gateway)
   bins!: SmartBin[];
+
+  @OneToMany(() => Alert, (alert) => alert.gateway)
+  alerts!: Alert[];
 }

@@ -35,7 +35,10 @@
   },
   "overrides": {
     "fast-uri": "^3.1.5",
-    "js-yaml": "^4.3.1"
+    "js-yaml": "^4.3.1",
+    "test-exclude": {
+      "minimatch": "^3.1.2"
+    }
   },
   "dependencies": {
     "@nestjs/common": "^11.0.1",

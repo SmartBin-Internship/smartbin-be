@@ -25,6 +25,7 @@ export class ApiKeyGuard implements CanActivate {
     if (!apiKey && request.headers.authorization) {
       const authHeader = request.headers.authorization.trim();
       if (
+        authHeader.startsWith('Bearer ') ||
         authHeader.startsWith('ApiKey ') ||
         authHeader.startsWith('Api-Key ') ||
         authHeader.startsWith('apikey ')

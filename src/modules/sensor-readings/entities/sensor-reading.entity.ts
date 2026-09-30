@@ -47,4 +47,16 @@ export class SensorReading {
   @Index('IDX_sensor_readings_recorded_at')
   @Column({ name: 'recorded_at', type: 'timestamptz', default: () => 'now()' })
   recordedAt!: Date;
+
+  @Index('IDX_sensor_readings_deduplication_id', {
+    unique: true,
+    where: '"deduplication_id" IS NOT NULL',
+  })
+  @Column({
+    name: 'deduplication_id',
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+  })
+  deduplicationId?: string | null;
 }

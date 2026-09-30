@@ -47,6 +47,15 @@ function isReference(token: string): boolean {
   return token.startsWith('media:') || UUID_PATTERN.test(token);
 }
 
+/**
+ * Whether a content `fields` value holds an image or picked record rather
+ * than text. Tokens are read the way `CmsService` reads references
+ * (`|`-joined, trimmed), so ordinary prose is not mistaken for one.
+ */
+export function containsReference(value: string): boolean {
+  return value.split('|').some((token) => isReference(token.trim()));
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -76,9 +85,8 @@ function fieldProblem(
         // Images and picked products/FAQs are shared by every language, and
         // the media/record delete guards only scan the English `fields` — a
         // reference that lived only in a translation would dangle after its
-        // target was deleted. Tokens are read the way `CmsService` reads
-        // references (`|`-joined, trimmed), so ordinary prose passes.
-        if (entry.split('|').some((token) => isReference(token.trim()))) {
+        // target was deleted.
+        if (containsReference(entry)) {
           return `${path}.${key} must be translated text; images and picked records are shared across languages`;
         }
       }

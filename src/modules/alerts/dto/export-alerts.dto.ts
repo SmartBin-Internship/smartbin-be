@@ -1,5 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
+import { Transform } from 'class-transformer';
 import {
+  IsBoolean,
   IsEnum,
   IsISO8601,
   IsOptional,
@@ -67,7 +69,28 @@ export class ExportAlertsDto {
   binId?: string;
 
   @ApiPropertyOptional({
-    description: 'Search string across bin name, location, and message',
+    description: 'Filter by Gateway ID',
+  })
+  @IsOptional()
+  @IsUUID('4', { message: 'gatewayId must be a valid UUID' })
+  gatewayId?: string;
+
+  @ApiPropertyOptional({
+    description: 'Exclude gateway-related alerts from export results',
+    example: false,
+  })
+  @IsOptional()
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return undefined;
+  })
+  @IsBoolean()
+  excludeGateways?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Search string across bin name, gateway name, location, and message',
   })
   @IsOptional()
   @IsString()

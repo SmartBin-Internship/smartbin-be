@@ -56,6 +56,13 @@ describe('AlertsController', () => {
     expect(service.findAll).toHaveBeenCalledWith(query, mockUser);
   });
 
+  it('should call findAll on GET /alerts with excludeGateways', async () => {
+    mockAlertsService.findAll.mockResolvedValue({ data: [], meta: {} });
+    const query = { excludeGateways: true };
+    await controller.findAll(query, mockUser);
+    expect(service.findAll).toHaveBeenCalledWith(query, mockUser);
+  });
+
   it('should call findUnresolved on GET /alerts/unresolved', async () => {
     mockAlertsService.findUnresolvedForUser.mockResolvedValue([]);
     await controller.findUnresolved(mockUser);
@@ -97,6 +104,33 @@ describe('AlertsController', () => {
     });
     expect(mockRes.send).toHaveBeenCalledWith('col1,col2\nval1,val2');
     expect(res).toBe('csv-sent');
+  });
+
+  it('should call exportAlerts on GET /alerts/export with excludeGateways', async () => {
+    mockAlertsService.exportAlerts.mockResolvedValue({
+      format: ExportFormat.CSV,
+      data: 'col1\nval1',
+      filename: 'export.csv',
+      contentType: 'text/csv',
+      totalCount: 1,
+    });
+
+    const mockRes: any = {
+      set: jest.fn(),
+      send: jest.fn().mockReturnValue('csv-sent'),
+      json: jest.fn(),
+    };
+
+    await controller.exportAlerts(
+      { format: ExportFormat.CSV, excludeGateways: true },
+      mockUser,
+      mockRes,
+    );
+
+    expect(mockAlertsService.exportAlerts).toHaveBeenCalledWith(
+      { format: ExportFormat.CSV, excludeGateways: true },
+      mockUser,
+    );
   });
 
   it('should call exportAlerts on GET /alerts/export and send JSON data directly', async () => {

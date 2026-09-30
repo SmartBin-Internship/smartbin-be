@@ -9,6 +9,9 @@ import {
 import { AlertsService, RequestUser } from './alerts.service';
 import { Alert, AlertSeverity, AlertType } from './entities/alert.entity';
 import { SmartBin } from '../bins/entities/bin.entity';
+import { Gateway } from '../gateways/entities/gateway.entity';
+import { WebsocketService } from '../websocket/websocket.service';
+import { SystemSettingsService } from '../system-settings/system-settings.service';
 import {
   MaintenanceRequest,
   MaintenanceStatus,
@@ -64,6 +67,29 @@ describe('AlertsService', () => {
     createQueryBuilder: jest.fn(),
   };
 
+  const mockGatewayRepo: any = {
+    findOne: jest.fn(),
+    find: jest.fn(),
+    save: jest.fn(),
+  };
+
+  const mockWebsocketService: any = {
+    emitToSuperAdmins: jest.fn(),
+    emitToDistrict: jest.fn(),
+    emitToOwner: jest.fn(),
+  };
+
+  const mockSettingsService: any = {
+    getCategory: jest.fn().mockResolvedValue({
+      values: {
+        gatewayOfflineAlert: true,
+        gatewayOnlineAlert: true,
+        notifySuperAdminGatewayAlerts: true,
+        notifySubAdminGatewayAlerts: true,
+      },
+    }),
+  };
+
   const mockManager: any = {
     createQueryBuilder: jest.fn().mockReturnValue(mockQueryBuilder),
     findOne: jest.fn(),
@@ -102,6 +128,14 @@ describe('AlertsService', () => {
     jest.clearAllMocks();
     mockAlertRepo.createQueryBuilder.mockReturnValue(mockQueryBuilder);
     mockManager.createQueryBuilder.mockReturnValue(mockQueryBuilder);
+    mockSettingsService.getCategory.mockResolvedValue({
+      values: {
+        gatewayOfflineAlert: true,
+        gatewayOnlineAlert: true,
+        notifySuperAdminGatewayAlerts: true,
+        notifySubAdminGatewayAlerts: true,
+      },
+    });
     mockDataSource.transaction.mockImplementation(
       async (cb: (m: typeof mockManager) => Promise<unknown>) =>
         cb(mockManager),
@@ -123,8 +157,20 @@ describe('AlertsService', () => {
           useValue: mockMaintenanceRepo,
         },
         {
+          provide: getRepositoryToken(Gateway),
+          useValue: mockGatewayRepo,
+        },
+        {
           provide: DataSource,
           useValue: mockDataSource,
+        },
+        {
+          provide: WebsocketService,
+          useValue: mockWebsocketService,
+        },
+        {
+          provide: SystemSettingsService,
+          useValue: mockSettingsService,
         },
       ],
     }).compile();
@@ -208,6 +254,26 @@ describe('AlertsService', () => {
       expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
         'alert.type != :ownerOnlyType',
         { ownerOnlyType: AlertType.MAINTENANCE_UPDATED },
+      );
+    });
+
+    it('should filter out gateway alerts when excludeGateways is true', async () => {
+      mockQueryBuilder.getManyAndCount.mockResolvedValue([[], 0]);
+
+      await service.findAll({ excludeGateways: true }, mockSuperAdminUser);
+
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'alert.gatewayId IS NULL',
+      );
+    });
+
+    it('should not exclude gateway alerts when excludeGateways is false or not provided', async () => {
+      mockQueryBuilder.getManyAndCount.mockResolvedValue([[], 0]);
+
+      await service.findAll({ excludeGateways: false }, mockSuperAdminUser);
+
+      expect(mockQueryBuilder.andWhere).not.toHaveBeenCalledWith(
+        'alert.gatewayId IS NULL',
       );
     });
   });
@@ -784,6 +850,32 @@ describe('AlertsService', () => {
       expect(mockQueryBuilder.take).toHaveBeenCalledWith(100);
       expect(mockQueryBuilder.skip).toHaveBeenCalledWith(50);
     });
+
+    it('should filter out gateway alerts when excludeGateways is true in export', async () => {
+      mockQueryBuilder.getMany.mockResolvedValue([]);
+
+      await service.exportAlerts(
+        { format: ExportFormat.CSV, excludeGateways: true },
+        mockSuperAdminUser,
+      );
+
+      expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
+        'alert.gatewayId IS NULL',
+      );
+    });
+
+    it('should not exclude gateway alerts when excludeGateways is false or not provided in export', async () => {
+      mockQueryBuilder.getMany.mockResolvedValue([]);
+
+      await service.exportAlerts(
+        { format: ExportFormat.CSV, excludeGateways: false },
+        mockSuperAdminUser,
+      );
+
+      expect(mockQueryBuilder.andWhere).not.toHaveBeenCalledWith(
+        'alert.gatewayId IS NULL',
+      );
+    });
   });
 
   describe('Sub-Administrator District Jurisdiction', () => {
@@ -793,7 +885,7 @@ describe('AlertsService', () => {
       await service.findAll({}, mockSubAdminUser);
 
       expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
-        'LOWER(TRIM(bin.district)) IN (:...subAdminDist)',
+        'LOWER(TRIM(COALESCE(bin.district, gateway.district))) IN (:...subAdminDist)',
         { subAdminDist: getCanonicalDistrictVariants('Daun Penh') },
       );
     });
@@ -897,6 +989,553 @@ describe('AlertsService', () => {
           mockSubAdminUser,
         ),
       ).rejects.toThrow(ForbiddenException);
+    });
+  });
+
+  describe('Gateway Alerts & handleGatewayStatusChange', () => {
+    const mockGw: Gateway = {
+      id: 'gw-1',
+      eui: 'AA555A0000000001',
+      name: 'North Tower GW',
+      district: 'Daun Penh',
+      locationName: 'Central Market Tower',
+      latitude: 11.5696,
+      longitude: 104.921,
+      isOnline: true,
+      lastSeenAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      deletedAt: null,
+      bins: [],
+      alerts: [],
+    };
+
+    describe('handleGatewayStatusChange', () => {
+      it('should create GATEWAY_OFFLINE alert and emit websocket events when gateway goes offline', async () => {
+        mockAlertRepo.findOne.mockResolvedValueOnce(null);
+        const createdAlert = {
+          id: 'alert-gw-offline',
+          gatewayId: mockGw.id,
+          binId: null,
+          type: AlertType.GATEWAY_OFFLINE,
+          severity: AlertSeverity.HIGH,
+          message: `Gateway "${mockGw.name}" (${mockGw.eui}) is offline in Daun Penh.`,
+          isResolved: false,
+          isAcknowledged: false,
+          triggeredAt: new Date(),
+        };
+        mockAlertRepo.create.mockReturnValue(createdAlert);
+        mockAlertRepo.save.mockResolvedValue({
+          ...createdAlert,
+          gateway: mockGw,
+        });
+
+        const result = await service.handleGatewayStatusChange(mockGw, false);
+
+        expect(result).toBeDefined();
+        expect(result?.type).toBe(AlertType.GATEWAY_OFFLINE);
+        expect(result?.severity).toBe(AlertSeverity.HIGH);
+        expect(mockAlertRepo.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            gatewayId: mockGw.id,
+            binId: null,
+            type: AlertType.GATEWAY_OFFLINE,
+            severity: AlertSeverity.HIGH,
+            isResolved: false,
+          }),
+        );
+        expect(mockWebsocketService.emitToSuperAdmins).toHaveBeenCalledWith(
+          'alert:created',
+          expect.objectContaining({
+            gatewayId: mockGw.id,
+            type: AlertType.GATEWAY_OFFLINE,
+            district: 'Daun Penh',
+          }),
+        );
+        expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+          'Daun Penh',
+          'alert:created',
+          expect.objectContaining({
+            gatewayId: mockGw.id,
+            type: AlertType.GATEWAY_OFFLINE,
+          }),
+        );
+      });
+
+      it('should return existing alert and not create duplicate if unresolved GATEWAY_OFFLINE alert already exists', async () => {
+        const existingOfflineAlert = {
+          id: 'alert-gw-existing',
+          gatewayId: mockGw.id,
+          type: AlertType.GATEWAY_OFFLINE,
+          isResolved: false,
+        };
+        mockAlertRepo.findOne.mockResolvedValueOnce(existingOfflineAlert);
+
+        const result = await service.handleGatewayStatusChange(mockGw, false);
+
+        expect(result).toBe(existingOfflineAlert);
+        expect(mockAlertRepo.create).not.toHaveBeenCalled();
+        expect(mockWebsocketService.emitToSuperAdmins).not.toHaveBeenCalled();
+      });
+
+      it('should catch 23505 unique constraint violation on concurrent insert and return existing alert without duplicate notifications', async () => {
+        // Initial findOne returns null (simulating concurrent scan where neither has inserted yet)
+        mockAlertRepo.findOne.mockResolvedValueOnce(null);
+
+        const createdAlert = {
+          id: 'alert-gw-offline',
+          gatewayId: mockGw.id,
+          binId: null,
+          type: AlertType.GATEWAY_OFFLINE,
+          severity: AlertSeverity.HIGH,
+          message: `Gateway "${mockGw.name}" (${mockGw.eui}) is offline in Daun Penh.`,
+          isResolved: false,
+          isAcknowledged: false,
+          triggeredAt: new Date(),
+        };
+        mockAlertRepo.create.mockReturnValue(createdAlert);
+
+        // Concurrent insert throws PostgreSQL 23505 unique violation
+        const dbError: any = new Error(
+          'duplicate key value violates unique constraint',
+        );
+        dbError.code = '23505';
+        mockAlertRepo.save.mockRejectedValueOnce(dbError);
+
+        // findOne on fallback returns the alert that the concurrent thread just inserted
+        const concurrentAlert = {
+          ...createdAlert,
+          id: 'alert-gw-concurrent',
+        };
+        mockAlertRepo.findOne.mockResolvedValueOnce(concurrentAlert);
+
+        const result = await service.handleGatewayStatusChange(mockGw, false);
+
+        expect(result).toBe(concurrentAlert);
+        expect(mockWebsocketService.emitToSuperAdmins).not.toHaveBeenCalled();
+        expect(mockWebsocketService.emitToDistrict).not.toHaveBeenCalled();
+      });
+
+      it('should not create GATEWAY_OFFLINE alert if gatewayOfflineAlert setting is disabled', async () => {
+        mockSettingsService.getCategory.mockResolvedValueOnce({
+          values: {
+            gatewayOfflineAlert: false,
+            gatewayOnlineAlert: true,
+            notifySuperAdminGatewayAlerts: true,
+            notifySubAdminGatewayAlerts: true,
+          },
+        });
+
+        const result = await service.handleGatewayStatusChange(mockGw, false);
+
+        expect(result).toBeNull();
+        expect(mockAlertRepo.create).not.toHaveBeenCalled();
+      });
+
+      it('should auto-resolve open GATEWAY_OFFLINE alerts and create immediately-resolved GATEWAY_ONLINE alert when gateway comes back online', async () => {
+        const openOfflineAlert: any = {
+          id: 'alert-gw-open',
+          gatewayId: mockGw.id,
+          type: AlertType.GATEWAY_OFFLINE,
+          severity: AlertSeverity.HIGH,
+          message: 'Gateway offline',
+          isResolved: false,
+          isAcknowledged: false,
+          resolutionNotes: null,
+        };
+        // find() for open GATEWAY_OFFLINE alerts
+        mockAlertRepo.find.mockResolvedValueOnce([openOfflineAlert]);
+        // find() for prior unresolved GATEWAY_ONLINE alerts (none)
+        mockAlertRepo.find.mockResolvedValueOnce([]);
+
+        const createdOnlineAlert = {
+          id: 'alert-gw-online',
+          gatewayId: mockGw.id,
+          binId: null,
+          type: AlertType.GATEWAY_ONLINE,
+          severity: AlertSeverity.LOW,
+          message: `Gateway "${mockGw.name}" (${mockGw.eui}) is back online in Daun Penh.`,
+          isResolved: true,
+          isAcknowledged: false,
+          triggeredAt: new Date(),
+          resolvedAt: new Date(),
+          resolutionNotes:
+            'Notification-only: gateway recovery event auto-resolved on creation.',
+        };
+        mockAlertRepo.create.mockReturnValue(createdOnlineAlert);
+        mockAlertRepo.save.mockImplementation(async (alert: any) => ({
+          ...alert,
+          gateway: mockGw,
+        }));
+
+        const result = await service.handleGatewayStatusChange(mockGw, true);
+
+        // Verify open offline alert was resolved
+        expect(openOfflineAlert.isResolved).toBe(true);
+        expect(openOfflineAlert.resolutionNotes).toContain(
+          'Auto-resolved: Gateway reconnected',
+        );
+        expect(mockAlertRepo.save).toHaveBeenCalledWith(openOfflineAlert);
+
+        // Verify alert:updated emitted for resolved offline alert
+        expect(mockWebsocketService.emitToSuperAdmins).toHaveBeenCalledWith(
+          'alert:updated',
+          expect.objectContaining({
+            id: openOfflineAlert.id,
+            isResolved: true,
+          }),
+        );
+        expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+          'Daun Penh',
+          'alert:updated',
+          expect.objectContaining({
+            id: openOfflineAlert.id,
+            isResolved: true,
+          }),
+        );
+
+        // Verify GATEWAY_ONLINE alert was created as immediately resolved
+        expect(result).toBeDefined();
+        expect(result?.type).toBe(AlertType.GATEWAY_ONLINE);
+        expect(result?.severity).toBe(AlertSeverity.LOW);
+        expect(mockAlertRepo.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            gatewayId: mockGw.id,
+            binId: null,
+            type: AlertType.GATEWAY_ONLINE,
+            severity: AlertSeverity.LOW,
+            isResolved: true,
+            resolutionNotes: expect.stringContaining('Notification-only'),
+          }),
+        );
+        expect(mockWebsocketService.emitToSuperAdmins).toHaveBeenCalledWith(
+          'alert:created',
+          expect.objectContaining({
+            gatewayId: mockGw.id,
+            type: AlertType.GATEWAY_ONLINE,
+            isResolved: true,
+          }),
+        );
+        expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+          'Daun Penh',
+          'alert:created',
+          expect.objectContaining({
+            gatewayId: mockGw.id,
+            type: AlertType.GATEWAY_ONLINE,
+            isResolved: true,
+          }),
+        );
+      });
+
+      it('should auto-resolve prior unresolved GATEWAY_ONLINE alerts during gateway flapping to prevent unbounded accumulation', async () => {
+        // Simulate a prior unresolved GATEWAY_ONLINE alert from a previous reconnect
+        const priorOnlineAlert: any = {
+          id: 'alert-gw-prior-online',
+          gatewayId: mockGw.id,
+          type: AlertType.GATEWAY_ONLINE,
+          severity: AlertSeverity.LOW,
+          message: 'Gateway is back online',
+          isResolved: false,
+          isAcknowledged: false,
+          resolutionNotes: null,
+        };
+
+        // find() for open GATEWAY_OFFLINE alerts (none)
+        mockAlertRepo.find.mockResolvedValueOnce([]);
+        // find() for prior unresolved GATEWAY_ONLINE alerts
+        mockAlertRepo.find.mockResolvedValueOnce([priorOnlineAlert]);
+
+        const createdOnlineAlert = {
+          id: 'alert-gw-new-online',
+          gatewayId: mockGw.id,
+          binId: null,
+          type: AlertType.GATEWAY_ONLINE,
+          severity: AlertSeverity.LOW,
+          isResolved: true,
+          triggeredAt: new Date(),
+          resolvedAt: new Date(),
+        };
+        mockAlertRepo.create.mockReturnValue(createdOnlineAlert);
+        mockAlertRepo.save.mockImplementation(async (alert: any) => ({
+          ...alert,
+          gateway: mockGw,
+        }));
+
+        await service.handleGatewayStatusChange(mockGw, true);
+
+        // Verify prior GATEWAY_ONLINE alert was auto-resolved
+        expect(priorOnlineAlert.isResolved).toBe(true);
+        expect(priorOnlineAlert.resolutionNotes).toContain(
+          'superseded by a newer gateway recovery event',
+        );
+        expect(mockAlertRepo.save).toHaveBeenCalledWith(priorOnlineAlert);
+      });
+
+      it('should auto-resolve open offline alert but suppress GATEWAY_ONLINE alert if gatewayOnlineAlert setting is false', async () => {
+        mockSettingsService.getCategory.mockResolvedValueOnce({
+          values: {
+            gatewayOfflineAlert: true,
+            gatewayOnlineAlert: false,
+            notifySuperAdminGatewayAlerts: true,
+            notifySubAdminGatewayAlerts: true,
+          },
+        });
+        const openOfflineAlert: any = {
+          id: 'alert-gw-open',
+          gatewayId: mockGw.id,
+          type: AlertType.GATEWAY_OFFLINE,
+          isResolved: false,
+          isAcknowledged: false,
+          resolutionNotes: null,
+        };
+        mockAlertRepo.find.mockResolvedValueOnce([openOfflineAlert]);
+        // find() for prior unresolved GATEWAY_ONLINE alerts
+        mockAlertRepo.find.mockResolvedValueOnce([]);
+
+        const result = await service.handleGatewayStatusChange(mockGw, true);
+
+        expect(openOfflineAlert.isResolved).toBe(true);
+        expect(result).toBeNull();
+        expect(mockAlertRepo.create).not.toHaveBeenCalled();
+      });
+
+      it('should respect notifySuperAdminGatewayAlerts and notifySubAdminGatewayAlerts flags', async () => {
+        mockSettingsService.getCategory.mockResolvedValueOnce({
+          values: {
+            gatewayOfflineAlert: true,
+            gatewayOnlineAlert: true,
+            notifySuperAdminGatewayAlerts: false,
+            notifySubAdminGatewayAlerts: true,
+          },
+        });
+        mockAlertRepo.findOne.mockResolvedValueOnce(null);
+        mockAlertRepo.create.mockReturnValue({
+          id: 'alert-gw-offline-no-super',
+          gatewayId: mockGw.id,
+          binId: null,
+          type: AlertType.GATEWAY_OFFLINE,
+          severity: AlertSeverity.HIGH,
+          triggeredAt: new Date(),
+        });
+        mockAlertRepo.save.mockResolvedValue({
+          id: 'alert-gw-offline-no-super',
+          gatewayId: mockGw.id,
+          binId: null,
+          type: AlertType.GATEWAY_OFFLINE,
+          severity: AlertSeverity.HIGH,
+          triggeredAt: new Date(),
+          gateway: mockGw,
+        });
+
+        await service.handleGatewayStatusChange(mockGw, false);
+
+        expect(mockWebsocketService.emitToSuperAdmins).not.toHaveBeenCalled();
+        expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+          'Daun Penh',
+          'alert:created',
+          expect.anything(),
+        );
+      });
+    });
+
+    describe('resolve & acknowledge for Gateway Alerts', () => {
+      it('should allow SUB_ADMIN in same district to resolve gateway alert', async () => {
+        const mockGwAlert = {
+          id: 'alert-gw-1',
+          type: AlertType.GATEWAY_OFFLINE,
+          gatewayId: 'gw-1',
+          binId: null,
+          isResolved: false,
+          isAcknowledged: false,
+        };
+
+        mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockGwAlert });
+        mockManager.findOne.mockResolvedValueOnce({
+          id: 'gw-1',
+          district: 'Daun Penh',
+          locationName: 'Daun Penh Station',
+          deletedAt: null,
+        });
+        mockManager.findOneOrFail.mockResolvedValueOnce({
+          ...mockGwAlert,
+          isResolved: true,
+          resolvedBy: mockSubAdminUser.userId,
+          gateway: { district: 'Daun Penh' },
+        });
+
+        const result = await service.resolve('alert-gw-1', mockSubAdminUser, {
+          resolutionNotes: 'Gateway antenna fixed',
+        });
+
+        expect(result.isResolved).toBe(true);
+        expect(mockManager.save).toHaveBeenCalled();
+        expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+          'Daun Penh',
+          'alert:updated',
+          expect.objectContaining({ id: 'alert-gw-1', isResolved: true }),
+        );
+      });
+
+      it('should throw ForbiddenException if SUB_ADMIN attempts to resolve gateway alert outside district', async () => {
+        const mockGwAlert = {
+          id: 'alert-gw-outside',
+          type: AlertType.GATEWAY_OFFLINE,
+          gatewayId: 'gw-outside',
+          binId: null,
+          isResolved: false,
+        };
+
+        mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockGwAlert });
+        mockManager.findOne.mockResolvedValueOnce({
+          id: 'gw-outside',
+          district: 'Sen Sok',
+          locationName: 'Building B, Sen Sok',
+          deletedAt: null,
+        });
+
+        await expect(
+          service.resolve('alert-gw-outside', mockSubAdminUser),
+        ).rejects.toThrow(ForbiddenException);
+      });
+
+      it('should throw NotFoundException if OWNER attempts to resolve gateway alert', async () => {
+        const mockGwAlert = {
+          id: 'alert-gw-owner-resolve',
+          type: AlertType.GATEWAY_OFFLINE,
+          gatewayId: 'gw-1',
+          binId: null,
+          isResolved: false,
+        };
+
+        mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockGwAlert });
+
+        await expect(
+          service.resolve('alert-gw-owner-resolve', mockOwnerUser),
+        ).rejects.toThrow(NotFoundException);
+      });
+
+      it('should throw BadRequestException if resolving alert for soft-deleted gateway', async () => {
+        const mockGwAlert = {
+          id: 'alert-gw-deleted',
+          type: AlertType.GATEWAY_OFFLINE,
+          gatewayId: 'gw-deleted',
+          binId: null,
+          isResolved: false,
+        };
+
+        mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockGwAlert });
+        mockManager.findOne.mockResolvedValueOnce({
+          id: 'gw-deleted',
+          deletedAt: new Date(),
+        });
+
+        await expect(
+          service.resolve('alert-gw-deleted', mockSuperAdminUser),
+        ).rejects.toThrow(BadRequestException);
+      });
+
+      it('should allow SUB_ADMIN in same district to acknowledge gateway alert', async () => {
+        const mockGwAlert = {
+          id: 'alert-gw-ack',
+          type: AlertType.GATEWAY_OFFLINE,
+          gatewayId: 'gw-1',
+          binId: null,
+          isAcknowledged: false,
+        };
+
+        mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockGwAlert });
+        mockManager.findOne.mockResolvedValueOnce({
+          id: 'gw-1',
+          district: 'Daun Penh',
+          locationName: 'Station 1, Daun Penh',
+          deletedAt: null,
+        });
+        mockManager.findOneOrFail.mockResolvedValueOnce({
+          ...mockGwAlert,
+          isAcknowledged: true,
+          acknowledgedBy: mockSubAdminUser.userId,
+          gateway: { district: 'Daun Penh' },
+        });
+
+        const result = await service.acknowledge(
+          'alert-gw-ack',
+          mockSubAdminUser,
+          {
+            note: 'Investigating power supply',
+          },
+        );
+
+        expect(result.isAcknowledged).toBe(true);
+        expect(mockManager.save).toHaveBeenCalled();
+        expect(mockWebsocketService.emitToDistrict).toHaveBeenCalledWith(
+          'Daun Penh',
+          'alert:updated',
+          expect.objectContaining({ id: 'alert-gw-ack', isAcknowledged: true }),
+        );
+      });
+
+      it('should throw ForbiddenException if SUB_ADMIN attempts to acknowledge gateway alert outside district', async () => {
+        const mockGwAlert = {
+          id: 'alert-gw-ack-outside',
+          type: AlertType.GATEWAY_OFFLINE,
+          gatewayId: 'gw-outside',
+          binId: null,
+          isAcknowledged: false,
+        };
+
+        mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockGwAlert });
+        mockManager.findOne.mockResolvedValueOnce({
+          id: 'gw-outside',
+          district: 'Sen Sok',
+          locationName: 'Building B, Sen Sok',
+          deletedAt: null,
+        });
+
+        await expect(
+          service.acknowledge('alert-gw-ack-outside', mockSubAdminUser),
+        ).rejects.toThrow(ForbiddenException);
+      });
+
+      it('should throw NotFoundException if OWNER attempts to acknowledge gateway alert', async () => {
+        const mockGwAlert = {
+          id: 'alert-gw-owner-ack',
+          type: AlertType.GATEWAY_OFFLINE,
+          gatewayId: 'gw-1',
+          binId: null,
+          isAcknowledged: false,
+        };
+
+        mockQueryBuilder.getOne.mockResolvedValueOnce({ ...mockGwAlert });
+
+        await expect(
+          service.acknowledge('alert-gw-owner-ack', mockOwnerUser),
+        ).rejects.toThrow(NotFoundException);
+      });
+    });
+
+    describe('bulkResolve with gatewayId', () => {
+      it('should bulk resolve alerts for a gatewayId', async () => {
+        mockAlertRepo.find.mockResolvedValue([]);
+        mockQueryBuilder.getMany.mockResolvedValue([
+          { id: 'alert-gw-1', gatewayId: 'gw-1' },
+          { id: 'alert-gw-2', gatewayId: 'gw-1' },
+        ]);
+        mockAlertRepo.update.mockResolvedValue({ affected: 2 });
+
+        const res = await service.bulkResolve(
+          {
+            gatewayId: 'gw-1',
+            resolutionNotes: 'Gateways restored',
+          },
+          mockSuperAdminUser,
+        );
+
+        expect(res.resolvedCount).toBe(2);
+        expect(mockQueryBuilder.andWhere).toHaveBeenCalledWith(
+          'alert.gatewayId = :gatewayId',
+          { gatewayId: 'gw-1' },
+        );
+      });
     });
   });
 });

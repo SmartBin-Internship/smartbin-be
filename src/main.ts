@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { SwaggerModule } from '@nestjs/swagger';
@@ -11,6 +12,15 @@ import { configureTrustProxy } from './config/proxy.config';
 import { swaggerConfig } from './config/swagger.config';
 
 async function bootstrap() {
+  const logger = new Logger('Bootstrap');
+
+  process.on('unhandledRejection', (reason: unknown) => {
+    logger.error(
+      `Unhandled Promise Rejection: ${reason instanceof Error ? reason.message : String(reason)}`,
+      reason instanceof Error ? reason.stack : undefined,
+    );
+  });
+
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.enableCors({ origin: true });
   app.useGlobalPipes(new ValidationPipe());
