@@ -64,6 +64,17 @@ export class ChirpstackMqttService
     return val?.trim().toLowerCase() === 'true';
   }
 
+  /**
+   * Whether the operator has explicitly opted into anonymous (unauthenticated) MQTT connections.
+   * Must be set to 'true' intentionally; any other value is treated as false.
+   */
+  private isAnonymousAllowed(): boolean {
+    const val = this.configService.get<string>(
+      'CHIRPSTACK_MQTT_ALLOW_ANONYMOUS',
+    );
+    return val?.trim().toLowerCase() === 'true';
+  }
+
   private getBrokerUrl(): string | undefined {
     return (
       this.configService.get<string>('CHIRPSTACK_MQTT_BROKER_URL')?.trim() ||
@@ -89,33 +100,42 @@ export class ChirpstackMqttService
   /**
    * Configures a stable and durable client ID per replica.
    * Persistent sessions (clean: false) require the client ID to remain stable across
-   * reconnects and process restarts (systemd, PM2, container restarts) for the same replica
-   * so the broker can correlate the subscription and replay unacknowledged/queued QoS 1 uplinks.
+   * container, Pod, and process replacements for the same replica so the broker can
+   * correlate the subscription and replay unacknowledged/queued QoS 1 uplinks.
    *
-   * When no explicit CHIRPSTACK_MQTT_CLIENT_ID is configured, the ID is derived
-   * from a durable per-replica identity (hostname / Pod name / PM2 cluster instance) WITHOUT process.pid.
-   * Omitting PID ensures that a process restart does not create a new orphaned broker session,
-   * preserving queued messages.
+   * In containerized environments (Docker, Kubernetes Deployments), container IDs and
+   * random Pod names change across restarts and rollouts. Deriving client IDs from
+   * ephemeral hostnames causes broker-queued messages in persistent sessions to be orphaned.
    *
-   * If an explicit CHIRPSTACK_MQTT_CLIENT_ID template is supplied with ${HOSTNAME} or ${INSTANCE_ID},
-   * they are automatically resolved to preserve per-replica uniqueness.
+   * Resolution order:
+   * 1. Configured CHIRPSTACK_MQTT_CLIENT_ID (with template expansion for ${STATEFULSET_ORDINAL},
+   *    ${POD_ORDINAL}, ${ORDINAL}, ${INSTANCE_ID}, ${NODE_APP_INSTANCE}, ${HOSTNAME}).
+   * 2. StatefulSet ordinal (STATEFULSET_ORDINAL, POD_ORDINAL, ORDINAL, REPLICA_INDEX).
+   * 3. Durable deployment instance (INSTANCE_ID, NODE_APP_INSTANCE, pm_id).
+   * 4. Kubernetes StatefulSet pod name (e.g. "smartbin-be-0", where the pod name is durable across recreations).
+   * 5. Stable default fallback ("smartbin-backend-subscriber"), ensuring container replacements on a single replica
+   *    reconnect with the exact same ID instead of deriving ephemeral Docker container IDs.
    */
   getClientId(): string {
     const configured = this.configService
       .get<string>('CHIRPSTACK_MQTT_CLIENT_ID')
       ?.trim();
-    const rawHostname =
-      process.env.POD_NAME || os.hostname() || 'smartbin-replica';
-    const hostname =
-      rawHostname.replace(/[^a-zA-Z0-9-]/g, '-').slice(0, 23) ||
-      'smartbin-replica';
+
+    const ordinal =
+      process.env.STATEFULSET_ORDINAL ||
+      process.env.POD_ORDINAL ||
+      process.env.ORDINAL ||
+      process.env.REPLICA_INDEX;
 
     const instance =
       process.env.NODE_APP_INSTANCE ||
       process.env.INSTANCE_ID ||
       process.env.pm_id;
-    const durableInstanceSuffix =
-      instance && /^[a-zA-Z0-9_-]+$/.test(instance) ? `-${instance}` : '';
+
+    const rawHostname = os.hostname() || 'smartbin-host';
+    const hostname =
+      rawHostname.replace(/[^a-zA-Z0-9-]/g, '-').slice(0, 23) ||
+      'smartbin-host';
 
     if (configured) {
       if (configured.includes('${PID}') || configured.includes('$PID')) {
@@ -123,18 +143,53 @@ export class ChirpstackMqttService
           'Configured CHIRPSTACK_MQTT_CLIENT_ID contains ${PID}. Process IDs change across restarts, causing broker-queued messages in persistent sessions to be stranded.',
         );
       }
+      if (
+        configured.includes('${HOSTNAME}') ||
+        configured.includes('$HOSTNAME')
+      ) {
+        this.logger.warn(
+          'Configured CHIRPSTACK_MQTT_CLIENT_ID contains ${HOSTNAME}. In containerized deployments (Docker / Kubernetes Deployments), hostnames change across container recreation, stranding broker-queued messages. Prefer ${STATEFULSET_ORDINAL} or ${INSTANCE_ID}.',
+        );
+      }
       return configured
+        .replace(/\${?STATEFULSET_ORDINAL}?/gi, ordinal || '0')
+        .replace(/\${?POD_ORDINAL}?/gi, ordinal || '0')
+        .replace(/\${?ORDINAL}?/gi, ordinal || '0')
+        .replace(/\${?INSTANCE_ID}?/gi, instance || ordinal || '0')
+        .replace(/\${?NODE_APP_INSTANCE}?/gi, instance || '0')
         .replace(/\${?HOSTNAME}?/gi, hostname)
-        .replace(/\${?INSTANCE_ID}?/gi, instance || '0')
         .replace(/\${?PID}?/gi, String(process.pid));
     }
 
-    // Generate a durable per-replica fallback identity:
-    // Uses hostname (Kubernetes Pod name, container ID, or machine host) and
-    // durable cluster instance (PM2 NODE_APP_INSTANCE) without PID.
-    // This ensures client ID remains stable across process/systemd/PM2 restarts
-    // so persistent sessions (clean: false) reliably resume and receive queued QoS 1 messages.
-    return `smartbin-sub-${hostname}${durableInstanceSuffix}`;
+    // Unset CHIRPSTACK_MQTT_CLIENT_ID: derive a durable per-replica identity.
+    // 1. Check for durable StatefulSet ordinal or replica index
+    if (ordinal && /^[a-zA-Z0-9_-]+$/.test(ordinal)) {
+      return `smartbin-sub-${ordinal}`;
+    }
+
+    // 2. Check for durable deployment/cluster instance ID (e.g. PM2, ECS task index)
+    if (instance && /^[a-zA-Z0-9_-]+$/.test(instance)) {
+      return `smartbin-sub-${instance}`;
+    }
+
+    // 3. Check for Kubernetes StatefulSet pod name (e.g. "smartbin-be-0")
+    // StatefulSet pod names are deterministic and durable across pod restarts/rollouts.
+    const podName = process.env.POD_NAME?.trim();
+    if (podName && /^[a-zA-Z0-9._-]+-\d+$/.test(podName)) {
+      return `smartbin-sub-${podName}`;
+    }
+
+    // 4. Fallback to a stable default subscriber ID.
+    // We intentionally DO NOT derive from ephemeral os.hostname() (Docker container ID)
+    // or ephemeral Deployment pod names (smartbin-be-79f6bb788d-abcde) because those change
+    // when a container or Pod is replaced, stranding broker-queued QoS 1 messages.
+    this.logger.warn(
+      'CHIRPSTACK_MQTT_CLIENT_ID is not configured and no durable replica ordinal (STATEFULSET_ORDINAL, INSTANCE_ID) was detected. ' +
+        'Using default stable client ID "smartbin-backend-subscriber". ' +
+        'For containerized multi-replica deployments with persistent sessions (clean: false), configure a stable per-replica client ID ' +
+        '(e.g. CHIRPSTACK_MQTT_CLIENT_ID="smartbin-sub-${STATEFULSET_ORDINAL}") to ensure queued messages are preserved across container replacements.',
+    );
+    return 'smartbin-backend-subscriber';
   }
 
   /**
@@ -249,8 +304,21 @@ export class ChirpstackMqttService
       ?.trim();
 
     if (!username || !password) {
+      if (!this.isAnonymousAllowed()) {
+        // Fail fast: do not connect to a broker without credentials unless the operator
+        // has explicitly opted in to anonymous mode via CHIRPSTACK_MQTT_ALLOW_ANONYMOUS=true.
+        // On a broker that permits anonymous clients, an unauthenticated connection would
+        // accept forged payloads published under the wildcard topic, bypassing all auth.
+        this.logger.error(
+          'ChirpStack MQTT credentials (CHIRPSTACK_MQTT_USERNAME / CHIRPSTACK_MQTT_PASSWORD) are not set. ' +
+            'Refusing to connect to avoid unauthenticated ingestion. ' +
+            'To intentionally allow anonymous connections, set CHIRPSTACK_MQTT_ALLOW_ANONYMOUS=true.',
+        );
+        return;
+      }
       this.logger.warn(
-        'ChirpStack MQTT credentials are not set. Ensure deployment-provided secrets are supplied.',
+        'ChirpStack MQTT credentials are not set. CHIRPSTACK_MQTT_ALLOW_ANONYMOUS=true is set — ' +
+          'connecting in anonymous mode. Ensure the broker restricts publish/subscribe access.',
       );
     }
 
@@ -379,8 +447,10 @@ export class ChirpstackMqttService
   /**
    * Process a QoS 1/2 MQTT message with bounded retries before acknowledging.
    * On success: calls cb(null, 0) to send PUBACK (Reason Code 0: Success).
-   * On error (exhausted retries): calls cb(lastError) to fail acknowledgment WITHOUT sending PUBACK.
-   * This leaves the message unacknowledged on the broker, enabling redelivery upon reconnection.
+   * On error (exhausted retries): calls cb(lastError) to fail acknowledgment WITHOUT sending PUBACK,
+   * then forces a client reconnect so the broker redelivers the unacknowledged message once
+   * the downstream infrastructure (e.g. database) recovers — rather than leaving it stuck
+   * indefinitely on a healthy long-lived TCP connection.
    */
   async handleIncomingMessageWithRetry(
     topic: string,
@@ -410,16 +480,29 @@ export class ChirpstackMqttService
     }
 
     // All bounded retries exhausted: do NOT send terminal success PUBACK.
-    // Propagating lastError prevents PUBACK transmission, leaving message unacknowledged for broker redelivery.
-    this.logger.error(
-      `Failed to process MQTT message on topic "${topic}" after ${maxRetries} attempts: ${lastError?.message}. Message left unacknowledged for broker redelivery.`,
-    );
-    cb(
+    // Propagating lastError prevents PUBACK transmission, leaving message unacknowledged on the broker.
+    const exhaustedError =
       lastError ||
-        new Error(
-          `Failed to process MQTT message on topic "${topic}" after ${maxRetries} attempts`,
-        ),
+      new Error(
+        `Failed to process MQTT message on topic "${topic}" after ${maxRetries} attempts`,
+      );
+    this.logger.error(
+      `Failed to process MQTT message on topic "${topic}" after ${maxRetries} attempts: ${exhaustedError.message}. ` +
+        'Forcing MQTT reconnect so broker redelivers the unacknowledged message after infrastructure recovery.',
     );
+    cb(exhaustedError);
+
+    // Force a reconnect: end the current connection so the MQTT client's built-in
+    // reconnect logic re-establishes the session.  On a persistent session (clean: false)
+    // the broker keeps the unacknowledged QoS 1 message in the unacked map and redelivers
+    // it (with dup=true) as soon as the client reconnects and resubscribes — regardless
+    // of how healthy the previous TCP connection was.
+    if (this.client) {
+      this.logger.warn(
+        'Forcing MQTT client reconnect after retry exhaustion to trigger broker redelivery.',
+      );
+      this.client.reconnect();
+    }
   }
 
   /**

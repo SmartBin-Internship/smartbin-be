@@ -55,6 +55,7 @@ describe('ChirpstackMqttService', () => {
         if (typeof cb === 'function') cb(null, [{ topic, qos: 1 }]);
       }),
       end: jest.fn(),
+      reconnect: jest.fn(),
     };
 
     (mqtt.connect as jest.Mock).mockReturnValue(mockMqttClient);
@@ -173,6 +174,8 @@ describe('ChirpstackMqttService', () => {
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return 'mqtt://lora-dev.saatwash.com:1883';
+        if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'test_user';
+        if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'test_pass';
         return undefined;
       });
       service.onApplicationBootstrap();
@@ -248,7 +251,7 @@ describe('ChirpstackMqttService', () => {
       expect(status.isConnected).toBe(false);
     });
 
-    it('should generate a durable replica-unique client ID without PID when CHIRPSTACK_MQTT_CLIENT_ID is not set', () => {
+    it('should return stable default "smartbin-backend-subscriber" when CHIRPSTACK_MQTT_CLIENT_ID is not set and no ordinal is present, ignoring ephemeral container hostnames', () => {
       mockConfigService.get.mockImplementation((key: string) => {
         // Do NOT return a value for CLIENT_ID so the fallback is used
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
@@ -256,11 +259,17 @@ describe('ChirpstackMqttService', () => {
           return 'mqtts://lora-dev.saatwash.com:8883';
         return undefined;
       });
-      (os.hostname as jest.Mock).mockReturnValue('my-host-abc');
+      // Ephemeral Docker container IDs
+      (os.hostname as jest.Mock).mockReturnValue('container-id-aaa111');
       const id1 = service.getClientId();
-      // Must be durable hostname fallback without process PID
-      expect(id1).toBe('smartbin-sub-my-host-abc');
-      expect(id1).not.toMatch(/-\d+$/);
+      expect(id1).toBe('smartbin-backend-subscriber');
+
+      // Container replacement: Docker generates a new ephemeral container hostname
+      (os.hostname as jest.Mock).mockReturnValue('container-id-bbb222');
+      const id2 = service.getClientId();
+      // Must remain identical to resume persistent broker session
+      expect(id2).toBe('smartbin-backend-subscriber');
+      expect(id2).toBe(id1);
 
       // Verify durability across simulated process restart (new PID)
       const originalPid = process.pid;
@@ -269,8 +278,8 @@ describe('ChirpstackMqttService', () => {
           value: originalPid + 9999,
           configurable: true,
         });
-        const id2 = service.getClientId();
-        expect(id2).toBe(id1); // Must remain identical across restarts
+        const id3 = service.getClientId();
+        expect(id3).toBe(id1); // Must remain identical across restarts
       } finally {
         Object.defineProperty(process, 'pid', {
           value: originalPid,
@@ -279,23 +288,81 @@ describe('ChirpstackMqttService', () => {
       }
     });
 
-    it('should include durable instance suffix when PM2 or cluster instance is set', () => {
+    it('should derive durable client ID from STATEFULSET_ORDINAL or POD_ORDINAL when CHIRPSTACK_MQTT_CLIENT_ID is not set', () => {
       mockConfigService.get.mockImplementation((key: string) => {
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return 'mqtts://lora-dev.saatwash.com:8883';
         return undefined;
       });
-      (os.hostname as jest.Mock).mockReturnValue('my-host-abc');
+
+      const prevOrdinal = process.env.STATEFULSET_ORDINAL;
+      try {
+        process.env.STATEFULSET_ORDINAL = '0';
+        expect(service.getClientId()).toBe('smartbin-sub-0');
+
+        delete process.env.STATEFULSET_ORDINAL;
+        process.env.POD_ORDINAL = '2';
+        expect(service.getClientId()).toBe('smartbin-sub-2');
+      } finally {
+        if (prevOrdinal !== undefined) {
+          process.env.STATEFULSET_ORDINAL = prevOrdinal;
+        } else {
+          delete process.env.STATEFULSET_ORDINAL;
+        }
+        delete process.env.POD_ORDINAL;
+      }
+    });
+
+    it('should derive durable client ID from INSTANCE_ID or NODE_APP_INSTANCE when CHIRPSTACK_MQTT_CLIENT_ID is not set', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return 'mqtts://lora-dev.saatwash.com:8883';
+        return undefined;
+      });
+
       const prevInstance = process.env.NODE_APP_INSTANCE;
       try {
         process.env.NODE_APP_INSTANCE = '1';
-        expect(service.getClientId()).toBe('smartbin-sub-my-host-abc-1');
+        expect(service.getClientId()).toBe('smartbin-sub-1');
+
+        delete process.env.NODE_APP_INSTANCE;
+        process.env.INSTANCE_ID = 'worker-node-2';
+        expect(service.getClientId()).toBe('smartbin-sub-worker-node-2');
       } finally {
         if (prevInstance !== undefined) {
           process.env.NODE_APP_INSTANCE = prevInstance;
         } else {
           delete process.env.NODE_APP_INSTANCE;
+        }
+        delete process.env.INSTANCE_ID;
+      }
+    });
+
+    it('should derive durable client ID from Kubernetes StatefulSet POD_NAME when CHIRPSTACK_MQTT_CLIENT_ID is not set', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return 'mqtts://lora-dev.saatwash.com:8883';
+        return undefined;
+      });
+
+      const prevPodName = process.env.POD_NAME;
+      try {
+        // StatefulSet pod names are deterministic and end with an ordinal (e.g. smartbin-be-0)
+        process.env.POD_NAME = 'smartbin-be-0';
+        expect(service.getClientId()).toBe('smartbin-sub-smartbin-be-0');
+
+        // Ephemeral Deployment pod names (with random replica hash) should NOT be used directly as client ID;
+        // they fall back to stable default to avoid stranding messages across rollouts
+        process.env.POD_NAME = 'smartbin-be-79f6bb788d-abcde';
+        expect(service.getClientId()).toBe('smartbin-backend-subscriber');
+      } finally {
+        if (prevPodName !== undefined) {
+          process.env.POD_NAME = prevPodName;
+        } else {
+          delete process.env.POD_NAME;
         }
       }
     });
@@ -305,18 +372,34 @@ describe('ChirpstackMqttService', () => {
       expect(service.getClientId()).toBe('smartbin-backend-subscriber');
     });
 
-    it('should resolve ${HOSTNAME} and ${INSTANCE_ID} in configured client ID for deployment templates', () => {
+    it('should resolve ${STATEFULSET_ORDINAL}, ${ORDINAL}, ${INSTANCE_ID}, and ${HOSTNAME} in configured client ID template', () => {
       mockConfigService.get.mockImplementation((key: string) => {
         if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') {
-          return 'smartbin-sub-${HOSTNAME}-${INSTANCE_ID}';
+          return 'smartbin-sub-${STATEFULSET_ORDINAL}-${INSTANCE_ID}';
         }
         return undefined;
       });
-      (os.hostname as jest.Mock).mockReturnValue('k8s-pod-node1');
-      expect(service.getClientId()).toBe('smartbin-sub-k8s-pod-node1-0');
+      const prevOrdinal = process.env.STATEFULSET_ORDINAL;
+      const prevInstance = process.env.INSTANCE_ID;
+      try {
+        process.env.STATEFULSET_ORDINAL = '3';
+        process.env.INSTANCE_ID = 'replica-3';
+        expect(service.getClientId()).toBe('smartbin-sub-3-replica-3');
+      } finally {
+        if (prevOrdinal !== undefined) {
+          process.env.STATEFULSET_ORDINAL = prevOrdinal;
+        } else {
+          delete process.env.STATEFULSET_ORDINAL;
+        }
+        if (prevInstance !== undefined) {
+          process.env.INSTANCE_ID = prevInstance;
+        } else {
+          delete process.env.INSTANCE_ID;
+        }
+      }
     });
 
-    it('should warn when configured client ID contains ephemeral ${PID}', () => {
+    it('should warn when configured client ID contains ephemeral ${PID} or ${HOSTNAME}', () => {
       const warnSpy = jest.spyOn((service as any).logger, 'warn');
       mockConfigService.get.mockImplementation((key: string) => {
         if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') {
@@ -327,6 +410,17 @@ describe('ChirpstackMqttService', () => {
       service.getClientId();
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining('contains ${PID}'),
+      );
+
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') {
+          return 'smartbin-sub-${HOSTNAME}';
+        }
+        return undefined;
+      });
+      service.getClientId();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('contains ${HOSTNAME}'),
       );
     });
 
