@@ -27,8 +27,21 @@ class EmbeddedMqttBroker {
         dup: boolean;
         retain: boolean;
       }>;
+      unacked: Map<
+        number,
+        {
+          cmd: 'publish';
+          topic: string;
+          payload: Buffer;
+          qos: 1;
+          messageId: number;
+          dup: boolean;
+          retain: boolean;
+        }
+      >;
     }
   >();
+  public receivedPubacks: any[] = [];
   private nextMsgId = 100;
 
   constructor() {
@@ -66,28 +79,44 @@ class EmbeddedMqttBroker {
             clean: packet.clean,
             subscriptions: new Map(),
             queue: [],
+            unacked: new Map(),
           };
           this.sessions.set(clientIdentifier!, session);
         }
 
-        // Return CONNACK
+        // Return MQTT 5 CONNACK
         socket.write(
-          mqttPacket.generate({
-            cmd: 'connack',
-            returnCode: 0,
-            sessionPresent,
-          }),
+          mqttPacket.generate(
+            {
+              cmd: 'connack',
+              reasonCode: 0,
+              returnCode: 0,
+              sessionPresent,
+            },
+            { protocolVersion: 5 },
+          ),
         );
 
-        // If reconnecting with persistent session, deliver queued QoS 1 messages
-        if (sessionPresent && session && session.queue.length > 0) {
+        // If reconnecting with persistent session, deliver unacked and queued QoS 1 messages
+        if (sessionPresent && session) {
           const clientSession = session;
           setTimeout(() => {
             if (clientIdentifier && this.sockets.has(clientIdentifier)) {
+              for (const unackedMsg of clientSession.unacked.values()) {
+                socket.write(
+                  mqttPacket.generate(
+                    { ...unackedMsg, dup: true },
+                    { protocolVersion: 5 },
+                  ),
+                );
+              }
               while (clientSession.queue.length > 0) {
                 const queuedMsg = clientSession.queue.shift();
                 if (queuedMsg) {
-                  socket.write(mqttPacket.generate(queuedMsg));
+                  clientSession.unacked.set(queuedMsg.messageId, queuedMsg);
+                  socket.write(
+                    mqttPacket.generate(queuedMsg, { protocolVersion: 5 }),
+                  );
                 }
               }
             }
@@ -106,14 +135,24 @@ class EmbeddedMqttBroker {
         }
 
         socket.write(
-          mqttPacket.generate({
-            cmd: 'suback',
-            messageId: packet.messageId,
-            granted: packet.subscriptions.map(() => 1),
-          }),
+          mqttPacket.generate(
+            {
+              cmd: 'suback',
+              messageId: packet.messageId,
+              granted: packet.subscriptions.map(() => 1),
+            },
+            { protocolVersion: 5 },
+          ),
         );
       } else if (packet.cmd === 'puback') {
         // Subscriber acknowledged receipt of QoS 1 message
+        this.receivedPubacks.push(packet);
+        if (clientIdentifier) {
+          const session = this.sessions.get(clientIdentifier);
+          if (session) {
+            session.unacked.delete(packet.messageId);
+          }
+        }
       }
     });
   }
@@ -153,7 +192,10 @@ class EmbeddedMqttBroker {
       };
 
       if (socket && !socket.destroyed) {
-        socket.write(mqttPacket.generate(msg));
+        if (!session.clean && qos > 0) {
+          session.unacked.set(msg.messageId, msg);
+        }
+        socket.write(mqttPacket.generate(msg, { protocolVersion: 5 }));
       } else if (!session.clean && qos > 0) {
         // Queue QoS 1 event for persistent subscriber across reconnection
         session.queue.push(msg);
@@ -367,5 +409,92 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
 
     // Message was permanently lost due to clean session
     expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
+  });
+
+  it('INTEGRATION: unacknowledged QoS 1 message is redelivered on reconnect after processing failure (no premature PUBACK)', async () => {
+    const clientId = 'smartbin-subscriber-retry-redelivery-test';
+    broker.receivedPubacks = [];
+
+    // 1. Initial state: DB fails with deadlock/outage
+    let shouldFail = true;
+    mockIotService = {
+      handleChirpstackEvent: jest.fn().mockImplementation(() => {
+        if (shouldFail) {
+          return Promise.reject(new Error('Simulated DB deadlock / outage'));
+        }
+        return Promise.resolve({
+          status: 'acknowledged',
+          message: 'Processed',
+        });
+      }),
+    };
+
+    const mockConfigService = {
+      get: jest.fn((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_TOPIC')
+          return 'application/+/device/+/event/+';
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') return clientId;
+        if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'false'; // persistent session
+        if (key === 'CHIRPSTACK_MQTT_QOS') return '1';
+        if (key === 'CHIRPSTACK_MQTT_SESSION_EXPIRY_INTERVAL_SECONDS')
+          return '86400';
+        if (key === 'CHIRPSTACK_MQTT_RECONNECT_PERIOD_MS') return '150';
+        if (key === 'CHIRPSTACK_MQTT_MAX_RETRIES') return '2';
+        if (key === 'CHIRPSTACK_MQTT_RETRY_DELAY_MS') return '10';
+        return undefined;
+      }),
+    };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        ChirpstackMqttService,
+        { provide: ConfigService, useValue: mockConfigService },
+        { provide: IotService, useValue: mockIotService },
+      ],
+    }).compile();
+
+    service = module.get<ChirpstackMqttService>(ChirpstackMqttService);
+    service.onApplicationBootstrap();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(service.getStatus().isConnected).toBe(true);
+
+    // 2. Broker publishes QoS 1 message
+    const redeliveryDevEui = '0080e115061b9999';
+    const topic = `application/smartbin/device/${redeliveryDevEui}/event/up`;
+    broker.publish(
+      topic,
+      Buffer.from(
+        JSON.stringify({
+          deduplicationId: 'dedup-fail-redeliver-001',
+          devEui: redeliveryDevEui,
+          object: { fillLevel: 45 },
+        }),
+      ),
+      1,
+    );
+
+    // Wait for retries to fail
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Verify retries occurred but NO PUBACK was sent to the broker
+    expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(2); // 2 bounded retries
+    expect(broker.receivedPubacks.length).toBe(0);
+
+    // 3. Database recovers
+    shouldFail = false;
+
+    // 4. Simulate network interruption / reconnect
+    broker.dropClient(clientId);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // Client reconnects automatically via reconnect period (150ms)
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    // 5. Verify the broker redelivered the unacknowledged message and it was successfully ingested and PUBACKed!
+    expect(broker.receivedPubacks.length).toBe(1);
+    expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(3); // 2 initial failed + 1 successful on redelivery
   });
 });

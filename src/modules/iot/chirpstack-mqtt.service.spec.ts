@@ -130,6 +130,7 @@ describe('ChirpstackMqttService', () => {
       expect(mqtt.connect).toHaveBeenCalledWith(
         'mqtts://lora-dev.saatwash.com:8883',
         expect.objectContaining({
+          protocolVersion: 5,
           clientId: 'smartbin-backend-subscriber',
           clean: false,
           username: 'test_user',
@@ -242,6 +243,7 @@ describe('ChirpstackMqttService', () => {
       expect(status.brokerUrl).toBe('mqtts://lora-dev.saatwash.com:8883');
       expect(status.clientId).toBe('smartbin-backend-subscriber');
       expect(status.clean).toBe(false);
+      expect(status.protocolVersion).toBe(5);
       expect(status.sessionExpiryInterval).toBe(86400);
       expect(status.isConnected).toBe(false);
     });
@@ -264,6 +266,17 @@ describe('ChirpstackMqttService', () => {
     it('should return the configured client ID verbatim when CHIRPSTACK_MQTT_CLIENT_ID is set', () => {
       // mockConfigService already returns 'smartbin-backend-subscriber' for CLIENT_ID
       expect(service.getClientId()).toBe('smartbin-backend-subscriber');
+    });
+
+    it('should resolve ${HOSTNAME} in configured client ID for deployment templates', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') {
+          return 'smartbin-sub-${HOSTNAME}';
+        }
+        return undefined;
+      });
+      (os.hostname as jest.Mock).mockReturnValue('k8s-pod-node1');
+      expect(service.getClientId()).toBe('smartbin-sub-k8s-pod-node1');
     });
   });
 
@@ -344,11 +357,12 @@ describe('ChirpstackMqttService', () => {
         >;
       }
 
-      it('should call cb() only AFTER handleChirpstackEvent resolves (PUBACK ordering)', async () => {
+      it('should call cb(null, 0) only AFTER handleChirpstackEvent resolves (PUBACK ordering)', async () => {
         let resolveProcessing!: () => void;
-        const processingPromise = new Promise<void>(
-          (resolve) => (resolveProcessing = resolve),
-        );
+        const processingPromise = new Promise<any>((resolve) => {
+          resolveProcessing = () =>
+            resolve({ status: 'acknowledged', message: 'Processed' });
+        });
         mockIotService.handleChirpstackEvent.mockReturnValueOnce(
           processingPromise,
         );
@@ -358,7 +372,7 @@ describe('ChirpstackMqttService', () => {
         // Trigger customHandleAcks (simulates MQTT.js delivering a QoS 1 message)
         service.onApplicationBootstrap();
         const ackHandler = getAckHandler();
-        ackHandler(topic, sampleBuffer, {}, cb);
+        ackHandler(topic, sampleBuffer, { qos: 1 }, cb);
 
         // cb() must NOT be called before processing finishes
         await Promise.resolve(); // flush microtask queue
@@ -367,32 +381,89 @@ describe('ChirpstackMqttService', () => {
         // Unblock the processing promise (simulates DB commit)
         resolveProcessing();
         await processingPromise;
-        // .catch().finally() each consume one microtask tick; flush them all
-        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
 
-        // Now cb() must have been called — broker receives PUBACK
-        expect(cb).toHaveBeenCalledTimes(1);
+        // Now cb() must have been called with success PUBACK (null, 0)
+        expect(cb).toHaveBeenCalledWith(null, 0);
       });
 
-      it('should call cb() even when handleChirpstackEvent rejects (processing failure)', async () => {
-        mockIotService.handleChirpstackEvent.mockRejectedValueOnce(
-          new Error('DB transaction failed'),
-        );
+      it('should propagate processing error to cb(err) and NOT send success PUBACK when handleChirpstackEvent fails', async () => {
+        const dbError = new Error('DB transaction deadlock');
+        mockIotService.handleChirpstackEvent.mockRejectedValue(dbError);
 
         const cb = jest.fn();
 
         service.onApplicationBootstrap();
         const ackHandler = getAckHandler();
-        ackHandler(topic, sampleBuffer, {}, cb);
+        ackHandler(topic, sampleBuffer, { qos: 1 }, cb);
 
-        // Allow rejection and .finally() to propagate
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        // Allow bounded retries (3 attempts with fast 10ms test backoff) to complete
+        await new Promise((resolve) => setTimeout(resolve, 80));
 
-        // cb() is still called (best-effort PUBACK) so the client isn't stalled;
-        // the error is logged and can trigger alerting/dead-letter analysis.
-        expect(cb).toHaveBeenCalledTimes(1);
+        // cb(err) must be called with the error — never success PUBACK
+        expect(cb).toHaveBeenCalledWith(dbError);
+        expect(cb).not.toHaveBeenCalledWith(null, 0);
+        expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(3); // bounded retries (3 attempts)
+      });
+
+      it('should succeed after transient retry when handleChirpstackEvent initially fails then succeeds', async () => {
+        mockIotService.handleChirpstackEvent
+          .mockRejectedValueOnce(new Error('Deadlock'))
+          .mockResolvedValueOnce({
+            status: 'acknowledged',
+            message: 'Processed',
+          });
+
+        const cb = jest.fn();
+
+        service.onApplicationBootstrap();
+        const ackHandler = getAckHandler();
+        ackHandler(topic, sampleBuffer, { qos: 1 }, cb);
+
+        // Wait for retry to execute and succeed
+        await new Promise((resolve) => setTimeout(resolve, 40));
+
+        // cb(null, 0) called after retry succeeds
+        expect(cb).toHaveBeenCalledWith(null, 0);
+        expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(2);
+      });
+
+      it('should process QoS 1 messages exactly once and ignore them in subsequent message event listener', async () => {
+        service.onApplicationBootstrap();
+        const ackHandler = getAckHandler();
+
+        const cb = jest.fn();
+        ackHandler(topic, sampleBuffer, { qos: 1 }, cb);
+
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        expect(cb).toHaveBeenCalledWith(null, 0);
+        expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(1);
+
+        // Simulate MQTT.js emitting the 'message' event after customHandleAcks calls cb(null, 0)
+        eventCallbacks['message'](topic, sampleBuffer, { qos: 1 });
+
+        // Must still be 1 (ignored in 'message' event listener to prevent duplicate processing)
+        expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(1);
+      });
+
+      it('should process QoS 0 messages in message event listener', async () => {
+        service.onApplicationBootstrap();
+
+        eventCallbacks['message'](topic, sampleBuffer, { qos: 0 });
+
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(1);
+      });
+
+      it('should rethrow error from handleIncomingMessage on processing failure', async () => {
+        mockIotService.handleChirpstackEvent.mockRejectedValueOnce(
+          new Error('Connection terminated'),
+        );
+
+        await expect(
+          service.handleIncomingMessage(topic, sampleBuffer),
+        ).rejects.toThrow('Connection terminated');
       });
 
       it('QoS 0 message event handler should not throw even with no ack callback', async () => {
@@ -402,7 +473,7 @@ describe('ChirpstackMqttService', () => {
         await expect(
           new Promise<void>((resolve, reject) => {
             try {
-              eventCallbacks['message'](topic, sampleBuffer);
+              eventCallbacks['message'](topic, sampleBuffer, { qos: 0 });
               resolve();
             } catch (e) {
               reject(e instanceof Error ? e : new Error(String(e)));

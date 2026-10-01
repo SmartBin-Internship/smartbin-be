@@ -84,29 +84,35 @@ export class ChirpstackMqttService
   }
 
   /**
-   * Configures a stable and unique client ID.
+   * Configures a stable and unique client ID per replica.
    * Persistent sessions (clean: false) require the client ID to remain stable across
-   * reconnects and process restarts so the broker can correlate the subscription and
+   * reconnects for the same replica so the broker can correlate the subscription and
    * replay unacknowledged QoS 1 uplinks.
    *
-   * When no explicit CHIRPSTACK_MQTT_CLIENT_ID is configured the ID is made unique
-   * per replica by appending the hostname and PID. This prevents multiple replicas
-   * from sharing the same ID, which would cause the broker to disconnect each
-   * replica as the next one connects (continuous reconnect loop).
+   * When no explicit CHIRPSTACK_MQTT_CLIENT_ID is configured, the ID is derived
+   * uniquely per replica by appending the hostname and process PID. This prevents multiple
+   * replicas from sharing the same ID, which would cause the broker to evict sibling
+   * replicas in a continuous reconnect loop.
+   * If an explicit CHIRPSTACK_MQTT_CLIENT_ID template is supplied with ${HOSTNAME} or ${PID},
+   * they are automatically resolved to preserve per-replica uniqueness.
    */
   getClientId(): string {
     const configured = this.configService
       .get<string>('CHIRPSTACK_MQTT_CLIENT_ID')
       ?.trim();
-    if (configured) {
-      return configured;
-    }
-    // Generate a replica-unique fallback: hostname + PID ensures each process
-    // gets its own MQTT session even when horizontally scaled.
     const hostname = os
       .hostname()
       .replace(/[^a-zA-Z0-9-]/g, '-')
       .slice(0, 23);
+
+    if (configured) {
+      return configured
+        .replace(/\${?HOSTNAME}?/gi, hostname)
+        .replace(/\${?PID}?/gi, String(process.pid));
+    }
+
+    // Generate a replica-unique fallback: hostname + PID ensures each process
+    // gets its own MQTT session even when horizontally scaled.
     return `smartbin-sub-${hostname}-${process.pid}`;
   }
 
@@ -148,6 +154,45 @@ export class ChirpstackMqttService
   }
 
   /**
+   * MQTT protocol version (default: 5 for MQTT 5.0).
+   * MQTT 5.0 is required for customHandleAcks to defer PUBACK until durable DB ingestion completes.
+   */
+  getProtocolVersion(): 5 | 4 | 3 {
+    const val = parseInt(
+      this.configService
+        .get<string>('CHIRPSTACK_MQTT_PROTOCOL_VERSION')
+        ?.trim() || '5',
+      10,
+    );
+    return val === 3 || val === 4 ? val : 5;
+  }
+
+  /**
+   * Maximum bounded retry attempts for failed incoming QoS 1 messages before rejecting PUBACK (default: 3).
+   */
+  getMaxRetries(): number {
+    const val = parseInt(
+      this.configService.get<string>('CHIRPSTACK_MQTT_MAX_RETRIES')?.trim() ||
+        '3',
+      10,
+    );
+    return isNaN(val) || val < 1 ? 3 : val;
+  }
+
+  /**
+   * Initial retry delay in milliseconds for failed message handling (default: 200ms, or 10ms in test environment).
+   */
+  getRetryDelayMs(): number {
+    const val = parseInt(
+      this.configService
+        .get<string>('CHIRPSTACK_MQTT_RETRY_DELAY_MS')
+        ?.trim() || (process.env.NODE_ENV === 'test' ? '10' : '200'),
+      10,
+    );
+    return isNaN(val) || val < 0 ? 0 : val;
+  }
+
+  /**
    * Connect to the MQTT broker and subscribe to the configured topic.
    */
   connectMqtt(brokerUrl: string) {
@@ -186,6 +231,7 @@ export class ChirpstackMqttService
     const cleanSession = this.isCleanSession();
     const sessionExpiryInterval = this.getSessionExpiryInterval();
     const reconnectPeriod = this.getReconnectPeriod();
+    const protocolVersion = this.getProtocolVersion();
     const rejectUnauthorized =
       this.configService
         .get<string>('CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED')
@@ -193,41 +239,35 @@ export class ChirpstackMqttService
         .toLowerCase() !== 'false';
 
     this.logger.log(
-      `Connecting to ChirpStack MQTT broker: ${brokerUrl} (clientId: "${clientId}", clean: ${cleanSession}, TLS: ${isTls})...`,
+      `Connecting to ChirpStack MQTT broker: ${brokerUrl} (clientId: "${clientId}", clean: ${cleanSession}, TLS: ${isTls}, protocolVersion: ${protocolVersion})...`,
     );
     this.isConnecting = true;
 
     try {
       const options: mqtt.IClientOptions = {
+        protocolVersion,
         clientId,
         clean: cleanSession,
         reconnectPeriod,
         connectTimeout: 10000,
         keepalive: 30,
         rejectUnauthorized,
-        // customHandleAcks replaces the standard 'message' event for QoS 1/2 messages.
+        // customHandleAcks replaces the standard 'message' event for QoS 1/2 messages in MQTT 5.
         // MQTT.js calls this handler with a `cb` that sends PUBACK when invoked.
-        // We defer cb() until handleChirpstackEvent() settles so the broker only
-        // marks the message acknowledged after durable processing — not before.
+        // We defer cb() until handleIncomingMessageWithRetry() finishes DB ingestion so the broker only
+        // marks the message acknowledged after durable persistence — not before.
+        // If downstream ingestion fails, cb(err) is called so no successful PUBACK is sent.
         customHandleAcks: (
           receivedTopic: string,
           payloadBuffer: Buffer,
           _packet: mqtt.IPublishPacket,
           cb: (error: Error | number, code?: number) => void,
         ) => {
-          this.handleIncomingMessage(receivedTopic, payloadBuffer)
-            .catch((err: unknown) => {
-              const msg = err instanceof Error ? err.message : String(err);
-              this.logger.error(
-                `Unhandled error processing MQTT message on topic "${receivedTopic}": ${msg}`,
-              );
-            })
-            .finally(() => {
-              // Acknowledge only after processing completes (success or failure).
-              // MQTT 3.1.1 has no NACK; we acknowledge to prevent infinite redelivery
-              // loops, but the error is logged for alerting/dead-letter analysis.
-              cb(null as unknown as Error);
-            });
+          void this.handleIncomingMessageWithRetry(
+            receivedTopic,
+            payloadBuffer,
+            cb,
+          );
         },
         properties: {
           sessionExpiryInterval,
@@ -250,9 +290,7 @@ export class ChirpstackMqttService
           `Connected to ChirpStack MQTT broker (clientId: "${clientId}", clean: ${cleanSession}, sessionPresent: ${sessionPresent}). Subscribing to topic: "${topic}" (QoS: ${qos})`,
         );
 
-        // customHandleAcks: true defers QoS 1 PUBACK until our handler calls done().
-        // This ensures the broker only marks the message as acknowledged after it has
-        // been durably processed, so unprocessed messages are redelivered on reconnect.
+        // Subscribing with QoS ensures the broker queues QoS 1 uplinks for persistent sessions.
         this.client?.subscribe(
           topic,
           { qos, nl: false, rap: false, rh: 0 },
@@ -288,8 +326,19 @@ export class ChirpstackMqttService
 
       // QoS 1/2 messages are handled via customHandleAcks (see IClientOptions above).
       // QoS 0 messages still fire the standard 'message' event; handle them too.
-      this.client.on('message', (receivedTopic, payloadBuffer) => {
-        void this.handleIncomingMessage(receivedTopic, payloadBuffer);
+      // Messages with QoS > 0 are ignored here to avoid duplicate processing when customHandleAcks acknowledges.
+      this.client.on('message', (receivedTopic, payloadBuffer, packet) => {
+        if (packet && packet.qos > 0) {
+          return;
+        }
+        this.handleIncomingMessage(receivedTopic, payloadBuffer).catch(
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logger.error(
+              `Error processing QoS 0 MQTT message on topic "${receivedTopic}": ${msg}`,
+            );
+          },
+        );
       });
     } catch (err: unknown) {
       this.isConnecting = false;
@@ -299,35 +348,95 @@ export class ChirpstackMqttService
   }
 
   /**
+   * Process a QoS 1/2 MQTT message with bounded retries before acknowledging.
+   * On success: calls cb(null, 0) to send PUBACK (Reason Code 0: Success).
+   * On error (exhausted retries): calls cb(lastError) to fail acknowledgment WITHOUT sending PUBACK.
+   * This leaves the message unacknowledged on the broker, enabling redelivery upon reconnection.
+   */
+  async handleIncomingMessageWithRetry(
+    topic: string,
+    payloadBuffer: Buffer,
+    cb: (error: Error | number, code?: number) => void,
+  ): Promise<void> {
+    const maxRetries = this.getMaxRetries();
+    const retryDelay = this.getRetryDelayMs();
+    let lastError: Error | null = null;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        await this.handleIncomingMessage(topic, payloadBuffer);
+        // Telemetry successfully persisted: acknowledge to broker
+        cb(null as unknown as Error, 0);
+        return;
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt < maxRetries) {
+          const delay = retryDelay * attempt;
+          this.logger.warn(
+            `Transient failure processing MQTT message on topic "${topic}" (attempt ${attempt}/${maxRetries}): ${lastError.message}. Retrying in ${delay}ms...`,
+          );
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+    }
+
+    // All bounded retries exhausted: do NOT send terminal success PUBACK.
+    // Propagating lastError prevents PUBACK transmission, leaving message unacknowledged for broker redelivery.
+    this.logger.error(
+      `Failed to process MQTT message on topic "${topic}" after ${maxRetries} attempts: ${lastError?.message}. Message left unacknowledged for broker redelivery.`,
+    );
+    cb(
+      lastError ||
+        new Error(
+          `Failed to process MQTT message on topic "${topic}" after ${maxRetries} attempts`,
+        ),
+    );
+  }
+
+  /**
    * Handle an incoming MQTT message from ChirpStack.
+   * Throws on downstream/persistence failures (e.g. database error) so callers
+   * can perform bounded retry and conditionally acknowledge.
    */
   async handleIncomingMessage(
     topic: string,
     payloadBuffer: Buffer,
   ): Promise<void> {
+    const rawText = payloadBuffer.toString('utf-8');
+    if (!rawText || !rawText.trim()) {
+      this.logger.warn(`Received empty MQTT payload on topic: ${topic}`);
+      return;
+    }
+
+    let payload: ChirpStackUplinkDto;
     try {
-      const rawText = payloadBuffer.toString('utf-8');
-      if (!rawText || !rawText.trim()) {
-        this.logger.warn(`Received empty MQTT payload on topic: ${topic}`);
-        return;
-      }
-
-      const payload = JSON.parse(rawText) as ChirpStackUplinkDto;
-      const { eventType, devEui } = this.parseTopic(topic);
-
-      // Safeguard: Ensure devEui is available if present in topic but omitted from payload
-      if (devEui && !payload.devEui && !payload.deviceInfo?.devEui) {
-        payload.devEui = devEui;
-      }
-
-      const extractedDevEui =
-        devEui || payload.devEui || payload.deviceInfo?.devEui || 'unknown';
-
-      this.logger.log(
-        `[MQTT Ingest] Event: "${eventType}" | Topic: "${topic}" | DevEUI: "${extractedDevEui}"`,
+      payload = JSON.parse(rawText) as ChirpStackUplinkDto;
+    } catch (parseErr: unknown) {
+      const msg =
+        parseErr instanceof Error ? parseErr.message : String(parseErr);
+      this.logger.error(
+        `Failed to parse MQTT message payload as JSON on topic "${topic}": ${msg}. Dropping unparseable payload.`,
       );
+      return;
+    }
 
-      // Pass directly to the unified IotService handler
+    const { eventType, devEui } = this.parseTopic(topic);
+
+    // Safeguard: Ensure devEui is available if present in topic but omitted from payload
+    if (devEui && !payload.devEui && !payload.deviceInfo?.devEui) {
+      payload.devEui = devEui;
+    }
+
+    const extractedDevEui =
+      devEui || payload.devEui || payload.deviceInfo?.devEui || 'unknown';
+
+    this.logger.log(
+      `[MQTT Ingest] Event: "${eventType}" | Topic: "${topic}" | DevEUI: "${extractedDevEui}"`,
+    );
+
+    // Pass directly to the unified IotService handler.
+    // Propagate errors (e.g. DB transaction deadlock, connection error) so caller can retry/refuse ack.
+    try {
       await this.iotService.handleChirpstackEvent(eventType, payload);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -336,6 +445,7 @@ export class ChirpstackMqttService
         `Failed to process MQTT message on topic "${topic}": ${msg}`,
         stack,
       );
+      throw err;
     }
   }
 
@@ -401,6 +511,7 @@ export class ChirpstackMqttService
     topic: string;
     clientId: string;
     clean: boolean;
+    protocolVersion: number;
     sessionExpiryInterval: number;
     isConnected: boolean;
     isConnecting: boolean;
@@ -411,6 +522,7 @@ export class ChirpstackMqttService
       topic: this.getTopic(),
       clientId: this.getClientId(),
       clean: this.isCleanSession(),
+      protocolVersion: this.getProtocolVersion(),
       sessionExpiryInterval: this.getSessionExpiryInterval(),
       isConnected: this.client?.connected || false,
       isConnecting: this.isConnecting,
