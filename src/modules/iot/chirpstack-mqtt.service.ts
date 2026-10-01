@@ -522,7 +522,27 @@ export class ChirpstackMqttService
 
     let payload: ChirpStackUplinkDto;
     try {
-      payload = JSON.parse(rawText) as ChirpStackUplinkDto;
+      const parsed: unknown = JSON.parse(rawText);
+
+      // Guard: JSON.parse accepts null, arrays, strings, and numbers — none of which
+      // are valid ChirpStack uplink objects.  Accessing properties on these values
+      // throws at runtime and, because the error propagates through the retry wrapper,
+      // the ACK is refused and the broker redelivers the same poison message forever.
+      // Apply a terminal invalid-message policy: log and drop without rethrowing.
+      if (
+        parsed === null ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed)
+      ) {
+        this.logger.error(
+          `Received a valid JSON MQTT payload that is not a plain object on topic "${topic}" ` +
+            `(got ${Array.isArray(parsed) ? 'array' : String(parsed)}). ` +
+            `Dropping malformed message to prevent poison-message reconnect loop.`,
+        );
+        return;
+      }
+
+      payload = parsed;
     } catch (parseErr: unknown) {
       const msg =
         parseErr instanceof Error ? parseErr.message : String(parseErr);

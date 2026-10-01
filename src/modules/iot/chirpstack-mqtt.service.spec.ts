@@ -518,6 +518,17 @@ describe('ChirpstackMqttService', () => {
       expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
     });
 
+    it('should safely drop and acknowledge non-object JSON payloads (null, arrays, primitives) without crashing', async () => {
+      const topic = 'application/app-1/device/0102030405060708/event/up';
+      for (const nonObject of ['null', '[]', '"text"', '42', 'true']) {
+        await expect(
+          service.handleIncomingMessage(topic, Buffer.from(nonObject)),
+        ).resolves.not.toThrow();
+      }
+
+      expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
+    });
+
     describe('QoS 1 acknowledgement ordering (customHandleAcks)', () => {
       const topic = 'application/app-1/device/0102030405060708/event/up';
       const sampleBuffer = Buffer.from(
