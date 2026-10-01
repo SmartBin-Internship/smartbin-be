@@ -42,6 +42,7 @@ class EmbeddedMqttBroker {
     }
   >();
   public receivedPubacks: any[] = [];
+  public rejectSubscriptions = false;
   private nextMsgId = 100;
 
   constructor() {
@@ -134,12 +135,13 @@ class EmbeddedMqttBroker {
           );
         }
 
+        const grantCode = this.rejectSubscriptions ? 128 : 1;
         socket.write(
           mqttPacket.generate(
             {
               cmd: 'suback',
               messageId: packet.messageId,
-              granted: packet.subscriptions.map(() => 1),
+              granted: packet.subscriptions.map(() => grantCode),
             },
             { protocolVersion: 5 },
           ),
@@ -270,6 +272,7 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true'; // local test broker only
         if (key === 'CHIRPSTACK_MQTT_TOPIC')
           return 'application/+/device/+/event/+';
         if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') return clientId;
@@ -371,6 +374,7 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true'; // local test broker only
         if (key === 'CHIRPSTACK_MQTT_TOPIC')
           return 'application/+/device/+/event/+';
         if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') return clientId;
@@ -451,6 +455,7 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true'; // local test broker only
         if (key === 'CHIRPSTACK_MQTT_TOPIC')
           return 'application/+/device/+/event/+';
         if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') return clientId;
@@ -522,119 +527,118 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
     ).toBeGreaterThanOrEqual(3);
   });
 
-  it('INTEGRATION: default client ID (unset CHIRPSTACK_MQTT_CLIENT_ID) remains durable across container replacement and receives queued QoS 1 messages', async () => {
+  it('UNIT: getClientId() throws when CHIRPSTACK_MQTT_CLIENT_ID is unset, no durable ordinal is present, and clean: false (persistent session)', async () => {
+    // Finding 2 fix: refuse to start with a shared fallback client ID for persistent sessions.
+    // This prevents multiple replicas from inadvertently sharing the same client ID and causing
+    // continuous broker-eviction flap.
     mockIotService = {
-      handleChirpstackEvent: jest.fn().mockResolvedValue({
-        status: 'acknowledged',
-        message: 'Processed',
-      }),
+      handleChirpstackEvent: jest.fn().mockResolvedValue({ status: 'ok' }),
     };
 
-    // Config with CHIRPSTACK_MQTT_CLIENT_ID UNSET (the documented default)
     const mockConfigService = {
       get: jest.fn((key: string) => {
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return `mqtt://127.0.0.1:${brokerPort}`;
-        if (key === 'CHIRPSTACK_MQTT_TOPIC')
-          return 'application/+/device/+/event/+';
-        // Note: CHIRPSTACK_MQTT_CLIENT_ID is intentionally undefined to use the default ID
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true';
+        // CHIRPSTACK_MQTT_CLIENT_ID intentionally absent
         if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'false'; // persistent session
-        if (key === 'CHIRPSTACK_MQTT_QOS') return '1';
-        if (key === 'CHIRPSTACK_MQTT_SESSION_EXPIRY_INTERVAL_SECONDS')
-          return '86400';
-        if (key === 'CHIRPSTACK_MQTT_RECONNECT_PERIOD_MS') return '150';
         if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'testuser';
         if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'testpass';
         return undefined;
       }),
     };
 
-    const prevPodName = process.env.POD_NAME;
-    try {
-      // 1. Container 1 starts up with ephemeral Deployment Pod name
-      process.env.POD_NAME = 'smartbin-be-79f6bb788d-first1';
-
-      const module1: TestingModule = await Test.createTestingModule({
-        providers: [
-          ChirpstackMqttService,
-          { provide: ConfigService, useValue: mockConfigService },
-          { provide: IotService, useValue: mockIotService },
-        ],
-      }).compile();
-
-      const service1 = module1.get<ChirpstackMqttService>(
+    const m = await Test.createTestingModule({
+      providers: [
         ChirpstackMqttService,
-      );
-      service1.onApplicationBootstrap();
+        { provide: ConfigService, useValue: mockConfigService },
+        { provide: IotService, useValue: mockIotService },
+      ],
+    }).compile();
 
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(service1.getStatus().isConnected).toBe(true);
+    const prevOrdinal = process.env.STATEFULSET_ORDINAL;
+    const prevInstance = process.env.INSTANCE_ID;
+    const prevPod = process.env.POD_NAME;
+    try {
+      // Ensure no durable identity env-vars are present
+      delete process.env.STATEFULSET_ORDINAL;
+      delete process.env.POD_ORDINAL;
+      delete process.env.ORDINAL;
+      delete process.env.REPLICA_INDEX;
+      delete process.env.INSTANCE_ID;
+      delete process.env.NODE_APP_INSTANCE;
+      delete process.env.pm_id;
+      delete process.env.POD_NAME;
 
-      const defaultClientId = service1.getClientId();
-      expect(defaultClientId).toBe('smartbin-backend-subscriber');
-      // Crucial: Client ID must NOT contain PID so it survives process restarts
-      expect(defaultClientId).not.toMatch(new RegExp(`-${process.pid}$`));
+      const svc = m.get<ChirpstackMqttService>(ChirpstackMqttService);
 
-      // 2. Simulate container 1 termination (e.g. rolling update or crash)
-      // Disconnect gracefully so broker maintains clean: false session
-      service1.disconnect(false);
-      await new Promise((resolve) => setTimeout(resolve, 60));
-
-      // 3. While subscriber is down during rollout, broker receives and queues QoS 1 uplink
-      const restartDevEui = '0080e115061b8888';
-      const restartTopic = `application/smartbin/device/${restartDevEui}/event/up`;
-      const restartPayload = {
-        deduplicationId: 'dedup-restart-recovery-001',
-        time: new Date().toISOString(),
-        devEui: restartDevEui,
-        object: { fillLevel: 77 },
-      };
-
-      broker.publish(
-        restartTopic,
-        Buffer.from(JSON.stringify(restartPayload)),
-        1,
+      // getClientId() must throw for persistent sessions with no stable ID source
+      expect(() => svc.getClientId()).toThrow(
+        'CHIRPSTACK_MQTT_CLIENT_ID is not configured',
       );
 
-      // Verify message has not been handled yet (subscriber is down)
-      expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
+      // getStatus() must NOT throw (it catches internally and returns '<unconfigured>')
+      const status = svc.getStatus();
+      expect(status.clientId).toBe('<unconfigured>');
+      expect(status.isConnected).toBe(false);
 
-      // 4. Replacement Container 2 starts up with a DIFFERENT ephemeral pod name / container ID
-      process.env.POD_NAME = 'smartbin-be-79f6bb788d-replaced99';
-
-      const module2: TestingModule = await Test.createTestingModule({
-        providers: [
-          ChirpstackMqttService,
-          { provide: ConfigService, useValue: mockConfigService },
-          { provide: IotService, useValue: mockIotService },
-        ],
-      }).compile();
-
-      service = module2.get<ChirpstackMqttService>(ChirpstackMqttService);
-      // Verify Replacement Container 2 uses the exact same durable client ID as Container 1
-      expect(service.getClientId()).toBe(defaultClientId);
-
-      service.onApplicationBootstrap();
-
-      // Wait for connection and replay of queued messages from the persistent session
-      await new Promise((resolve) => setTimeout(resolve, 350));
-
-      // 5. Verify the broker delivered the message queued during the outage to the replacement container!
-      expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledWith(
-        'up',
-        expect.objectContaining({
-          deduplicationId: 'dedup-restart-recovery-001',
-          devEui: restartDevEui,
-          object: expect.objectContaining({ fillLevel: 77 }),
-        }),
-      );
+      // onApplicationBootstrap() must not crash the process; connectMqtt catches the error
+      svc.onApplicationBootstrap();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(svc.getStatus().isConnected).toBe(false);
     } finally {
-      if (prevPodName !== undefined) {
-        process.env.POD_NAME = prevPodName;
-      } else {
-        delete process.env.POD_NAME;
-      }
+      if (prevOrdinal !== undefined)
+        process.env.STATEFULSET_ORDINAL = prevOrdinal;
+      if (prevInstance !== undefined) process.env.INSTANCE_ID = prevInstance;
+      if (prevPod !== undefined) process.env.POD_NAME = prevPod;
+    }
+  });
+
+  it('UNIT: getClientId() returns transient fallback and emits warning when CHIRPSTACK_MQTT_CLIENT_ID is unset and clean: true (clean session)', async () => {
+    // With a clean session there is no per-replica broker queue, so a shared fallback ID is
+    // safe (clean sessions are destroyed on disconnect and re-established fresh on reconnect).
+    const mockConfigService = {
+      get: jest.fn((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true';
+        // CHIRPSTACK_MQTT_CLIENT_ID intentionally absent
+        if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'testuser';
+        if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'testpass';
+        return undefined;
+      }),
+    };
+
+    const m = await Test.createTestingModule({
+      providers: [
+        ChirpstackMqttService,
+        { provide: ConfigService, useValue: mockConfigService },
+        { provide: IotService, useValue: { handleChirpstackEvent: jest.fn() } },
+      ],
+    }).compile();
+
+    const prevOrdinal = process.env.STATEFULSET_ORDINAL;
+    const prevPod = process.env.POD_NAME;
+    try {
+      delete process.env.STATEFULSET_ORDINAL;
+      delete process.env.POD_ORDINAL;
+      delete process.env.ORDINAL;
+      delete process.env.REPLICA_INDEX;
+      delete process.env.INSTANCE_ID;
+      delete process.env.NODE_APP_INSTANCE;
+      delete process.env.pm_id;
+      delete process.env.POD_NAME;
+
+      const svc = m.get<ChirpstackMqttService>(ChirpstackMqttService);
+      // Should return the stable fallback without throwing
+      expect(svc.getClientId()).toBe('smartbin-backend-subscriber');
+    } finally {
+      if (prevOrdinal !== undefined)
+        process.env.STATEFULSET_ORDINAL = prevOrdinal;
+      if (prevPod !== undefined) process.env.POD_NAME = prevPod;
     }
   });
 
@@ -651,6 +655,7 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true'; // local test broker only
         if (key === 'CHIRPSTACK_MQTT_TOPIC')
           return 'application/+/device/+/event/+';
         if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'false';
@@ -746,34 +751,33 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
     }
   });
 
-  it('UNIT: connectMqtt() aborts and does not call mqtt.connect when credentials are absent and anonymous mode is not enabled', () => {
+  it('UNIT: connectMqtt() aborts and does not call mqtt.connect when credentials are absent and anonymous mode is not enabled', async () => {
     const mockConfigService = {
       get: jest.fn((key: string) => {
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true'; // local test broker only
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') return 'test-no-creds-abort';
         // No CHIRPSTACK_MQTT_USERNAME, no CHIRPSTACK_MQTT_PASSWORD, no CHIRPSTACK_MQTT_ALLOW_ANONYMOUS
         return undefined;
       }),
     };
 
-    const module = Test.createTestingModule({
+    const m = await Test.createTestingModule({
       providers: [
         ChirpstackMqttService,
         { provide: ConfigService, useValue: mockConfigService },
         { provide: IotService, useValue: { handleChirpstackEvent: jest.fn() } },
       ],
-    });
+    }).compile();
 
-    // Synchronous build so we can call connectMqtt() directly
-    void module.compile().then((m) => {
-      const svc = m.get<ChirpstackMqttService>(ChirpstackMqttService);
-      svc.connectMqtt(`mqtt://127.0.0.1:${brokerPort}`);
-      // Service must not have established a client connection
-      expect(svc.getStatus().isConnected).toBe(false);
-      expect(svc.getStatus().isConnecting).toBe(false);
-      svc.disconnect(true);
-    });
+    const svc = m.get<ChirpstackMqttService>(ChirpstackMqttService);
+    svc.connectMqtt(`mqtt://127.0.0.1:${brokerPort}`);
+    // Service must not have established a client connection
+    expect(svc.getStatus().isConnected).toBe(false);
+    expect(svc.getStatus().isConnecting).toBe(false);
+    svc.disconnect(true);
   });
 
   it('UNIT: connectMqtt() proceeds when CHIRPSTACK_MQTT_ALLOW_ANONYMOUS=true and credentials are absent', async () => {
@@ -783,6 +787,7 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true'; // local test broker only
         if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') return clientId;
         if (key === 'CHIRPSTACK_MQTT_ALLOW_ANONYMOUS') return 'true';
         if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'true';
@@ -809,5 +814,135 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
 
     // With ALLOW_ANONYMOUS=true the client must have connected successfully
     expect(service.getStatus().isConnected).toBe(true);
+  });
+
+  it('INTEGRATION: malformed MQTT payload with numeric devEui is acknowledged and quarantined, preventing head-of-line blocking', async () => {
+    const clientId = 'smartbin-poison-msg-test';
+    const mockConfigService = {
+      get: jest.fn((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true'; // local test broker only
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') return clientId;
+        if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'false';
+        if (key === 'CHIRPSTACK_MQTT_QOS') return '1';
+        if (key === 'CHIRPSTACK_MQTT_RECONNECT_PERIOD_MS') return '150';
+        if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'testuser';
+        if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'testpass';
+        return undefined;
+      }),
+    };
+
+    const m = await Test.createTestingModule({
+      providers: [
+        ChirpstackMqttService,
+        { provide: ConfigService, useValue: mockConfigService },
+        { provide: IotService, useValue: mockIotService },
+      ],
+    }).compile();
+
+    service = m.get<ChirpstackMqttService>(ChirpstackMqttService);
+    service.onApplicationBootstrap();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(service.getStatus().isConnected).toBe(true);
+
+    broker.receivedPubacks = [];
+    mockIotService.handleChirpstackEvent.mockClear();
+
+    // 1. Publish malformed QoS 1 message (numeric devEui)
+    const malformedTopic = 'application/smartbin/device/malformed/event/up';
+    broker.publish(
+      malformedTopic,
+      Buffer.from(
+        JSON.stringify({ deduplicationId: 'poison-001', devEui: 12345 }),
+      ),
+      1,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Message must be acknowledged with PUBACK to remove it from broker session
+    expect(broker.receivedPubacks.length).toBe(1);
+    // Malformed message must NOT reach IotService
+    expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
+    // Subscriber must remain connected (no infinite reconnect loop)
+    expect(service.getStatus().isConnected).toBe(true);
+
+    // 2. Publish valid subsequent telemetry behind it
+    const validDevEui = '0080e115061bffff';
+    const validTopic = `application/smartbin/device/${validDevEui}/event/up`;
+    broker.publish(
+      validTopic,
+      Buffer.from(
+        JSON.stringify({
+          deduplicationId: 'valid-002',
+          devEui: validDevEui,
+          object: { fillLevel: 60, battery: 95 },
+        }),
+      ),
+      1,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Valid message must be processed successfully (head-of-line blocking resolved!)
+    expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(1);
+    expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledWith(
+      'up',
+      expect.objectContaining({
+        deduplicationId: 'valid-002',
+        devEui: validDevEui,
+      }),
+    );
+    expect(broker.receivedPubacks.length).toBe(2);
+  });
+
+  it('INTEGRATION: broker-rejected subscription (QoS 128) marks isSubscribed false and triggers controlled reconnect until broker ACL is restored', async () => {
+    const clientId = 'smartbin-acl-recovery-test';
+    // Reject subscription initially (simulating broker ACL denial)
+    broker.rejectSubscriptions = true;
+
+    const mockConfigService = {
+      get: jest.fn((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true'; // local test broker only
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') return clientId;
+        if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'false';
+        if (key === 'CHIRPSTACK_MQTT_QOS') return '1';
+        if (key === 'CHIRPSTACK_MQTT_RECONNECT_PERIOD_MS') return '150';
+        if (key === 'CHIRPSTACK_MQTT_SUBSCRIBE_RETRY_DELAY_MS') return '50';
+        if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'testuser';
+        if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'testpass';
+        return undefined;
+      }),
+    };
+
+    const m = await Test.createTestingModule({
+      providers: [
+        ChirpstackMqttService,
+        { provide: ConfigService, useValue: mockConfigService },
+        { provide: IotService, useValue: mockIotService },
+      ],
+    }).compile();
+
+    service = m.get<ChirpstackMqttService>(ChirpstackMqttService);
+    service.onApplicationBootstrap();
+
+    // Wait for connect and rejected subscribe
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(service.getStatus().isConnected).toBe(true);
+    expect(service.getStatus().isSubscribed).toBe(false);
+
+    // Operator fixes broker ACL
+    broker.rejectSubscriptions = false;
+
+    // Wait for controlled reconnect (50ms delay + 150ms reconnect period)
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    // Subscription must now be granted and active!
+    expect(service.getStatus().isSubscribed).toBe(true);
   });
 });

@@ -174,6 +174,9 @@ describe('ChirpstackMqttService', () => {
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return 'mqtt://lora-dev.saatwash.com:1883';
+        if (key === 'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID')
+          return 'smartbin-backend-subscriber';
         if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'test_user';
         if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'test_pass';
         return undefined;
@@ -185,12 +188,92 @@ describe('ChirpstackMqttService', () => {
       );
     });
 
-    it('should handle subscribe errors gracefully', () => {
+    it('should handle subscribe errors gracefully, mark isSubscribed false, and schedule controlled reconnect', async () => {
       mockMqttClient.subscribe = jest.fn((topic, opts, cb) => {
         if (typeof cb === 'function') cb(new Error('ACL denied'));
       });
       service.onApplicationBootstrap();
       expect(() => eventCallbacks['connect']()).not.toThrow();
+      expect(service.getStatus().isSubscribed).toBe(false);
+
+      // Reconnect scheduled with 10ms test backoff
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(mockMqttClient.reconnect).toHaveBeenCalledTimes(1);
+    });
+
+    it('should detect broker-rejected subscription (QoS 128 failure), mark isSubscribed false, and trigger controlled reconnect', async () => {
+      mockMqttClient.subscribe = jest.fn((topic, opts, cb) => {
+        if (typeof cb === 'function') {
+          cb(null, [{ topic, qos: 128 }]); // 128 = 0x80 Failure / rejected subscription
+        }
+      });
+      service.onApplicationBootstrap();
+      eventCallbacks['connect']({ sessionPresent: false });
+
+      expect(service.getStatus().isSubscribed).toBe(false);
+      expect(service.isSubscriptionActive()).toBe(false);
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(mockMqttClient.reconnect).toHaveBeenCalledTimes(1);
+    });
+
+    it('should detect MQTT 5 Not Authorized rejection (QoS 135 / 0x87), mark isSubscribed false, and trigger controlled reconnect', async () => {
+      mockMqttClient.subscribe = jest.fn((topic, opts, cb) => {
+        if (typeof cb === 'function') {
+          cb(null, [{ topic, qos: 135 }]); // 135 = 0x87 Not authorized (broker ACL denial)
+        }
+      });
+      service.onApplicationBootstrap();
+      eventCallbacks['connect']({ sessionPresent: false });
+
+      expect(service.getStatus().isSubscribed).toBe(false);
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(mockMqttClient.reconnect).toHaveBeenCalledTimes(1);
+    });
+
+    it('should mark isSubscribed as true when broker grants subscription with QoS < 128', () => {
+      mockMqttClient.subscribe = jest.fn((topic, opts, cb) => {
+        if (typeof cb === 'function') {
+          cb(null, [{ topic, qos: 1 }]);
+        }
+      });
+      service.onApplicationBootstrap();
+      eventCallbacks['connect']({ sessionPresent: false });
+
+      expect(service.getStatus().isSubscribed).toBe(true);
+      expect(service.isSubscriptionActive()).toBe(true);
+    });
+
+    it('should reset isSubscribed to false on disconnect, offline, close, and reconnect events', () => {
+      mockMqttClient.subscribe = jest.fn((topic, opts, cb) => {
+        if (typeof cb === 'function') cb(null, [{ topic, qos: 1 }]);
+      });
+
+      service.onApplicationBootstrap();
+      eventCallbacks['connect']({ sessionPresent: false });
+      expect(service.getStatus().isSubscribed).toBe(true);
+
+      eventCallbacks['offline']();
+      expect(service.getStatus().isSubscribed).toBe(false);
+
+      eventCallbacks['connect']({ sessionPresent: false });
+      expect(service.getStatus().isSubscribed).toBe(true);
+
+      eventCallbacks['close']();
+      expect(service.getStatus().isSubscribed).toBe(false);
+
+      eventCallbacks['connect']({ sessionPresent: false });
+      expect(service.getStatus().isSubscribed).toBe(true);
+
+      eventCallbacks['reconnect']();
+      expect(service.getStatus().isSubscribed).toBe(false);
+
+      eventCallbacks['connect']({ sessionPresent: false });
+      expect(service.getStatus().isSubscribed).toBe(true);
+
+      service.disconnect();
+      expect(service.getStatus().isSubscribed).toBe(false);
     });
 
     it('should not connect when disabled or missing broker URL', () => {
@@ -251,40 +334,64 @@ describe('ChirpstackMqttService', () => {
       expect(status.isConnected).toBe(false);
     });
 
-    it('should return stable default "smartbin-backend-subscriber" when CHIRPSTACK_MQTT_CLIENT_ID is not set and no ordinal is present, ignoring ephemeral container hostnames', () => {
+    it('should throw when CHIRPSTACK_MQTT_CLIENT_ID is not set, no durable ordinal is present, and session is persistent (clean: false)', () => {
       mockConfigService.get.mockImplementation((key: string) => {
-        // Do NOT return a value for CLIENT_ID so the fallback is used
+        // No CLIENT_ID, no CLEAN_SESSION (defaults to false = persistent)
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
         if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
           return 'mqtts://lora-dev.saatwash.com:8883';
         return undefined;
       });
-      // Ephemeral Docker container IDs
-      (os.hostname as jest.Mock).mockReturnValue('container-id-aaa111');
-      const id1 = service.getClientId();
-      expect(id1).toBe('smartbin-backend-subscriber');
 
-      // Container replacement: Docker generates a new ephemeral container hostname
-      (os.hostname as jest.Mock).mockReturnValue('container-id-bbb222');
-      const id2 = service.getClientId();
-      // Must remain identical to resume persistent broker session
-      expect(id2).toBe('smartbin-backend-subscriber');
-      expect(id2).toBe(id1);
-
-      // Verify durability across simulated process restart (new PID)
-      const originalPid = process.pid;
+      const savedOrdinal = process.env.STATEFULSET_ORDINAL;
+      const savedPod = process.env.POD_NAME;
       try {
-        Object.defineProperty(process, 'pid', {
-          value: originalPid + 9999,
-          configurable: true,
-        });
-        const id3 = service.getClientId();
-        expect(id3).toBe(id1); // Must remain identical across restarts
+        delete process.env.STATEFULSET_ORDINAL;
+        delete process.env.POD_ORDINAL;
+        delete process.env.ORDINAL;
+        delete process.env.REPLICA_INDEX;
+        delete process.env.INSTANCE_ID;
+        delete process.env.NODE_APP_INSTANCE;
+        delete process.env.pm_id;
+        delete process.env.POD_NAME;
+
+        expect(() => service.getClientId()).toThrow(
+          'CHIRPSTACK_MQTT_CLIENT_ID is not configured',
+        );
       } finally {
-        Object.defineProperty(process, 'pid', {
-          value: originalPid,
-          configurable: true,
-        });
+        if (savedOrdinal !== undefined)
+          process.env.STATEFULSET_ORDINAL = savedOrdinal;
+        if (savedPod !== undefined) process.env.POD_NAME = savedPod;
+      }
+    });
+
+    it('should return stable transient fallback when CHIRPSTACK_MQTT_CLIENT_ID is not set, no ordinal is present, and session is clean (clean: true)', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return 'mqtts://lora-dev.saatwash.com:8883';
+        if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'true';
+        return undefined;
+      });
+
+      const savedOrdinal = process.env.STATEFULSET_ORDINAL;
+      const savedPod = process.env.POD_NAME;
+      try {
+        delete process.env.STATEFULSET_ORDINAL;
+        delete process.env.POD_ORDINAL;
+        delete process.env.ORDINAL;
+        delete process.env.REPLICA_INDEX;
+        delete process.env.INSTANCE_ID;
+        delete process.env.NODE_APP_INSTANCE;
+        delete process.env.pm_id;
+        delete process.env.POD_NAME;
+
+        // Clean sessions have no per-replica broker queue, so a shared ID is safe
+        expect(service.getClientId()).toBe('smartbin-backend-subscriber');
+      } finally {
+        if (savedOrdinal !== undefined)
+          process.env.STATEFULSET_ORDINAL = savedOrdinal;
+        if (savedPod !== undefined) process.env.POD_NAME = savedPod;
       }
     });
 
@@ -354,10 +461,14 @@ describe('ChirpstackMqttService', () => {
         process.env.POD_NAME = 'smartbin-be-0';
         expect(service.getClientId()).toBe('smartbin-sub-smartbin-be-0');
 
-        // Ephemeral Deployment pod names (with random replica hash) should NOT be used directly as client ID;
-        // they fall back to stable default to avoid stranding messages across rollouts
+        // Ephemeral Deployment pod names (with random replica hash) do not match the
+        // StatefulSet pattern and therefore fall through to the persistent-session guard.
+        // Since CHIRPSTACK_MQTT_CLEAN_SESSION is unset (defaults false), getClientId()
+        // must throw rather than silently return a shared client ID.
         process.env.POD_NAME = 'smartbin-be-79f6bb788d-abcde';
-        expect(service.getClientId()).toBe('smartbin-backend-subscriber');
+        expect(() => service.getClientId()).toThrow(
+          'CHIRPSTACK_MQTT_CLIENT_ID is not configured',
+        );
       } finally {
         if (prevPodName !== undefined) {
           process.env.POD_NAME = prevPodName;
@@ -529,6 +640,86 @@ describe('ChirpstackMqttService', () => {
       expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
     });
 
+    it('should drop and acknowledge schema-invalid payloads (e.g. numeric devEui, numeric deduplicationId, malformed rxInfo) without calling IotService', async () => {
+      const topic = 'application/app-1/device/0102030405060708/event/up';
+      const malformedPayloads = [
+        { devEui: 123 },
+        { deduplicationId: 123 },
+        { deviceInfo: { devEui: 123 } },
+        { rxInfo: [{ gatewayId: 123 }] },
+        { adr: 'not-a-boolean' },
+      ];
+
+      for (const invalid of malformedPayloads) {
+        await expect(
+          service.handleIncomingMessage(
+            topic,
+            Buffer.from(JSON.stringify(invalid)),
+          ),
+        ).resolves.not.toThrow();
+      }
+
+      expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
+    });
+
+    /**
+     * Retrieve the customHandleAcks function that was passed to mqtt.connect().
+     * MQTT.js calls this instead of emitting 'message' for QoS 1/2 messages.
+     */
+    function getAckHandler(): (
+      topic: string,
+      payload: Buffer,
+      packet: any,
+      cb: (err: Error | number, code?: number) => void,
+    ) => void {
+      const connectOptions = (mqtt.connect as jest.Mock).mock.calls[0][1];
+      return connectOptions.customHandleAcks as ReturnType<
+        typeof getAckHandler
+      >;
+    }
+
+    it('should acknowledge malformed QoS 1 message with cb(null, 0) and not trigger reconnect or poison-message loop', async () => {
+      const topic = 'application/app-1/device/0102030405060708/event/up';
+      const malformedBuffer = Buffer.from(JSON.stringify({ devEui: 123 }));
+      const cb = jest.fn();
+
+      service.onApplicationBootstrap();
+      const ackHandler = getAckHandler();
+      ackHandler(topic, malformedBuffer, { qos: 1 }, cb);
+
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      // Must acknowledge cleanly to remove poison message from broker queue
+      expect(cb).toHaveBeenCalledWith(null, 0);
+      expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
+      // Must NOT force client reconnect on schema-invalid poison messages
+      expect(mockMqttClient.reconnect).not.toHaveBeenCalled();
+    });
+
+    it('should successfully validate and pass payloads containing valid fields and unknown ChirpStack fields', async () => {
+      const topic = 'application/app-1/device/0102030405060708/event/up';
+      const validPayloadWithExtra = {
+        deduplicationId: 'valid-dedup-123',
+        devEui: '0102030405060708',
+        object: { fillLevel: 70 },
+        customChirpStackMetadata: { someKey: 'someValue' },
+      };
+
+      await service.handleIncomingMessage(
+        topic,
+        Buffer.from(JSON.stringify(validPayloadWithExtra)),
+      );
+
+      expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledWith(
+        'up',
+        expect.objectContaining({
+          deduplicationId: 'valid-dedup-123',
+          devEui: '0102030405060708',
+          customChirpStackMetadata: { someKey: 'someValue' },
+        }),
+      );
+    });
+
     describe('QoS 1 acknowledgement ordering (customHandleAcks)', () => {
       const topic = 'application/app-1/device/0102030405060708/event/up';
       const sampleBuffer = Buffer.from(
@@ -538,22 +729,6 @@ describe('ChirpstackMqttService', () => {
           object: { fillLevel: 50 },
         }),
       );
-
-      /**
-       * Retrieve the customHandleAcks function that was passed to mqtt.connect().
-       * MQTT.js calls this instead of emitting 'message' for QoS 1/2 messages.
-       */
-      function getAckHandler(): (
-        topic: string,
-        payload: Buffer,
-        packet: any,
-        cb: (err: Error | number, code?: number) => void,
-      ) => void {
-        const connectOptions = (mqtt.connect as jest.Mock).mock.calls[0][1];
-        return connectOptions.customHandleAcks as ReturnType<
-          typeof getAckHandler
-        >;
-      }
 
       it('should call cb(null, 0) only AFTER handleChirpstackEvent resolves (PUBACK ordering)', async () => {
         let resolveProcessing!: () => void;
@@ -573,14 +748,13 @@ describe('ChirpstackMqttService', () => {
         ackHandler(topic, sampleBuffer, { qos: 1 }, cb);
 
         // cb() must NOT be called before processing finishes
-        await Promise.resolve(); // flush microtask queue
+        await new Promise((resolve) => setTimeout(resolve, 15));
         expect(cb).not.toHaveBeenCalled();
 
         // Unblock the processing promise (simulates DB commit)
         resolveProcessing();
         await processingPromise;
-        await Promise.resolve();
-        await Promise.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 15));
 
         // Now cb() must have been called with success PUBACK (null, 0)
         expect(cb).toHaveBeenCalledWith(null, 0);

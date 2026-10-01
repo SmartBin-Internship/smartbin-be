@@ -3,6 +3,7 @@ import {
   Logger,
   OnApplicationBootstrap,
   OnModuleDestroy,
+  ValidationPipe,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as mqtt from 'mqtt';
@@ -25,6 +26,13 @@ export class ChirpstackMqttService
   private readonly logger = new Logger(ChirpstackMqttService.name);
   private client: mqtt.MqttClient | null = null;
   private isConnecting = false;
+  private isSubscribed = false;
+  private subscribeRetryTimeout: NodeJS.Timeout | null = null;
+  private readonly validationPipe = new ValidationPipe({
+    whitelist: false,
+    forbidNonWhitelisted: false,
+    transform: true,
+  });
 
   constructor(
     private readonly configService: ConfigService,
@@ -73,6 +81,86 @@ export class ChirpstackMqttService
       'CHIRPSTACK_MQTT_ALLOW_ANONYMOUS',
     );
     return val?.trim().toLowerCase() === 'true';
+  }
+
+  /**
+   * Whether the operator has explicitly opted into plaintext (non-TLS) MQTT transport.
+   *
+   * This opt-in is intentionally blocked in production:
+   * - The env var CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT must be set to 'true'.
+   * - NODE_ENV must NOT be 'production'.
+   *
+   * Rationale: a plaintext mqtt:// connection transmits credentials and telemetry
+   * in cleartext; any network observer can capture the MQTT CONNECT username/password
+   * and publish forged payloads.  Blocking this in production prevents accidental
+   * misconfiguration from silently downgrading security.
+   */
+  private isInsecureTransportAllowed(): boolean {
+    const val = this.configService.get<string>(
+      'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT',
+    );
+    const optedIn = val?.trim().toLowerCase() === 'true';
+    const nodeEnv = (process.env.NODE_ENV ?? '').trim().toLowerCase();
+    const isProduction = nodeEnv === 'production';
+    return optedIn && !isProduction;
+  }
+
+  /**
+   * Determines the TLS rejectUnauthorized value.
+   *
+   * Defaults to true (validate server certificate).
+   * Operators may set CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false to disable validation,
+   * e.g. when connecting to a broker with a self-signed CA in development.
+   *
+   * This is BLOCKED in production (NODE_ENV=production): disabling certificate
+   * validation on a TLS connection defeats the purpose of TLS entirely — a
+   * network-level attacker can present a forged certificate, intercept MQTT
+   * credentials and all telemetry, and inject arbitrary events.
+   *
+   * If a private or self-signed CA is required in production, configure it via
+   * CHIRPSTACK_MQTT_CA_CERT (path to a PEM file) instead of disabling validation.
+   *
+   * Only evaluated for TLS connections (mqtts://, ssl://, wss://); non-TLS
+   * connections are governed by isInsecureTransportAllowed() and produce a
+   * separate warning.
+   */
+  getRejectUnauthorized(isTls: boolean): boolean {
+    const raw = this.configService
+      .get<string>('CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED')
+      ?.trim()
+      .toLowerCase();
+
+    // Default: validate the server certificate.
+    if (raw !== 'false') {
+      return true;
+    }
+
+    // Operator opted out of cert validation.
+    const nodeEnv = (process.env.NODE_ENV ?? '').trim().toLowerCase();
+    const isProduction = nodeEnv === 'production';
+
+    if (isProduction && isTls) {
+      // Hard-block: disable cert validation is not permitted in production.
+      // Log an error and fall back to secure default instead of throwing so
+      // the caller can decide how to surface the failure (connectMqtt will
+      // continue with secure defaults rather than hard-crashing, matching the
+      // existing plaintext-guard pattern).
+      this.logger.error(
+        'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false is set but NODE_ENV=production. ' +
+          'Disabling TLS certificate validation in production exposes the connection to ' +
+          'man-in-the-middle attacks. This setting is rejected. ' +
+          'If connecting to a broker with a private CA, configure a CA bundle via ' +
+          'CHIRPSTACK_MQTT_CA_CERT instead of disabling validation.',
+      );
+      return true; // enforce secure default
+    }
+
+    // Non-production opt-out: allowed with a loud warning.
+    this.logger.warn(
+      '[DEV ONLY] CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false: TLS server-certificate ' +
+        'validation is disabled. NEVER use this setting in production.',
+    );
+    return false;
   }
 
   private getBrokerUrl(): string | undefined {
@@ -179,15 +267,39 @@ export class ChirpstackMqttService
       return `smartbin-sub-${podName}`;
     }
 
-    // 4. Fallback to a stable default subscriber ID.
-    // We intentionally DO NOT derive from ephemeral os.hostname() (Docker container ID)
-    // or ephemeral Deployment pod names (smartbin-be-79f6bb788d-abcde) because those change
-    // when a container or Pod is replaced, stranding broker-queued QoS 1 messages.
+    // 4. Persistent-session safety check.
+    // When clean: false is active, every replica MUST have a unique, durable client ID so the
+    // broker can maintain separate per-replica subscription queues.  If two replicas share the
+    // same client ID the broker allows only one active connection at a time; each reconnect
+    // evicts the other, causing continuous flap and stranded QoS messages.
+    //
+    // Without an explicit CHIRPSTACK_MQTT_CLIENT_ID or a durable ordinal env-var we have no
+    // safe stable-and-unique identity to derive, so we refuse to connect rather than silently
+    // falling back to the shared "smartbin-backend-subscriber" string.
+    //
+    // Single-replica deployments MUST also set CHIRPSTACK_MQTT_CLIENT_ID to a fixed stable
+    // value — the shared fallback changes meaning the moment a second replica is added.
+    const cleanSession = this.isCleanSession();
+    if (!cleanSession) {
+      // Persistent session: a shared client ID is unsafe — fail fast.
+      throw new Error(
+        'CHIRPSTACK_MQTT_CLIENT_ID is not configured and no durable per-replica ordinal ' +
+          '(STATEFULSET_ORDINAL, POD_ORDINAL, ORDINAL, REPLICA_INDEX, INSTANCE_ID, NODE_APP_INSTANCE, POD_NAME) ' +
+          'was detected. A stable, unique client ID is required for persistent MQTT sessions (clean: false). ' +
+          'Set CHIRPSTACK_MQTT_CLIENT_ID to a fixed value for single-replica deployments ' +
+          '(e.g. CHIRPSTACK_MQTT_CLIENT_ID=smartbin-backend-subscriber) or to a per-replica template ' +
+          'for multi-replica deployments (e.g. CHIRPSTACK_MQTT_CLIENT_ID=smartbin-sub-${STATEFULSET_ORDINAL}). ' +
+          'Alternatively, set CHIRPSTACK_MQTT_CLEAN_SESSION=true to use a clean (non-persistent) session, ' +
+          'which does not require a stable client ID but will not queue messages during reconnects.',
+      );
+    }
+
+    // Clean session: a shared client ID is acceptable because clean sessions do not have
+    // broker-side subscription queues tied to the client ID.
     this.logger.warn(
-      'CHIRPSTACK_MQTT_CLIENT_ID is not configured and no durable replica ordinal (STATEFULSET_ORDINAL, INSTANCE_ID) was detected. ' +
-        'Using default stable client ID "smartbin-backend-subscriber". ' +
-        'For containerized multi-replica deployments with persistent sessions (clean: false), configure a stable per-replica client ID ' +
-        '(e.g. CHIRPSTACK_MQTT_CLIENT_ID="smartbin-sub-${STATEFULSET_ORDINAL}") to ensure queued messages are preserved across container replacements.',
+      'CHIRPSTACK_MQTT_CLIENT_ID is not configured and no durable replica ordinal was detected. ' +
+        'Using transient client ID "smartbin-backend-subscriber" for a clean session. ' +
+        'Set CHIRPSTACK_MQTT_CLIENT_ID to a stable value to ensure deterministic broker accounting.',
     );
     return 'smartbin-backend-subscriber';
   }
@@ -277,6 +389,60 @@ export class ChirpstackMqttService
   }
 
   /**
+   * Delay in milliseconds before triggering a controlled reconnect following a rejected or failed SUBACK
+   * (default: 5000ms, or 10ms in test environment).
+   */
+  getSubscribeRetryDelayMs(): number {
+    const val = parseInt(
+      this.configService
+        .get<string>('CHIRPSTACK_MQTT_SUBSCRIBE_RETRY_DELAY_MS')
+        ?.trim() || (process.env.NODE_ENV === 'test' ? '10' : '5000'),
+      10,
+    );
+    return isNaN(val) || val < 0 ? 0 : val;
+  }
+
+  private clearSubscribeRetryTimer(): void {
+    if (this.subscribeRetryTimeout) {
+      clearTimeout(this.subscribeRetryTimeout);
+      this.subscribeRetryTimeout = null;
+    }
+  }
+
+  private scheduleSubscribeRetry(topic: string): void {
+    this.clearSubscribeRetryTimer();
+    if (!this.client) {
+      return;
+    }
+
+    const delay = this.getSubscribeRetryDelayMs();
+    this.logger.warn(
+      `Scheduling controlled MQTT reconnect in ${delay}ms to retry rejected subscription on topic "${topic}".`,
+    );
+
+    if (delay === 0) {
+      if (this.client && !this.isSubscribed) {
+        this.client.reconnect();
+      }
+      return;
+    }
+
+    this.subscribeRetryTimeout = setTimeout(() => {
+      this.subscribeRetryTimeout = null;
+      if (this.client && !this.isSubscribed) {
+        this.logger.warn(
+          `Triggering controlled MQTT reconnect to retry subscription on topic "${topic}"...`,
+        );
+        this.client.reconnect();
+      }
+    }, delay);
+  }
+
+  isSubscriptionActive(): boolean {
+    return this.isSubscribed;
+  }
+
+  /**
    * Connect to the MQTT broker and subscribe to the configured topic.
    */
   connectMqtt(brokerUrl: string) {
@@ -291,8 +457,28 @@ export class ChirpstackMqttService
       brokerUrl.startsWith('wss://');
 
     if (!isTls) {
+      // A plaintext mqtt:// connection transmits the MQTT CONNECT credentials and all
+      // telemetry in cleartext.  Any network observer can capture the username/password
+      // and publish forged payloads; an active attacker can silently alter received data.
+      // rejectUnauthorized and mandatory credentials offer zero protection over plaintext TCP.
+      //
+      // Reject immediately unless the operator has explicitly opted in via the
+      // development-only CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT=true flag, which is
+      // itself blocked when NODE_ENV=production.
+      if (!this.isInsecureTransportAllowed()) {
+        this.logger.error(
+          `MQTT connection rejected: Broker URL "${brokerUrl}" uses a plaintext scheme (mqtt:// / ws://). ` +
+            'Transmitting credentials and telemetry over unencrypted TCP is not permitted. ' +
+            'Use a TLS URL (mqtts://, ssl://, wss://) instead. ' +
+            'For local development only, set CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT=true ' +
+            '(blocked when NODE_ENV=production).',
+        );
+        return;
+      }
       this.logger.warn(
-        `INSECURE MQTT CONNECTION: Broker URL "${brokerUrl}" uses plaintext TCP instead of TLS (mqtts://). Telemetry and credentials are exposed to eavesdropping and manipulation.`,
+        `[DEV ONLY] INSECURE MQTT CONNECTION: Broker URL "${brokerUrl}" uses plaintext TCP. ` +
+          'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT=true is set and NODE_ENV is not production. ' +
+          'Credentials and telemetry are exposed. NEVER use this in production.',
       );
     }
 
@@ -324,23 +510,27 @@ export class ChirpstackMqttService
 
     const topic = this.getTopic();
     const qos = this.getQos();
-    const clientId = this.getClientId();
     const cleanSession = this.isCleanSession();
     const sessionExpiryInterval = this.getSessionExpiryInterval();
     const reconnectPeriod = this.getReconnectPeriod();
     const protocolVersion = this.getProtocolVersion();
-    const rejectUnauthorized =
-      this.configService
-        .get<string>('CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED')
-        ?.trim()
-        .toLowerCase() !== 'false';
+    const rejectUnauthorized = this.getRejectUnauthorized(isTls);
 
     this.logger.log(
-      `Connecting to ChirpStack MQTT broker: ${brokerUrl} (clientId: "${clientId}", clean: ${cleanSession}, TLS: ${isTls}, protocolVersion: ${protocolVersion})...`,
+      `Connecting to ChirpStack MQTT broker: ${brokerUrl} (TLS: ${isTls}, protocolVersion: ${protocolVersion})...`,
     );
     this.isConnecting = true;
 
     try {
+      // getClientId() may throw when no stable per-replica identity can be derived
+      // for a persistent session (clean: false). Catch inside the try so the error
+      // is logged and isConnecting is reset without crashing the process.
+      const clientId = this.getClientId();
+
+      this.logger.log(
+        `Connecting to ChirpStack MQTT broker: ${brokerUrl} (clientId: "${clientId}", clean: ${cleanSession}, TLS: ${isTls}, protocolVersion: ${protocolVersion})...`,
+      );
+
       const options: mqtt.IClientOptions = {
         protocolVersion,
         clientId,
@@ -382,6 +572,7 @@ export class ChirpstackMqttService
 
       this.client.on('connect', (connack?: { sessionPresent?: boolean }) => {
         this.isConnecting = false;
+        this.isSubscribed = false;
         const sessionPresent = connack?.sessionPresent ?? false;
         this.logger.log(
           `Connected to ChirpStack MQTT broker (clientId: "${clientId}", clean: ${cleanSession}, sessionPresent: ${sessionPresent}). Subscribing to topic: "${topic}" (QoS: ${qos})`,
@@ -393,27 +584,54 @@ export class ChirpstackMqttService
           { qos, nl: false, rap: false, rh: 0 },
           (err, granted) => {
             if (err) {
+              this.isSubscribed = false;
               this.logger.error(
-                `Failed to subscribe to MQTT topic "${topic}": ${err.message}`,
+                `Failed to subscribe to MQTT topic "${topic}": ${err.message}. Ingestion is inactive.`,
               );
+              this.scheduleSubscribeRetry(topic);
             } else {
-              this.logger.log(
-                `Successfully subscribed to topic "${topic}". Granted: ${JSON.stringify(granted)}`,
-              );
+              const hasRejection =
+                !granted ||
+                !Array.isArray(granted) ||
+                granted.some((g) => typeof g.qos === 'number' && g.qos >= 128);
+
+              if (hasRejection) {
+                this.isSubscribed = false;
+                const failureDetails = Array.isArray(granted)
+                  ? granted
+                      .map((g) => `topic="${g.topic}", qos/code=${g.qos}`)
+                      .join('; ')
+                  : JSON.stringify(granted);
+
+                this.logger.error(
+                  `MQTT broker rejected subscription to topic "${topic}". Granted: [${failureDetails}]. ` +
+                    `Ingestion is inactive. Triggering controlled reconnect to retry subscription.`,
+                );
+                this.scheduleSubscribeRetry(topic);
+              } else {
+                this.isSubscribed = true;
+                this.clearSubscribeRetryTimer();
+                this.logger.log(
+                  `Successfully subscribed to topic "${topic}". Granted: ${JSON.stringify(granted)}`,
+                );
+              }
             }
           },
         );
       });
 
       this.client.on('reconnect', () => {
+        this.isSubscribed = false;
         this.logger.warn('Reconnecting to ChirpStack MQTT broker...');
       });
 
       this.client.on('close', () => {
+        this.isSubscribed = false;
         this.logger.warn('ChirpStack MQTT connection closed.');
       });
 
       this.client.on('offline', () => {
+        this.isSubscribed = false;
         this.logger.warn('ChirpStack MQTT client is currently offline.');
       });
 
@@ -542,7 +760,42 @@ export class ChirpstackMqttService
         return;
       }
 
-      payload = parsed;
+      // Schema validation: validate payload against ChirpStackUplinkDto using NestJS ValidationPipe
+      // (same rules as HTTP webhook ingestion). Messages with invalid field types (e.g. { devEui: 123 },
+      // { deduplicationId: 123 }) fail validation here and are dropped/quarantined with terminal acknowledgment
+      // instead of propagating to IotService and triggering an infinite poison-message reconnect loop.
+      try {
+        payload = (await this.validationPipe.transform(parsed, {
+          type: 'body',
+          metatype: ChirpStackUplinkDto,
+        })) as ChirpStackUplinkDto;
+      } catch (validationErr: unknown) {
+        const errorResponse =
+          validationErr &&
+          typeof validationErr === 'object' &&
+          'getResponse' in validationErr &&
+          typeof (validationErr as { getResponse: () => unknown })
+            .getResponse === 'function'
+            ? (validationErr as { getResponse: () => unknown }).getResponse()
+            : undefined;
+
+        const validationMessages =
+          errorResponse &&
+          typeof errorResponse === 'object' &&
+          'message' in errorResponse
+            ? Array.isArray(errorResponse.message)
+              ? (errorResponse as { message: unknown[] }).message.join('; ')
+              : String(errorResponse.message)
+            : validationErr instanceof Error
+              ? validationErr.message
+              : String(validationErr);
+
+        this.logger.error(
+          `Received schema-invalid MQTT payload on topic "${topic}": ${validationMessages}. ` +
+            `Dropping and acknowledging malformed message to prevent poison-message reconnect loop.`,
+        );
+        return;
+      }
     } catch (parseErr: unknown) {
       const msg =
         parseErr instanceof Error ? parseErr.message : String(parseErr);
@@ -625,12 +878,14 @@ export class ChirpstackMqttService
    * If already offline or force is true, immediately cancels reconnect timers.
    */
   disconnect(force = false) {
+    this.clearSubscribeRetryTimer();
+    this.isSubscribed = false;
+    this.isConnecting = false;
     if (this.client) {
       this.logger.log('Disconnecting from ChirpStack MQTT broker...');
       const shouldForce = force || !this.client.connected;
       this.client.end(shouldForce);
       this.client = null;
-      this.isConnecting = false;
     }
   }
 
@@ -647,17 +902,25 @@ export class ChirpstackMqttService
     sessionExpiryInterval: number;
     isConnected: boolean;
     isConnecting: boolean;
+    isSubscribed: boolean;
   } {
+    let clientId: string;
+    try {
+      clientId = this.getClientId();
+    } catch {
+      clientId = '<unconfigured>';
+    }
     return {
       enabled: this.isMqttEnabled(),
       brokerUrl: this.getBrokerUrl(),
       topic: this.getTopic(),
-      clientId: this.getClientId(),
+      clientId,
       clean: this.isCleanSession(),
       protocolVersion: this.getProtocolVersion(),
       sessionExpiryInterval: this.getSessionExpiryInterval(),
       isConnected: this.client?.connected || false,
       isConnecting: this.isConnecting,
+      isSubscribed: this.isSubscribed,
     };
   }
 }

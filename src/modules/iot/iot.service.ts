@@ -216,7 +216,10 @@ export class IotService {
     const BATTERY_LOW_THRESHOLD = 15;
     const throttleSeconds = this.getReadingThrottleSeconds();
     const deltaBypassPct = this.getDeltaBypassPct();
-    const deduplicationId = payload.deduplicationId?.trim() || null;
+    const deduplicationId =
+      typeof payload.deduplicationId === 'string'
+        ? payload.deduplicationId.trim() || null
+        : null;
 
     let shouldRecordReading = false;
     let elapsedSeconds = Infinity;
@@ -733,7 +736,10 @@ export class IotService {
         const seenGwEuis = new Set<string>();
         for (const rxItem of payload.rxInfo) {
           if (!rxItem?.gatewayId) continue;
-          const gwEui = rxItem.gatewayId.trim();
+          const gwEui =
+            typeof rxItem.gatewayId === 'string'
+              ? rxItem.gatewayId.trim()
+              : String(rxItem.gatewayId || '').trim();
           const lowerEui = gwEui.toLowerCase();
           if (seenGwEuis.has(lowerEui)) continue;
           seenGwEuis.add(lowerEui);
@@ -936,8 +942,9 @@ export class IotService {
    * Helper to extract devEui from various ChirpStack JSON shapes.
    */
   private extractDevEui(payload: ChirpStackUplinkDto): string {
-    const eui =
+    const raw =
       payload.deviceInfo?.devEui || payload.devEui || payload.devEUI || '';
+    const eui = typeof raw === 'string' ? raw : String(raw || '');
     return eui.trim();
   }
 
@@ -996,7 +1003,10 @@ export class IotService {
     rxLoc?: { latitude?: number; longitude?: number },
   ): Promise<void> {
     try {
-      const gwEui = gatewayId.trim();
+      const gwEui =
+        typeof gatewayId === 'string'
+          ? gatewayId.trim()
+          : String(gatewayId || '').trim();
       const existingGw = await this.gatewayRepository.findOne({
         where: { eui: ILike(gwEui) },
       });
