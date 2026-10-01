@@ -6,6 +6,7 @@ import {
   ValidationPipe,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import * as fs from 'fs';
 import * as mqtt from 'mqtt';
 import * as os from 'os';
 import { IotService } from './iot.service';
@@ -124,7 +125,7 @@ export class ChirpstackMqttService
    * connections are governed by isInsecureTransportAllowed() and produce a
    * separate warning.
    */
-  getRejectUnauthorized(isTls: boolean): boolean {
+  getRejectUnauthorized(_isTls = true): boolean {
     const raw = this.configService
       .get<string>('CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED')
       ?.trim()
@@ -139,20 +140,13 @@ export class ChirpstackMqttService
     const nodeEnv = (process.env.NODE_ENV ?? '').trim().toLowerCase();
     const isProduction = nodeEnv === 'production';
 
-    if (isProduction && isTls) {
-      // Hard-block: disable cert validation is not permitted in production.
-      // Log an error and fall back to secure default instead of throwing so
-      // the caller can decide how to surface the failure (connectMqtt will
-      // continue with secure defaults rather than hard-crashing, matching the
-      // existing plaintext-guard pattern).
-      this.logger.error(
-        'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false is set but NODE_ENV=production. ' +
-          'Disabling TLS certificate validation in production exposes the connection to ' +
-          'man-in-the-middle attacks. This setting is rejected. ' +
-          'If connecting to a broker with a private CA, configure a CA bundle via ' +
-          'CHIRPSTACK_MQTT_CA_CERT instead of disabling validation.',
+    if (isProduction) {
+      throw new Error(
+        'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false is not permitted when NODE_ENV=production. ' +
+          'Disabling TLS server-certificate validation exposes credentials and telemetry to ' +
+          'man-in-the-middle attacks. If connecting to a broker with a private or self-signed CA, ' +
+          'configure a trusted CA bundle via CHIRPSTACK_MQTT_CA_CERT instead.',
       );
-      return true; // enforce secure default
     }
 
     // Non-production opt-out: allowed with a loud warning.
@@ -161,6 +155,75 @@ export class ChirpstackMqttService
         'validation is disabled. NEVER use this setting in production.',
     );
     return false;
+  }
+
+  /**
+   * Retrieves the trusted CA certificate bundle for verifying TLS broker connections.
+   *
+   * In production deployments connecting to an MQTT broker with a private or self-signed CA,
+   * operators must configure the trusted CA certificate via CHIRPSTACK_MQTT_CA_CERT
+   * (path to a PEM file or direct PEM content) instead of disabling certificate validation.
+   *
+   * Throws an Error if the specified CA certificate file cannot be found or read.
+   */
+  getCaCertificate(): Buffer | string | undefined {
+    const raw = (
+      this.configService.get<string>('CHIRPSTACK_MQTT_CA_CERT') ||
+      this.configService.get<string>('CHIRPSTACK_MQTT_CA_BUNDLE')
+    )?.trim();
+
+    if (!raw) {
+      return undefined;
+    }
+
+    // If PEM certificate content was provided directly in the environment variable
+    if (raw.includes('-----BEGIN CERTIFICATE-----')) {
+      return raw;
+    }
+
+    // Path to PEM certificate file or bundle
+    try {
+      if (fs.existsSync(raw)) {
+        return fs.readFileSync(raw);
+      }
+    } catch (readErr: unknown) {
+      const msg = readErr instanceof Error ? readErr.message : String(readErr);
+      throw new Error(
+        `Failed to read configured CA certificate file "${raw}": ${msg}`,
+      );
+    }
+
+    throw new Error(
+      `Configured CA certificate file "${raw}" does not exist. Check CHIRPSTACK_MQTT_CA_CERT.`,
+    );
+  }
+
+  /**
+   * Redacts userinfo (username and password) from a broker URL before logging or exposing it.
+   * Standard URI forms like mqtts://username:password@host:port are redacted to
+   * mqtts://***:***@host:port, preventing credential leakage in process logs.
+   */
+  redactBrokerUrl(rawUrl?: string): string {
+    if (!rawUrl) {
+      return '';
+    }
+
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.username || parsed.password) {
+        if (parsed.username) {
+          parsed.username = '***';
+        }
+        if (parsed.password) {
+          parsed.password = '***';
+        }
+        return parsed.toString();
+      }
+      return rawUrl;
+    } catch {
+      // Regex fallback for non-standard URI formats with userinfo
+      return rawUrl.replace(/(:\/\/[^/@]+)@/, '://***:***@');
+    }
   }
 
   private getBrokerUrl(): string | undefined {
@@ -239,10 +302,33 @@ export class ChirpstackMqttService
           'Configured CHIRPSTACK_MQTT_CLIENT_ID contains ${HOSTNAME}. In containerized deployments (Docker / Kubernetes Deployments), hostnames change across container recreation, stranding broker-queued messages. Prefer ${STATEFULSET_ORDINAL} or ${INSTANCE_ID}.',
         );
       }
+      const cleanSession = this.isCleanSession();
+      const hasOrdinalPlaceholder =
+        /\${?(STATEFULSET_ORDINAL|POD_ORDINAL|ORDINAL|REPLICA_INDEX)}?/i.test(
+          configured,
+        );
+      if (hasOrdinalPlaceholder && !ordinal && !cleanSession) {
+        throw new Error(
+          `Configured CHIRPSTACK_MQTT_CLIENT_ID template "${configured}" references an ordinal variable, ` +
+            'but no durable ordinal (STATEFULSET_ORDINAL, POD_ORDINAL, ORDINAL, REPLICA_INDEX) was detected. ' +
+            'A durable ordinal is required for persistent sessions to ensure each replica has a distinct client ID.',
+        );
+      }
+      const hasInstancePlaceholder =
+        /\${?(INSTANCE_ID|NODE_APP_INSTANCE)}?/i.test(configured);
+      if (hasInstancePlaceholder && !instance && !ordinal && !cleanSession) {
+        throw new Error(
+          `Configured CHIRPSTACK_MQTT_CLIENT_ID template "${configured}" references an instance variable, ` +
+            'but no durable instance ID (INSTANCE_ID, NODE_APP_INSTANCE, pm_id) was detected. ' +
+            'A durable instance ID is required for persistent sessions to ensure each replica has a distinct client ID.',
+        );
+      }
+
       return configured
         .replace(/\${?STATEFULSET_ORDINAL}?/gi, ordinal || '0')
         .replace(/\${?POD_ORDINAL}?/gi, ordinal || '0')
         .replace(/\${?ORDINAL}?/gi, ordinal || '0')
+        .replace(/\${?REPLICA_INDEX}?/gi, ordinal || '0')
         .replace(/\${?INSTANCE_ID}?/gi, instance || ordinal || '0')
         .replace(/\${?NODE_APP_INSTANCE}?/gi, instance || '0')
         .replace(/\${?HOSTNAME}?/gi, hostname)
@@ -451,6 +537,8 @@ export class ChirpstackMqttService
       return;
     }
 
+    const sanitizedBrokerUrl = this.redactBrokerUrl(brokerUrl);
+
     const isTls =
       brokerUrl.startsWith('mqtts://') ||
       brokerUrl.startsWith('ssl://') ||
@@ -467,7 +555,7 @@ export class ChirpstackMqttService
       // itself blocked when NODE_ENV=production.
       if (!this.isInsecureTransportAllowed()) {
         this.logger.error(
-          `MQTT connection rejected: Broker URL "${brokerUrl}" uses a plaintext scheme (mqtt:// / ws://). ` +
+          `MQTT connection rejected: Broker URL "${sanitizedBrokerUrl}" uses a plaintext scheme (mqtt:// / ws://). ` +
             'Transmitting credentials and telemetry over unencrypted TCP is not permitted. ' +
             'Use a TLS URL (mqtts://, ssl://, wss://) instead. ' +
             'For local development only, set CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT=true ' +
@@ -476,7 +564,7 @@ export class ChirpstackMqttService
         return;
       }
       this.logger.warn(
-        `[DEV ONLY] INSECURE MQTT CONNECTION: Broker URL "${brokerUrl}" uses plaintext TCP. ` +
+        `[DEV ONLY] INSECURE MQTT CONNECTION: Broker URL "${sanitizedBrokerUrl}" uses plaintext TCP. ` +
           'CHIRPSTACK_MQTT_ALLOW_INSECURE_TRANSPORT=true is set and NODE_ENV is not production. ' +
           'Credentials and telemetry are exposed. NEVER use this in production.',
       );
@@ -489,14 +577,28 @@ export class ChirpstackMqttService
       .get<string>('CHIRPSTACK_MQTT_PASSWORD')
       ?.trim();
 
-    if (!username || !password) {
+    let uriUsername = '';
+    let uriPassword = '';
+    try {
+      const parsed = new URL(brokerUrl);
+      uriUsername = parsed.username ? decodeURIComponent(parsed.username) : '';
+      uriPassword = parsed.password ? decodeURIComponent(parsed.password) : '';
+    } catch {
+      // Ignore URL parsing errors here; invalid URLs will be rejected by mqtt.connect
+    }
+
+    const hasCredentials =
+      (Boolean(username) && Boolean(password)) ||
+      (Boolean(uriUsername) && Boolean(uriPassword));
+
+    if (!hasCredentials) {
       if (!this.isAnonymousAllowed()) {
         // Fail fast: do not connect to a broker without credentials unless the operator
         // has explicitly opted in to anonymous mode via CHIRPSTACK_MQTT_ALLOW_ANONYMOUS=true.
         // On a broker that permits anonymous clients, an unauthenticated connection would
         // accept forged payloads published under the wildcard topic, bypassing all auth.
         this.logger.error(
-          'ChirpStack MQTT credentials (CHIRPSTACK_MQTT_USERNAME / CHIRPSTACK_MQTT_PASSWORD) are not set. ' +
+          'ChirpStack MQTT credentials (CHIRPSTACK_MQTT_USERNAME / CHIRPSTACK_MQTT_PASSWORD or URI credentials) are not set. ' +
             'Refusing to connect to avoid unauthenticated ingestion. ' +
             'To intentionally allow anonymous connections, set CHIRPSTACK_MQTT_ALLOW_ANONYMOUS=true.',
         );
@@ -514,21 +616,22 @@ export class ChirpstackMqttService
     const sessionExpiryInterval = this.getSessionExpiryInterval();
     const reconnectPeriod = this.getReconnectPeriod();
     const protocolVersion = this.getProtocolVersion();
-    const rejectUnauthorized = this.getRejectUnauthorized(isTls);
 
     this.logger.log(
-      `Connecting to ChirpStack MQTT broker: ${brokerUrl} (TLS: ${isTls}, protocolVersion: ${protocolVersion})...`,
+      `Connecting to ChirpStack MQTT broker: ${sanitizedBrokerUrl} (TLS: ${isTls}, protocolVersion: ${protocolVersion})...`,
     );
     this.isConnecting = true;
 
     try {
-      // getClientId() may throw when no stable per-replica identity can be derived
-      // for a persistent session (clean: false). Catch inside the try so the error
-      // is logged and isConnecting is reset without crashing the process.
+      // Configuration safety checks: getClientId(), getRejectUnauthorized(), and
+      // getCaCertificate() validate safety invariants and may throw on unsafe settings.
+      // Catch inside the try so the error is logged and isConnecting is reset without crashing.
       const clientId = this.getClientId();
+      const rejectUnauthorized = this.getRejectUnauthorized(isTls);
+      const ca = isTls ? this.getCaCertificate() : undefined;
 
       this.logger.log(
-        `Connecting to ChirpStack MQTT broker: ${brokerUrl} (clientId: "${clientId}", clean: ${cleanSession}, TLS: ${isTls}, protocolVersion: ${protocolVersion})...`,
+        `Connecting to ChirpStack MQTT broker: ${sanitizedBrokerUrl} (clientId: "${clientId}", clean: ${cleanSession}, TLS: ${isTls}, protocolVersion: ${protocolVersion})...`,
       );
 
       const options: mqtt.IClientOptions = {
@@ -560,6 +663,13 @@ export class ChirpstackMqttService
           sessionExpiryInterval,
         },
       };
+
+      if (ca) {
+        options.ca = ca;
+        this.logger.log(
+          'Configured custom CA certificate bundle for TLS broker validation.',
+        );
+      }
 
       if (username) {
         options.username = username;
@@ -903,6 +1013,7 @@ export class ChirpstackMqttService
     isConnected: boolean;
     isConnecting: boolean;
     isSubscribed: boolean;
+    hasCustomCa?: boolean;
   } {
     let clientId: string;
     try {
@@ -910,9 +1021,19 @@ export class ChirpstackMqttService
     } catch {
       clientId = '<unconfigured>';
     }
+    let hasCustomCa = false;
+    try {
+      hasCustomCa = Boolean(this.getCaCertificate());
+    } catch {
+      hasCustomCa = false;
+    }
+    const rawBrokerUrl = this.getBrokerUrl();
+    const brokerUrl = rawBrokerUrl
+      ? this.redactBrokerUrl(rawBrokerUrl)
+      : undefined;
     return {
       enabled: this.isMqttEnabled(),
-      brokerUrl: this.getBrokerUrl(),
+      brokerUrl,
       topic: this.getTopic(),
       clientId,
       clean: this.isCleanSession(),
@@ -921,6 +1042,7 @@ export class ChirpstackMqttService
       isConnected: this.client?.connected || false,
       isConnecting: this.isConnecting,
       isSubscribed: this.isSubscribed,
+      hasCustomCa,
     };
   }
 }

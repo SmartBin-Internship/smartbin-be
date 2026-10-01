@@ -4,6 +4,8 @@ import { ChirpstackMqttService } from './chirpstack-mqtt.service';
 import { IotService } from './iot.service';
 import * as mqtt from 'mqtt';
 import * as os from 'os';
+import * as fs from 'fs';
+import * as path from 'path';
 
 jest.mock('mqtt');
 jest.mock('os');
@@ -575,6 +577,292 @@ describe('ChirpstackMqttService', () => {
       expect(() => service.onApplicationBootstrap()).toThrow(
         /Unsupported MQTT protocol version "3"/,
       );
+    });
+
+    it('should throw when configured client ID template references an ordinal variable but none is set in persistent session', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') {
+          return 'smartbin-sub-${STATEFULSET_ORDINAL}';
+        }
+        return undefined;
+      });
+
+      const prevOrdinal = process.env.STATEFULSET_ORDINAL;
+      try {
+        delete process.env.STATEFULSET_ORDINAL;
+        delete process.env.POD_ORDINAL;
+        delete process.env.ORDINAL;
+        delete process.env.REPLICA_INDEX;
+
+        expect(() => service.getClientId()).toThrow(
+          /references an ordinal variable, but no durable ordinal/,
+        );
+      } finally {
+        if (prevOrdinal !== undefined) {
+          process.env.STATEFULSET_ORDINAL = prevOrdinal;
+        }
+      }
+    });
+
+    it('should throw when configured client ID template references an instance variable but none is set in persistent session', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') {
+          return 'smartbin-sub-${INSTANCE_ID}';
+        }
+        return undefined;
+      });
+
+      const prevInstance = process.env.INSTANCE_ID;
+      try {
+        delete process.env.INSTANCE_ID;
+        delete process.env.NODE_APP_INSTANCE;
+        delete process.env.pm_id;
+        delete process.env.STATEFULSET_ORDINAL;
+        delete process.env.POD_ORDINAL;
+        delete process.env.ORDINAL;
+        delete process.env.REPLICA_INDEX;
+
+        expect(() => service.getClientId()).toThrow(
+          /references an instance variable, but no durable instance ID/,
+        );
+      } finally {
+        if (prevInstance !== undefined) {
+          process.env.INSTANCE_ID = prevInstance;
+        }
+      }
+    });
+  });
+
+  describe('TLS Certificate Validation and CA Bundle', () => {
+    let savedNodeEnv: string | undefined;
+
+    beforeEach(() => {
+      savedNodeEnv = process.env.NODE_ENV;
+    });
+
+    afterEach(() => {
+      if (savedNodeEnv !== undefined) {
+        process.env.NODE_ENV = savedNodeEnv;
+      } else {
+        delete process.env.NODE_ENV;
+      }
+    });
+
+    it('should validate certificates by default (rejectUnauthorized: true)', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED') return undefined;
+        return undefined;
+      });
+      expect(service.getRejectUnauthorized(true)).toBe(true);
+
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED') return 'true';
+        return undefined;
+      });
+      expect(service.getRejectUnauthorized(true)).toBe(true);
+    });
+
+    it('should throw and reject connection when CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false in production (NODE_ENV=production)', () => {
+      process.env.NODE_ENV = 'production';
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED') return 'false';
+        return undefined;
+      });
+
+      expect(() => service.getRejectUnauthorized(true)).toThrow(
+        /CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false is not permitted when NODE_ENV=production/,
+      );
+
+      // Verify that connectMqtt catches the error and refuses to establish connection
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return 'mqtts://broker.example.com:8883';
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID')
+          return 'smartbin-backend-subscriber';
+        if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'user';
+        if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'pass';
+        if (key === 'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED') return 'false';
+        return undefined;
+      });
+
+      service.connectMqtt('mqtts://broker.example.com:8883');
+      expect(mqtt.connect).not.toHaveBeenCalled();
+      expect(service.getStatus().isConnected).toBe(false);
+    });
+
+    it('should allow CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false only in non-production with warning', () => {
+      process.env.NODE_ENV = 'development';
+      const warnSpy = jest.spyOn((service as any).logger, 'warn');
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED') return 'false';
+        return undefined;
+      });
+
+      expect(service.getRejectUnauthorized(true)).toBe(false);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '[DEV ONLY] CHIRPSTACK_MQTT_REJECT_UNAUTHORIZED=false',
+        ),
+      );
+    });
+
+    it('should return undefined when CA certificate is not configured', () => {
+      mockConfigService.get.mockReturnValue(undefined);
+      expect(service.getCaCertificate()).toBeUndefined();
+    });
+
+    it('should return raw PEM certificate string when CHIRPSTACK_MQTT_CA_CERT contains PEM certificate content', () => {
+      const pemCert =
+        '-----BEGIN CERTIFICATE-----\nMIIB...fake...cert\n-----END CERTIFICATE-----';
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_CA_CERT') return pemCert;
+        return undefined;
+      });
+
+      expect(service.getCaCertificate()).toBe(pemCert);
+    });
+
+    it('should read CA certificate file when CHIRPSTACK_MQTT_CA_CERT points to an existing file', () => {
+      const tmpDir = fs.mkdtempSync('/tmp/mqtt-ca-test-');
+      const certPath = path.join(tmpDir, 'ca.pem');
+      const certContent =
+        '-----BEGIN CERTIFICATE-----\nfile_content\n-----END CERTIFICATE-----';
+      fs.writeFileSync(certPath, certContent, 'utf8');
+
+      try {
+        mockConfigService.get.mockImplementation((key: string) => {
+          if (key === 'CHIRPSTACK_MQTT_CA_CERT') return certPath;
+          return undefined;
+        });
+
+        const ca = service.getCaCertificate();
+        expect(ca).toBeInstanceOf(Buffer);
+        expect((ca as Buffer).toString('utf8')).toBe(certContent);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should throw an Error when CHIRPSTACK_MQTT_CA_CERT points to a non-existent file', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_CA_CERT')
+          return '/tmp/non_existent_ca_cert_12345.pem';
+        return undefined;
+      });
+
+      expect(() => service.getCaCertificate()).toThrow(
+        /Configured CA certificate file "\/tmp\/non_existent_ca_cert_12345.pem" does not exist/,
+      );
+    });
+
+    it('should pass configured CA bundle to mqtt.connect when connecting over TLS', () => {
+      const tmpDir = fs.mkdtempSync('/tmp/mqtt-ca-test-');
+      const certPath = path.join(tmpDir, 'ca.pem');
+      const certContent =
+        '-----BEGIN CERTIFICATE-----\nca_bundle\n-----END CERTIFICATE-----';
+      fs.writeFileSync(certPath, certContent, 'utf8');
+
+      try {
+        mockConfigService.get.mockImplementation((key: string) => {
+          if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+          if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+            return 'mqtts://secure-broker.example.com:8883';
+          if (key === 'CHIRPSTACK_MQTT_CLIENT_ID')
+            return 'smartbin-backend-subscriber';
+          if (key === 'CHIRPSTACK_MQTT_USERNAME') return 'user';
+          if (key === 'CHIRPSTACK_MQTT_PASSWORD') return 'pass';
+          if (key === 'CHIRPSTACK_MQTT_CA_CERT') return certPath;
+          return undefined;
+        });
+
+        service.onApplicationBootstrap();
+
+        expect(mqtt.connect).toHaveBeenCalledWith(
+          'mqtts://secure-broker.example.com:8883',
+          expect.objectContaining({
+            rejectUnauthorized: true,
+            ca: expect.any(Buffer),
+          }),
+        );
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('Broker URI Redaction', () => {
+    it('should redact username and password from URI userinfo in redactBrokerUrl', () => {
+      const redacted = service.redactBrokerUrl(
+        'mqtts://admin_user:super_secret_pass123@lora-dev.saatwash.com:8883/mqtt',
+      );
+      expect(redacted).toBe('mqtts://***:***@lora-dev.saatwash.com:8883/mqtt');
+      expect(redacted).not.toContain('admin_user');
+      expect(redacted).not.toContain('super_secret_pass123');
+    });
+
+    it('should redact username-only userinfo in redactBrokerUrl', () => {
+      const redacted = service.redactBrokerUrl(
+        'mqtts://admin_user@lora-dev.saatwash.com:8883',
+      );
+      expect(redacted).toBe('mqtts://***@lora-dev.saatwash.com:8883');
+      expect(redacted).not.toContain('admin_user');
+    });
+
+    it('should leave broker URIs without userinfo unchanged', () => {
+      expect(
+        service.redactBrokerUrl('mqtts://lora-dev.saatwash.com:8883'),
+      ).toBe('mqtts://lora-dev.saatwash.com:8883');
+      expect(service.redactBrokerUrl('')).toBe('');
+      expect(service.redactBrokerUrl(undefined)).toBe('');
+    });
+
+    it('should redact broker URI credentials in application logs during connectMqtt', () => {
+      const logSpy = jest.spyOn((service as any).logger, 'log');
+      const sensitiveBrokerUrl =
+        'mqtts://operator:SecretBrokerPass999@lora-dev.saatwash.com:8883';
+
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL') return sensitiveBrokerUrl;
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID')
+          return 'smartbin-backend-subscriber';
+        return undefined;
+      });
+
+      service.connectMqtt(sensitiveBrokerUrl);
+
+      // Verify that mqtt.connect received the full URI for authentication
+      expect(mqtt.connect).toHaveBeenCalledWith(
+        sensitiveBrokerUrl,
+        expect.any(Object),
+      );
+
+      // Verify that NONE of the logged messages leak the credentials
+      const loggedMessages = logSpy.mock.calls
+        .map((args) => args.join(' '))
+        .join('\n');
+      expect(loggedMessages).not.toContain('SecretBrokerPass999');
+      expect(loggedMessages).not.toContain('operator:SecretBrokerPass999');
+      expect(loggedMessages).toContain(
+        'mqtts://***:***@lora-dev.saatwash.com:8883',
+      );
+    });
+
+    it('should redact broker URI credentials in getStatus()', () => {
+      const sensitiveBrokerUrl =
+        'mqtts://myuser:mypassword@broker.example.com:8883';
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL') return sensitiveBrokerUrl;
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID')
+          return 'smartbin-backend-subscriber';
+        return undefined;
+      });
+
+      const status = service.getStatus();
+      expect(status.brokerUrl).toBe('mqtts://***:***@broker.example.com:8883');
+      expect(status.brokerUrl).not.toContain('mypassword');
     });
   });
 
