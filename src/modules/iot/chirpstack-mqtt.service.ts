@@ -49,6 +49,9 @@ export class ChirpstackMqttService
       return;
     }
 
+    // Fail startup immediately if an unsupported protocol version is configured
+    this.getProtocolVersion();
+
     this.connectMqtt(brokerUrl);
   }
 
@@ -84,36 +87,54 @@ export class ChirpstackMqttService
   }
 
   /**
-   * Configures a stable and unique client ID per replica.
+   * Configures a stable and durable client ID per replica.
    * Persistent sessions (clean: false) require the client ID to remain stable across
-   * reconnects for the same replica so the broker can correlate the subscription and
-   * replay unacknowledged QoS 1 uplinks.
+   * reconnects and process restarts (systemd, PM2, container restarts) for the same replica
+   * so the broker can correlate the subscription and replay unacknowledged/queued QoS 1 uplinks.
    *
    * When no explicit CHIRPSTACK_MQTT_CLIENT_ID is configured, the ID is derived
-   * uniquely per replica by appending the hostname and process PID. This prevents multiple
-   * replicas from sharing the same ID, which would cause the broker to evict sibling
-   * replicas in a continuous reconnect loop.
-   * If an explicit CHIRPSTACK_MQTT_CLIENT_ID template is supplied with ${HOSTNAME} or ${PID},
+   * from a durable per-replica identity (hostname / Pod name / PM2 cluster instance) WITHOUT process.pid.
+   * Omitting PID ensures that a process restart does not create a new orphaned broker session,
+   * preserving queued messages.
+   *
+   * If an explicit CHIRPSTACK_MQTT_CLIENT_ID template is supplied with ${HOSTNAME} or ${INSTANCE_ID},
    * they are automatically resolved to preserve per-replica uniqueness.
    */
   getClientId(): string {
     const configured = this.configService
       .get<string>('CHIRPSTACK_MQTT_CLIENT_ID')
       ?.trim();
-    const hostname = os
-      .hostname()
-      .replace(/[^a-zA-Z0-9-]/g, '-')
-      .slice(0, 23);
+    const rawHostname =
+      process.env.POD_NAME || os.hostname() || 'smartbin-replica';
+    const hostname =
+      rawHostname.replace(/[^a-zA-Z0-9-]/g, '-').slice(0, 23) ||
+      'smartbin-replica';
+
+    const instance =
+      process.env.NODE_APP_INSTANCE ||
+      process.env.INSTANCE_ID ||
+      process.env.pm_id;
+    const durableInstanceSuffix =
+      instance && /^[a-zA-Z0-9_-]+$/.test(instance) ? `-${instance}` : '';
 
     if (configured) {
+      if (configured.includes('${PID}') || configured.includes('$PID')) {
+        this.logger.warn(
+          'Configured CHIRPSTACK_MQTT_CLIENT_ID contains ${PID}. Process IDs change across restarts, causing broker-queued messages in persistent sessions to be stranded.',
+        );
+      }
       return configured
         .replace(/\${?HOSTNAME}?/gi, hostname)
+        .replace(/\${?INSTANCE_ID}?/gi, instance || '0')
         .replace(/\${?PID}?/gi, String(process.pid));
     }
 
-    // Generate a replica-unique fallback: hostname + PID ensures each process
-    // gets its own MQTT session even when horizontally scaled.
-    return `smartbin-sub-${hostname}-${process.pid}`;
+    // Generate a durable per-replica fallback identity:
+    // Uses hostname (Kubernetes Pod name, container ID, or machine host) and
+    // durable cluster instance (PM2 NODE_APP_INSTANCE) without PID.
+    // This ensures client ID remains stable across process/systemd/PM2 restarts
+    // so persistent sessions (clean: false) reliably resume and receive queued QoS 1 messages.
+    return `smartbin-sub-${hostname}${durableInstanceSuffix}`;
   }
 
   /**
@@ -154,17 +175,25 @@ export class ChirpstackMqttService
   }
 
   /**
-   * MQTT protocol version (default: 5 for MQTT 5.0).
-   * MQTT 5.0 is required for customHandleAcks to defer PUBACK until durable DB ingestion completes.
+   * MQTT protocol version (requires 5 for MQTT 5.0).
+   * MQTT 5.0 is required for customHandleAcks to defer PUBACK until durable DB ingestion completes,
+   * and for sessionExpiryInterval in CONNECT properties.
+   * If an unsupported protocol version (e.g. 3 or 4) is configured, startup fails.
    */
-  getProtocolVersion(): 5 | 4 | 3 {
-    const val = parseInt(
-      this.configService
-        .get<string>('CHIRPSTACK_MQTT_PROTOCOL_VERSION')
-        ?.trim() || '5',
-      10,
-    );
-    return val === 3 || val === 4 ? val : 5;
+  getProtocolVersion(): 5 {
+    const rawVal = this.configService
+      .get<string>('CHIRPSTACK_MQTT_PROTOCOL_VERSION')
+      ?.trim();
+    if (!rawVal) {
+      return 5;
+    }
+    const val = parseInt(rawVal, 10);
+    if (val !== 5) {
+      throw new Error(
+        `Unsupported MQTT protocol version "${rawVal}". MQTT v5 is required to guarantee deferred QoS acknowledgment and persistent session management.`,
+      );
+    }
+    return 5;
   }
 
   /**

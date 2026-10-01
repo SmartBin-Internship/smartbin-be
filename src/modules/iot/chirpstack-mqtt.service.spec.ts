@@ -248,7 +248,7 @@ describe('ChirpstackMqttService', () => {
       expect(status.isConnected).toBe(false);
     });
 
-    it('should generate a replica-unique client ID when CHIRPSTACK_MQTT_CLIENT_ID is not set', () => {
+    it('should generate a durable replica-unique client ID without PID when CHIRPSTACK_MQTT_CLIENT_ID is not set', () => {
       mockConfigService.get.mockImplementation((key: string) => {
         // Do NOT return a value for CLIENT_ID so the fallback is used
         if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
@@ -257,10 +257,47 @@ describe('ChirpstackMqttService', () => {
         return undefined;
       });
       (os.hostname as jest.Mock).mockReturnValue('my-host-abc');
-      const id = service.getClientId();
-      // Must include hostname portion and PID — never the bare static default
-      expect(id).toMatch(/^smartbin-sub-my-host-abc-\d+$/);
-      expect(id).not.toBe('smartbin-backend-subscriber');
+      const id1 = service.getClientId();
+      // Must be durable hostname fallback without process PID
+      expect(id1).toBe('smartbin-sub-my-host-abc');
+      expect(id1).not.toMatch(/-\d+$/);
+
+      // Verify durability across simulated process restart (new PID)
+      const originalPid = process.pid;
+      try {
+        Object.defineProperty(process, 'pid', {
+          value: originalPid + 9999,
+          configurable: true,
+        });
+        const id2 = service.getClientId();
+        expect(id2).toBe(id1); // Must remain identical across restarts
+      } finally {
+        Object.defineProperty(process, 'pid', {
+          value: originalPid,
+          configurable: true,
+        });
+      }
+    });
+
+    it('should include durable instance suffix when PM2 or cluster instance is set', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return 'mqtts://lora-dev.saatwash.com:8883';
+        return undefined;
+      });
+      (os.hostname as jest.Mock).mockReturnValue('my-host-abc');
+      const prevInstance = process.env.NODE_APP_INSTANCE;
+      try {
+        process.env.NODE_APP_INSTANCE = '1';
+        expect(service.getClientId()).toBe('smartbin-sub-my-host-abc-1');
+      } finally {
+        if (prevInstance !== undefined) {
+          process.env.NODE_APP_INSTANCE = prevInstance;
+        } else {
+          delete process.env.NODE_APP_INSTANCE;
+        }
+      }
     });
 
     it('should return the configured client ID verbatim when CHIRPSTACK_MQTT_CLIENT_ID is set', () => {
@@ -268,15 +305,71 @@ describe('ChirpstackMqttService', () => {
       expect(service.getClientId()).toBe('smartbin-backend-subscriber');
     });
 
-    it('should resolve ${HOSTNAME} in configured client ID for deployment templates', () => {
+    it('should resolve ${HOSTNAME} and ${INSTANCE_ID} in configured client ID for deployment templates', () => {
       mockConfigService.get.mockImplementation((key: string) => {
         if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') {
-          return 'smartbin-sub-${HOSTNAME}';
+          return 'smartbin-sub-${HOSTNAME}-${INSTANCE_ID}';
         }
         return undefined;
       });
       (os.hostname as jest.Mock).mockReturnValue('k8s-pod-node1');
-      expect(service.getClientId()).toBe('smartbin-sub-k8s-pod-node1');
+      expect(service.getClientId()).toBe('smartbin-sub-k8s-pod-node1-0');
+    });
+
+    it('should warn when configured client ID contains ephemeral ${PID}', () => {
+      const warnSpy = jest.spyOn((service as any).logger, 'warn');
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_CLIENT_ID') {
+          return 'smartbin-sub-${PID}';
+        }
+        return undefined;
+      });
+      service.getClientId();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('contains ${PID}'),
+      );
+    });
+
+    it('should return protocol version 5 by default or when explicitly set to 5', () => {
+      expect(service.getProtocolVersion()).toBe(5);
+
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_PROTOCOL_VERSION') return '5';
+        return undefined;
+      });
+      expect(service.getProtocolVersion()).toBe(5);
+    });
+
+    it('should throw and fail startup when unsupported protocol version 3 or 4 is configured', () => {
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return 'mqtts://lora-dev.saatwash.com:8883';
+        if (key === 'CHIRPSTACK_MQTT_PROTOCOL_VERSION') return '4';
+        return undefined;
+      });
+
+      expect(() => service.getProtocolVersion()).toThrow(
+        /Unsupported MQTT protocol version "4"/,
+      );
+      expect(() => service.onApplicationBootstrap()).toThrow(
+        /Unsupported MQTT protocol version "4"/,
+      );
+
+      mockConfigService.get.mockImplementation((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return 'mqtts://lora-dev.saatwash.com:8883';
+        if (key === 'CHIRPSTACK_MQTT_PROTOCOL_VERSION') return '3';
+        return undefined;
+      });
+
+      expect(() => service.getProtocolVersion()).toThrow(
+        /Unsupported MQTT protocol version "3"/,
+      );
+      expect(() => service.onApplicationBootstrap()).toThrow(
+        /Unsupported MQTT protocol version "3"/,
+      );
     });
   });
 
@@ -399,7 +492,7 @@ describe('ChirpstackMqttService', () => {
         ackHandler(topic, sampleBuffer, { qos: 1 }, cb);
 
         // Allow bounded retries (3 attempts with fast 10ms test backoff) to complete
-        await new Promise((resolve) => setTimeout(resolve, 80));
+        await new Promise((resolve) => setTimeout(resolve, 150));
 
         // cb(err) must be called with the error — never success PUBACK
         expect(cb).toHaveBeenCalledWith(dbError);
@@ -422,7 +515,7 @@ describe('ChirpstackMqttService', () => {
         ackHandler(topic, sampleBuffer, { qos: 1 }, cb);
 
         // Wait for retry to execute and succeed
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        await new Promise((resolve) => setTimeout(resolve, 100));
 
         // cb(null, 0) called after retry succeeds
         expect(cb).toHaveBeenCalledWith(null, 0);

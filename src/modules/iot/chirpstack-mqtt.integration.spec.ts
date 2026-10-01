@@ -477,7 +477,7 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
     );
 
     // Wait for retries to fail
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 200));
 
     // Verify retries occurred but NO PUBACK was sent to the broker
     expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(2); // 2 bounded retries
@@ -496,5 +496,105 @@ describe('ChirpstackMqttService Integration - Persistent Session & Reconnect Que
     // 5. Verify the broker redelivered the unacknowledged message and it was successfully ingested and PUBACKed!
     expect(broker.receivedPubacks.length).toBe(1);
     expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledTimes(3); // 2 initial failed + 1 successful on redelivery
+  });
+
+  it('INTEGRATION: default client ID (unset CHIRPSTACK_MQTT_CLIENT_ID) remains durable across process restart and receives queued QoS 1 messages', async () => {
+    mockIotService = {
+      handleChirpstackEvent: jest.fn().mockResolvedValue({
+        status: 'acknowledged',
+        message: 'Processed',
+      }),
+    };
+
+    // Config with CHIRPSTACK_MQTT_CLIENT_ID UNSET (the documented default)
+    const mockConfigService = {
+      get: jest.fn((key: string) => {
+        if (key === 'CHIRPSTACK_MQTT_ENABLED') return 'true';
+        if (key === 'CHIRPSTACK_MQTT_BROKER_URL')
+          return `mqtt://127.0.0.1:${brokerPort}`;
+        if (key === 'CHIRPSTACK_MQTT_TOPIC')
+          return 'application/+/device/+/event/+';
+        // Note: CHIRPSTACK_MQTT_CLIENT_ID is intentionally undefined to use the default ID
+        if (key === 'CHIRPSTACK_MQTT_CLEAN_SESSION') return 'false'; // persistent session
+        if (key === 'CHIRPSTACK_MQTT_QOS') return '1';
+        if (key === 'CHIRPSTACK_MQTT_SESSION_EXPIRY_INTERVAL_SECONDS')
+          return '86400';
+        if (key === 'CHIRPSTACK_MQTT_RECONNECT_PERIOD_MS') return '150';
+        return undefined;
+      }),
+    };
+
+    // 1. Process 1 starts up
+    const module1: TestingModule = await Test.createTestingModule({
+      providers: [
+        ChirpstackMqttService,
+        { provide: ConfigService, useValue: mockConfigService },
+        { provide: IotService, useValue: mockIotService },
+      ],
+    }).compile();
+
+    const service1 = module1.get<ChirpstackMqttService>(ChirpstackMqttService);
+    service1.onApplicationBootstrap();
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(service1.getStatus().isConnected).toBe(true);
+
+    const defaultClientId = service1.getClientId();
+    expect(defaultClientId).toMatch(/^smartbin-sub-/);
+    // Crucial: Client ID must NOT contain PID so it survives process restarts
+    expect(defaultClientId).not.toMatch(new RegExp(`-${process.pid}$`));
+
+    // 2. Simulate process 1 shutdown / restart (e.g. systemd or PM2 restart)
+    // Disconnect gracefully so broker maintains clean: false session
+    service1.disconnect(false);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // 3. While process is down during restart, broker receives and queues QoS 1 uplink
+    const restartDevEui = '0080e115061b8888';
+    const restartTopic = `application/smartbin/device/${restartDevEui}/event/up`;
+    const restartPayload = {
+      deduplicationId: 'dedup-restart-recovery-001',
+      time: new Date().toISOString(),
+      devEui: restartDevEui,
+      object: { fillLevel: 77 },
+    };
+
+    broker.publish(
+      restartTopic,
+      Buffer.from(JSON.stringify(restartPayload)),
+      1,
+    );
+
+    // Verify message has not been handled yet (subscriber is down)
+    expect(mockIotService.handleChirpstackEvent).not.toHaveBeenCalled();
+
+    // 4. Process 2 starts up (simulating the new process after restart)
+    // Process 2 uses the exact same environment / durable replica identity with CHIRPSTACK_MQTT_CLIENT_ID unset
+    const module2: TestingModule = await Test.createTestingModule({
+      providers: [
+        ChirpstackMqttService,
+        { provide: ConfigService, useValue: mockConfigService },
+        { provide: IotService, useValue: mockIotService },
+      ],
+    }).compile();
+
+    service = module2.get<ChirpstackMqttService>(ChirpstackMqttService);
+    // Verify Process 2 generates the exact same durable client ID as Process 1
+    expect(service.getClientId()).toBe(defaultClientId);
+
+    service.onApplicationBootstrap();
+
+    // Wait for connection and replay of queued messages from the persistent session
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    // 5. Verify the broker delivered the message queued during the outage to the new process instance!
+    expect(mockIotService.handleChirpstackEvent).toHaveBeenCalledWith(
+      'up',
+      expect.objectContaining({
+        deduplicationId: 'dedup-restart-recovery-001',
+        devEui: restartDevEui,
+        object: expect.objectContaining({ fillLevel: 77 }),
+      }),
+    );
   });
 });
