@@ -1,4 +1,5 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   IsOptional,
   IsString,
@@ -6,6 +7,7 @@ import {
   IsArray,
   IsNumber,
   IsBoolean,
+  ValidateNested,
 } from 'class-validator';
 
 export class ChirpStackDeviceInfo {
@@ -44,12 +46,13 @@ export class ChirpStackDeviceInfo {
   @IsString()
   deviceName?: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     description: 'LoRaWAN Device EUI (hex string)',
     example: '0102030405060708',
   })
+  @IsOptional()
   @IsString()
-  devEui!: string;
+  devEui?: string;
 
   @ApiPropertyOptional({ description: 'Custom device tags' })
   @IsOptional()
@@ -122,6 +125,8 @@ export class ChirpStackUplinkDto {
   @ApiPropertyOptional({ description: 'Device information metadata' })
   @IsOptional()
   @IsObject()
+  @ValidateNested()
+  @Type(() => ChirpStackDeviceInfo)
   deviceInfo?: ChirpStackDeviceInfo;
 
   @ApiPropertyOptional({
@@ -188,6 +193,8 @@ export class ChirpStackUplinkDto {
   })
   @IsOptional()
   @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ChirpStackRxInfo)
   rxInfo?: ChirpStackRxInfo[];
 
   @ApiPropertyOptional({ description: 'Transmission info' })

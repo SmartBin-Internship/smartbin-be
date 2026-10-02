@@ -31,6 +31,7 @@ import {
   toCanonicalDistrictName,
 } from '../../common/utils/district-jurisdiction.util';
 import { SystemSettingsService } from '../system-settings/system-settings.service';
+import { WebsocketService } from '../websocket/websocket.service';
 
 export interface RequestUser {
   userId: string;
@@ -53,6 +54,7 @@ export class CollectorsService {
     private readonly alertRepository: Repository<Alert>,
     @InjectRepository(CollectionLog)
     private readonly collectionLogRepository: Repository<CollectionLog>,
+    private readonly websocketService: WebsocketService,
     @Optional()
     private readonly settingsService?: SystemSettingsService,
   ) {}
@@ -218,7 +220,7 @@ export class CollectorsService {
     }
 
     if (dto.email) {
-      // 👈 Normalize updated email
+      // Normalize updated email
       const normalizedEmail = dto.email.trim().toLowerCase();
 
       if (normalizedEmail !== collector.email) {
@@ -333,90 +335,140 @@ export class CollectorsService {
     );
 
     // 4. Execute log creation and bin status reset inside a single atomic transaction
-    return this.dataSource.transaction(async (transactionalEntityManager) => {
-      // 4.1 Fetch BinStatus inside transaction to snapshot fill level or reset status
-      const binStatus = await transactionalEntityManager.findOne(BinStatus, {
-        where: { binId: dto.binId },
-      });
-      if (dto.idempotencyKey) {
-        const existingLog = await transactionalEntityManager.findOne(
-          CollectionLog,
+    const result = await this.dataSource.transaction(
+      async (transactionalEntityManager) => {
+        // 4.1 Fetch BinStatus inside transaction to snapshot fill level or reset status
+        const binStatus = await transactionalEntityManager.findOne(BinStatus, {
+          where: { binId: dto.binId },
+        });
+        if (dto.idempotencyKey) {
+          const existingLog = await transactionalEntityManager.findOne(
+            CollectionLog,
+            {
+              where: { binId: dto.binId, idempotencyKey: dto.idempotencyKey },
+            },
+          );
+          if (existingLog) {
+            return {
+              savedLog: existingLog,
+              isReplay: true as const,
+              ownerId: bin.ownerId ?? null,
+              collectedAlert: null as Alert | null,
+              statusAfter: binStatus?.status ?? null,
+              fillAfter: binStatus?.fillLevelPct ?? null,
+            };
+          }
+        }
+
+        const fillLevelBefore =
+          dto.fillLevelBefore ?? binStatus?.fillLevelPct ?? 0;
+
+        // 4.2 Create and save the Collection Log
+        const log = transactionalEntityManager.create(CollectionLog, {
+          binId: dto.binId,
+          collectorId: effectiveCollectorId,
+          ownerId: bin.ownerId ?? null,
+          fillLevelBefore,
+          paidAmount: dto.paidAmount ?? null,
+          idempotencyKey: dto.idempotencyKey ?? null,
+          notes: dto.notes ?? null,
+        });
+
+        const savedLog = await transactionalEntityManager.save(log);
+
+        // 4.3 Reset BinStatus within the same transaction
+        let statusAfter: BinStatusEnum | null = binStatus?.status ?? null;
+        let fillAfter: number | null = binStatus?.fillLevelPct ?? null;
+
+        if (binStatus) {
+          binStatus.fillLevelPct = 0;
+          binStatus.lastCollectedAt = new Date();
+          binStatus.recordedAt = new Date();
+
+          if (
+            binStatus.status !== BinStatusEnum.OFFLINE &&
+            binStatus.status !== BinStatusEnum.MAINTENANCE
+          ) {
+            binStatus.status = BinStatusEnum.AVAILABLE;
+          }
+
+          await transactionalEntityManager.save(binStatus);
+          statusAfter = binStatus.status;
+          fillAfter = binStatus.fillLevelPct;
+        }
+
+        // 4.4 Resolve active BIN_FULL and BIN_WARNING alerts in the same transaction
+        await transactionalEntityManager.update(
+          Alert,
           {
-            where: { binId: dto.binId, idempotencyKey: dto.idempotencyKey },
+            binId: dto.binId,
+            isResolved: false,
+            type: In([AlertType.BIN_FULL, AlertType.BIN_WARNING]),
+          },
+          {
+            isResolved: true,
+            resolvedAt: new Date(),
           },
         );
-        if (existingLog) {
-          return existingLog;
-        }
-      }
 
-      const fillLevelBefore =
-        dto.fillLevelBefore ?? binStatus?.fillLevelPct ?? 0;
+        // 4.5 Notify owner: bin was collected (stays unresolved for owner list)
+        const binName = bin.name || dto.binId;
+        const collectorName = collector.name || 'a collector';
+        const noteSuffix =
+          dto.notes && dto.notes.trim() ? ` Note: ${dto.notes.trim()}` : '';
 
-      // 4.2 Create and save the Collection Log
-      const log = transactionalEntityManager.create(CollectionLog, {
-        binId: dto.binId,
-        collectorId: effectiveCollectorId,
-        ownerId: bin.ownerId ?? null,
-        fillLevelBefore,
-        paidAmount: dto.paidAmount ?? null,
-        idempotencyKey: dto.idempotencyKey ?? null,
-        notes: dto.notes ?? null,
-      });
-
-      const savedLog = await transactionalEntityManager.save(log);
-
-      // 4.3 Reset BinStatus within the same transaction
-      if (binStatus) {
-        binStatus.fillLevelPct = 0;
-        binStatus.lastCollectedAt = new Date();
-        binStatus.recordedAt = new Date();
-
-        if (
-          binStatus.status !== BinStatusEnum.OFFLINE &&
-          binStatus.status !== BinStatusEnum.MAINTENANCE
-        ) {
-          binStatus.status = BinStatusEnum.AVAILABLE;
-        }
-
-        await transactionalEntityManager.save(binStatus);
-      }
-
-      // 4.4 Resolve active BIN_FULL and BIN_WARNING alerts in the same transaction
-      await transactionalEntityManager.update(
-        Alert,
-        {
+        const collectedAlert = transactionalEntityManager.create(Alert, {
           binId: dto.binId,
+          type: AlertType.BIN_COLLECTED,
+          severity: getDefaultSeverityForType(AlertType.BIN_COLLECTED),
+          message: `Bin "${binName}" was collected by ${collectorName}.${noteSuffix}`,
           isResolved: false,
-          type: In([AlertType.BIN_FULL, AlertType.BIN_WARNING]),
-        },
-        {
-          isResolved: true,
-          resolvedAt: new Date(),
-        },
-      );
+          isAcknowledged: false,
+          triggeredAt: new Date(),
+        });
+        const savedAlert =
+          await transactionalEntityManager.save(collectedAlert);
 
-      // 4.5 Notify owner: bin was collected.
-      // This alert must remain ACTIVE (isResolved: false) so it appears on
-      // owner-facing unresolved/active alert endpoints.
-      const binName = bin.name || dto.binId;
-      const collectorName = collector.name || 'a collector';
-      const noteSuffix =
-        dto.notes && dto.notes.trim() ? ` Note: ${dto.notes.trim()}` : '';
+        return {
+          savedLog,
+          isReplay: false as const,
+          ownerId: bin.ownerId ?? null,
+          collectedAlert: savedAlert,
+          statusAfter,
+          fillAfter,
+        };
+      },
+    );
 
-      const collectedAlert = transactionalEntityManager.create(Alert, {
+    // 5. After commit: live update owner UI (bin card + bell)
+    // Skip emits on idempotent replay so we don't spam sockets
+    if (!result.isReplay && result.ownerId) {
+      this.websocketService.emitToOwner(result.ownerId, 'bin:updated', {
         binId: dto.binId,
-        type: AlertType.BIN_COLLECTED,
-        severity: getDefaultSeverityForType(AlertType.BIN_COLLECTED),
-        message: `Bin "${binName}" was collected by ${collectorName}.${noteSuffix}`,
-        isResolved: false,
-        isAcknowledged: false,
-        triggeredAt: new Date(),
+        status: result.statusAfter,
+        fillLevelPct: result.fillAfter,
+        reason: 'collected',
       });
-      await transactionalEntityManager.save(collectedAlert);
 
-      return savedLog;
-    });
+      if (result.collectedAlert) {
+        this.websocketService.emitToOwner(result.ownerId, 'alert:created', {
+          id: result.collectedAlert.id,
+          binId: result.collectedAlert.binId,
+          type: result.collectedAlert.type,
+          severity: result.collectedAlert.severity,
+          message: result.collectedAlert.message,
+          isResolved: result.collectedAlert.isResolved,
+          triggeredAt: result.collectedAlert.triggeredAt,
+        });
+      }
+
+      this.websocketService.emitToOwner(result.ownerId, 'alerts-updated', {
+        binId: dto.binId,
+        reason: 'collected',
+      });
+    }
+
+    return result.savedLog;
   }
 
   /**

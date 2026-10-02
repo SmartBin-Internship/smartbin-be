@@ -14,6 +14,7 @@ import { BinStatus, BinStatusEnum } from '../bins/entities/bin-status.entity';
 import { Alert, AlertType } from '../alerts/entities/alert.entity';
 import { CollectionLog } from './entities/collection_log.entity';
 import { getCanonicalDistrictVariants } from '../../common/utils/district-jurisdiction.util';
+import { WebsocketService } from '../websocket/websocket.service';
 
 describe('CollectorsService', () => {
   let service: CollectorsService;
@@ -66,6 +67,14 @@ describe('CollectorsService', () => {
     transaction: jest.fn(),
   };
 
+  // ✅ NEW: mock WebsocketService (required constructor dependency)
+  const mockWebsocketService = {
+    emitToOwner: jest.fn(),
+    emitToAdmins: jest.fn(),
+    emitToSuperAdmins: jest.fn(),
+    emitToDistrict: jest.fn(),
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
     mockUserRepo.createQueryBuilder.mockReturnValue(mockUserQueryBuilder);
@@ -85,6 +94,8 @@ describe('CollectorsService', () => {
           provide: getRepositoryToken(CollectionLog),
           useValue: mockCollectionLogRepo,
         },
+        // ✅ NEW: provide the required WebsocketService
+        { provide: WebsocketService, useValue: mockWebsocketService },
       ],
     }).compile();
 
@@ -181,6 +192,9 @@ describe('CollectorsService', () => {
           ),
       };
 
+      // ✅ FIX: constructor order is
+      // (dataSource, userRepo, binRepo, binStatusRepo, alertRepo,
+      //  collectionLogRepo, websocketService, settingsService?)
       const customService = new CollectorsService(
         mockDataSource as any,
         mockUserRepo as any,
@@ -188,6 +202,7 @@ describe('CollectorsService', () => {
         mockBinStatusRepo as any,
         mockAlertRepo as any,
         mockCollectionLogRepo as any,
+        mockWebsocketService as any, // <-- websocket BEFORE settings
         mockSettings as any,
       );
 
@@ -564,6 +579,57 @@ describe('CollectorsService', () => {
         ([entity]) => entity?.type === AlertType.BIN_COLLECTED,
       );
       expect(savedAlert).toBeDefined();
+
+      // ✅ NEW: assert owner-facing WebSocket emits
+      expect(mockWebsocketService.emitToOwner).toHaveBeenCalledWith(
+        'owner-1',
+        'bin:updated',
+        expect.objectContaining({
+          binId: 'bin-1',
+          reason: 'collected',
+        }),
+      );
+      expect(mockWebsocketService.emitToOwner).toHaveBeenCalledWith(
+        'owner-1',
+        'alert:created',
+        expect.objectContaining({
+          binId: 'bin-1',
+          type: AlertType.BIN_COLLECTED,
+        }),
+      );
+      expect(mockWebsocketService.emitToOwner).toHaveBeenCalledWith(
+        'owner-1',
+        'alerts-updated',
+        expect.objectContaining({
+          binId: 'bin-1',
+          reason: 'collected',
+        }),
+      );
+    });
+
+    it('should not emit WebSocket events on idempotent replay', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        name: 'Collector 1',
+        role: UserRole.COLLECTOR,
+        isActive: true,
+      });
+
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        district: 'Daun Penh',
+        ownerId: 'owner-1',
+        name: 'Bin One',
+      });
+
+      setupTransactionMock({
+        existingLog: { id: 'existing-log', idempotencyKey: 'key-123' },
+      });
+
+      await service.createCollectionLog(collectorUser, dto);
+
+      // ✅ NEW: no owner emits on replay
+      expect(mockWebsocketService.emitToOwner).not.toHaveBeenCalled();
     });
 
     it('should reject COLLECTOR trying to record collection for another collectorId with BadRequestException', async () => {
