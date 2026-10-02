@@ -10,6 +10,7 @@ import { AlertsModule } from '../alerts/alerts.module';
 import { IotController } from './iot.controller';
 import { IotService } from './iot.service';
 import { ChirpstackBridgeService } from './chirpstack-bridge.service';
+import { ChirpstackMqttService } from './chirpstack-mqtt.service';
 
 @Module({
   imports: [
@@ -24,7 +25,7 @@ import { ChirpstackBridgeService } from './chirpstack-bridge.service';
     AlertsModule,
   ],
   controllers: [IotController],
-  providers: [IotService, ChirpstackBridgeService],
-  exports: [IotService, ChirpstackBridgeService],
+  providers: [IotService, ChirpstackBridgeService, ChirpstackMqttService],
+  exports: [IotService, ChirpstackBridgeService, ChirpstackMqttService],
 })
 export class IotModule {}

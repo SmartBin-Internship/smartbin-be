@@ -12,6 +12,7 @@ import { configureTrustProxy } from './config/proxy.config';
 import { swaggerConfig } from './config/swagger.config';
 
 async function bootstrap() {
+  // Bootstrap application
   const logger = new Logger('Bootstrap');
 
   process.on('unhandledRejection', (reason: unknown) => {

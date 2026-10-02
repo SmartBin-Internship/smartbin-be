@@ -185,21 +185,31 @@ export class IotService {
           ? obj.snr
           : undefined;
 
-    // Fallback decoding from raw base64 data if object has no fillLevel
-    let parsedFill: number | undefined =
-      rawFill != null && !isNaN(Number(rawFill)) ? Number(rawFill) : undefined;
+    // Extract fill and battery from firmware raw bytes (Byte 0 = Fill, Byte 1 = Battery)
+    // or fallback to pre-decoded object fields
+    let parsedFill: number | undefined;
+    let parsedBattery: number | undefined;
 
-    let parsedBattery: number | undefined =
-      rawBattery != null && !isNaN(Number(rawBattery))
-        ? Number(rawBattery)
-        : undefined;
-
-    if (parsedFill === undefined && payload.data) {
+    if (payload.data) {
       const decoded = this.decodeBase64Payload(payload.data);
-      if (decoded.fillLevel !== undefined) parsedFill = decoded.fillLevel;
-      if (parsedBattery === undefined && decoded.battery !== undefined) {
+      if (decoded.fillLevel !== undefined) {
+        parsedFill = decoded.fillLevel;
+      }
+      if (decoded.battery !== undefined) {
         parsedBattery = decoded.battery;
       }
+    }
+
+    if (parsedFill === undefined && rawFill != null && !isNaN(Number(rawFill))) {
+      parsedFill = Number(rawFill);
+    }
+
+    if (
+      parsedBattery === undefined &&
+      rawBattery != null &&
+      !isNaN(Number(rawBattery))
+    ) {
+      parsedBattery = Number(rawBattery);
     }
 
     const fill =
@@ -216,7 +226,10 @@ export class IotService {
     const BATTERY_LOW_THRESHOLD = 15;
     const throttleSeconds = this.getReadingThrottleSeconds();
     const deltaBypassPct = this.getDeltaBypassPct();
-    const deduplicationId = payload.deduplicationId?.trim() || null;
+    const deduplicationId =
+      typeof payload.deduplicationId === 'string'
+        ? payload.deduplicationId.trim() || null
+        : null;
 
     let shouldRecordReading = false;
     let elapsedSeconds = Infinity;
@@ -733,7 +746,10 @@ export class IotService {
         const seenGwEuis = new Set<string>();
         for (const rxItem of payload.rxInfo) {
           if (!rxItem?.gatewayId) continue;
-          const gwEui = rxItem.gatewayId.trim();
+          const gwEui =
+            typeof rxItem.gatewayId === 'string'
+              ? rxItem.gatewayId.trim()
+              : String(rxItem.gatewayId || '').trim();
           const lowerEui = gwEui.toLowerCase();
           if (seenGwEuis.has(lowerEui)) continue;
           seenGwEuis.add(lowerEui);
@@ -936,8 +952,9 @@ export class IotService {
    * Helper to extract devEui from various ChirpStack JSON shapes.
    */
   private extractDevEui(payload: ChirpStackUplinkDto): string {
-    const eui =
+    const raw =
       payload.deviceInfo?.devEui || payload.devEui || payload.devEUI || '';
+    const eui = typeof raw === 'string' ? raw : String(raw || '');
     return eui.trim();
   }
 
@@ -996,7 +1013,10 @@ export class IotService {
     rxLoc?: { latitude?: number; longitude?: number },
   ): Promise<void> {
     try {
-      const gwEui = gatewayId.trim();
+      const gwEui =
+        typeof gatewayId === 'string'
+          ? gatewayId.trim()
+          : String(gatewayId || '').trim();
       const existingGw = await this.gatewayRepository.findOne({
         where: { eui: ILike(gwEui) },
       });
