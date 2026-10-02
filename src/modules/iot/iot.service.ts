@@ -185,21 +185,31 @@ export class IotService {
           ? obj.snr
           : undefined;
 
-    // Fallback decoding from raw base64 data if object has no fillLevel
-    let parsedFill: number | undefined =
-      rawFill != null && !isNaN(Number(rawFill)) ? Number(rawFill) : undefined;
+    // Extract fill and battery from firmware raw bytes (Byte 0 = Fill, Byte 1 = Battery)
+    // or fallback to pre-decoded object fields
+    let parsedFill: number | undefined;
+    let parsedBattery: number | undefined;
 
-    let parsedBattery: number | undefined =
-      rawBattery != null && !isNaN(Number(rawBattery))
-        ? Number(rawBattery)
-        : undefined;
-
-    if (parsedFill === undefined && payload.data) {
+    if (payload.data) {
       const decoded = this.decodeBase64Payload(payload.data);
-      if (decoded.fillLevel !== undefined) parsedFill = decoded.fillLevel;
-      if (parsedBattery === undefined && decoded.battery !== undefined) {
+      if (decoded.fillLevel !== undefined) {
+        parsedFill = decoded.fillLevel;
+      }
+      if (decoded.battery !== undefined) {
         parsedBattery = decoded.battery;
       }
+    }
+
+    if (parsedFill === undefined && rawFill != null && !isNaN(Number(rawFill))) {
+      parsedFill = Number(rawFill);
+    }
+
+    if (
+      parsedBattery === undefined &&
+      rawBattery != null &&
+      !isNaN(Number(rawBattery))
+    ) {
+      parsedBattery = Number(rawBattery);
     }
 
     const fill =
