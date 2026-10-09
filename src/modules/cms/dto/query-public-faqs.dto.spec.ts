@@ -43,6 +43,18 @@ describe('QueryPublicFaqsDto', () => {
     await expect(transform({})).resolves.toEqual({});
   });
 
+  it('accepts a supported public language', async () => {
+    await expect(transform({ lang: 'km' })).resolves.toMatchObject({
+      lang: 'km',
+    });
+  });
+
+  it('rejects an unsupported public language', async () => {
+    await expect(transform({ lang: 'fr' })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+  });
+
   it('rejects a category that was never in the retired enum', async () => {
     await expect(transform({ category: 'Sponsorship' })).rejects.toBeInstanceOf(
       BadRequestException,

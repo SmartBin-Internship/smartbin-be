@@ -14,6 +14,11 @@ import {
   CmsProductCapacity,
   CmsProductStatus,
 } from '../entities/cms-product.entity';
+import {
+  IsCmsTranslations,
+  PRODUCT_TRANSLATION_SCHEMA,
+} from './is-cms-translations.validator';
+import type { CmsProductTranslation, CmsTranslations } from '../cms-locale';
 
 export class CmsProductSpecificationDto {
   @ApiProperty()
@@ -107,4 +112,20 @@ export class CreateCmsProductDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsEnum(CmsProductStatus)
   status?: CmsProductStatus;
+
+  @ApiPropertyOptional({
+    description:
+      'Khmer/Chinese overlays of name, tagline, description, badge, the text lists, and specifications (matched by `id`). A missing translation falls back to English.',
+    type: 'object',
+    additionalProperties: true,
+    example: {
+      km: {
+        name: 'SmartBin Pro',
+        specifications: [{ id: 'power', label: 'ថាមពល' }],
+      },
+    },
+  })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsCmsTranslations(PRODUCT_TRANSLATION_SCHEMA)
+  translations?: CmsTranslations<CmsProductTranslation>;
 }

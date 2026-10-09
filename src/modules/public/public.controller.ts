@@ -5,6 +5,7 @@ import { PublicService } from './public.service';
 import { QueryPublicContentDto } from '../cms/dto/query-public-content.dto';
 import { QueryPublicProductsDto } from '../cms/dto/query-public-products.dto';
 import { QueryPublicFaqsDto } from '../cms/dto/query-public-faqs.dto';
+import { PublicLangQueryDto } from '../cms/dto/public-lang-query.dto';
 
 @ApiTags('Public')
 @Controller('public')
@@ -28,8 +29,11 @@ export class PublicController {
     status: 404,
     description: 'Product not found or not published',
   })
-  getProduct(@Param('id', ParseUUIDPipe) id: string) {
-    return this.cmsService.findPublishedProduct(id);
+  getProduct(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: PublicLangQueryDto,
+  ) {
+    return this.cmsService.findPublishedProduct(id, query.lang);
   }
 
   @Get('faqs')
@@ -45,7 +49,7 @@ export class PublicController {
   })
   @ApiResponse({ status: 200, description: 'Published content sections' })
   getContent(@Query() query: QueryPublicContentDto) {
-    return this.cmsService.findPublishedContent(query.page);
+    return this.cmsService.findPublishedContent(query.page, query.lang);
   }
 
   @Get('bins')

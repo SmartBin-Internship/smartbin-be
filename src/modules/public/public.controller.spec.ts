@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { PublicController } from './public.controller';
 import { PublicService } from './public.service';
 import { CmsService } from '../cms/cms.service';
+import { CmsLocale } from '../cms/cms-locale';
 
 describe('PublicController', () => {
   let controller: PublicController;
@@ -33,10 +34,23 @@ describe('PublicController', () => {
     expect(cmsService.findPublishedProducts).toHaveBeenCalledWith(query);
   });
 
-  it('getProduct() looks up a single published product by id', () => {
+  it('getProduct() looks up a single published product by id and language', () => {
     cmsService.findPublishedProduct.mockReturnValue({ id: 'p1' });
-    expect(controller.getProduct('p1')).toEqual({ id: 'p1' });
-    expect(cmsService.findPublishedProduct).toHaveBeenCalledWith('p1');
+    expect(controller.getProduct('p1', { lang: CmsLocale.KM })).toEqual({
+      id: 'p1',
+    });
+    expect(cmsService.findPublishedProduct).toHaveBeenCalledWith(
+      'p1',
+      CmsLocale.KM,
+    );
+  });
+
+  it('getProduct() leaves the language unset when ?lang is omitted', () => {
+    void controller.getProduct('p1', {});
+    expect(cmsService.findPublishedProduct).toHaveBeenCalledWith(
+      'p1',
+      undefined,
+    );
   });
 
   it('getFaqs() passes the query through', () => {
@@ -46,10 +60,15 @@ describe('PublicController', () => {
     expect(cmsService.findPublishedFaqs).toHaveBeenCalledWith(query);
   });
 
-  it('getContent() forwards only the page name', () => {
+  it('getContent() forwards the page name and language', () => {
     cmsService.findPublishedContent.mockReturnValue(['c']);
-    expect(controller.getContent({ page: 'about' } as never)).toEqual(['c']);
-    expect(cmsService.findPublishedContent).toHaveBeenCalledWith('about');
+    expect(
+      controller.getContent({ page: 'about', lang: CmsLocale.ZH } as never),
+    ).toEqual(['c']);
+    expect(cmsService.findPublishedContent).toHaveBeenCalledWith(
+      'about',
+      CmsLocale.ZH,
+    );
   });
 
   it('getBins() delegates to the public service', () => {
