@@ -14,8 +14,16 @@ import { PublicProductSort } from './dto/query-public-products.dto';
 import { LegacyCmsFaqCategory } from './dto/query-public-faqs.dto';
 import { MinioService } from '../media/minio.service';
 import { CmsLocale } from './cms-locale';
+import { CmsTranslatorService } from './cms-translator.service';
 
 const PUBLIC_URL = 'https://cdn.example.com';
+
+/**
+ * Drains pending microtasks so a write started just before has run its async
+ * pre-lock work (`withTranslations`) and holds its lock — letting a race test
+ * pick which side locks first.
+ */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 /**
  * Stands in for `dataSource.transaction`, implementing the same per-key
@@ -122,6 +130,13 @@ describe('CmsService', () => {
     ),
     urlFromKey: jest.fn((key: string) => `${PUBLIC_URL}/${key}`),
   };
+  // Disabled, so writes keep the admin's payload as-is and never hit the API.
+  const translator = {
+    enabled: false,
+    translateContent: jest.fn(),
+    translateProduct: jest.fn(),
+    translateFaq: jest.fn(),
+  };
   let dataSource: ReturnType<typeof createMockDataSource>;
 
   beforeEach(async () => {
@@ -136,6 +151,7 @@ describe('CmsService', () => {
         { provide: getRepositoryToken(CmsFaq), useValue: faqRepo },
         { provide: MinioService, useValue: minioService },
         { provide: DataSource, useValue: dataSource },
+        { provide: CmsTranslatorService, useValue: translator },
       ],
     }).compile();
 
@@ -568,6 +584,7 @@ describe('CmsService', () => {
       const writePromise = service.createContent({
         image: 'media:uuid.png',
       } as never);
+      await settle();
       const removeFn = jest.fn().mockResolvedValue(undefined);
       const deletePromise = service.deleteMediaObject('uuid.png', removeFn);
 
@@ -1222,6 +1239,7 @@ describe('CmsService', () => {
       const writePromise = service.createContent({
         fields: { faqPicks: '11111111-1111-1111-1111-111111111111' },
       } as never);
+      await settle();
       const removePromise = service.removeFaq(
         '11111111-1111-1111-1111-111111111111',
         3,
@@ -1292,6 +1310,7 @@ describe('CmsService', () => {
       const writePromise = service.createProduct({
         images: [`${PUBLIC_URL}/uuid.png`],
       } as never);
+      await settle();
       const removeFn = jest.fn().mockResolvedValue(undefined);
       const deletePromise = service.deleteMediaObject('uuid.png', removeFn);
 

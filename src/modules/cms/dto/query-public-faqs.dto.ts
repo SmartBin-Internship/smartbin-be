@@ -1,7 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEnum, IsOptional } from 'class-validator';
 import { CmsFaqType } from '../entities/cms-faq.entity';
-import { PublicLangQueryDto } from './public-lang-query.dto';
+import { CmsLocale } from '../cms-locale';
 
 /**
  * The pre-`ReplaceCmsFaqCategoryWithType` classification, kept only so a
@@ -45,7 +45,15 @@ export const LEGACY_CATEGORY_TO_FAQ_TYPE: Record<
   [LegacyCmsFaqCategory.TROUBLESHOOTING]: CmsFaqType.SUPPORT,
 };
 
-export class QueryPublicFaqsDto extends PublicLangQueryDto {
+export class QueryPublicFaqsDto {
+  @ApiPropertyOptional({
+    description: 'Requested public-site language',
+    enum: CmsLocale,
+  })
+  @IsOptional()
+  @IsEnum(CmsLocale)
+  lang?: CmsLocale;
+
   @ApiPropertyOptional({
     description: 'Filter by question type',
     enum: CmsFaqType,
