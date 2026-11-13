@@ -200,7 +200,11 @@ export class IotService {
       }
     }
 
-    if (parsedFill === undefined && rawFill != null && !isNaN(Number(rawFill))) {
+    if (
+      parsedFill === undefined &&
+      rawFill != null &&
+      !isNaN(Number(rawFill))
+    ) {
       parsedFill = Number(rawFill);
     }
 

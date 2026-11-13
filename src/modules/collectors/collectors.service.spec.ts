@@ -527,6 +527,7 @@ describe('CollectorsService', () => {
         name: 'Collector 1',
         role: UserRole.COLLECTOR,
         isActive: true,
+        district: 'Daun Penh',
       });
 
       mockBinRepo.findOne.mockResolvedValueOnce({
@@ -607,12 +608,35 @@ describe('CollectorsService', () => {
       );
     });
 
+    it('should reject a collector from collecting a bin in another district', async () => {
+      mockUserRepo.findOne.mockResolvedValueOnce({
+        id: 'collector-1',
+        name: 'Collector 1',
+        role: UserRole.COLLECTOR,
+        isActive: true,
+        district: 'Daun Penh',
+      });
+
+      mockBinRepo.findOne.mockResolvedValueOnce({
+        id: 'bin-1',
+        district: 'Toul Kork',
+        ownerId: 'owner-1',
+        name: 'Bin One',
+      });
+
+      await expect(
+        service.createCollectionLog(collectorUser, dto),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockDataSource.transaction).not.toHaveBeenCalled();
+    });
+
     it('should not emit WebSocket events on idempotent replay', async () => {
       mockUserRepo.findOne.mockResolvedValueOnce({
         id: 'collector-1',
         name: 'Collector 1',
         role: UserRole.COLLECTOR,
         isActive: true,
+        district: 'Daun Penh',
       });
 
       mockBinRepo.findOne.mockResolvedValueOnce({
@@ -680,6 +704,7 @@ describe('CollectorsService', () => {
         name: 'Collector 1',
         role: UserRole.COLLECTOR,
         isActive: true,
+        district: 'Daun Penh',
       });
 
       mockBinRepo.findOne.mockResolvedValueOnce({
@@ -703,6 +728,7 @@ describe('CollectorsService', () => {
         name: 'Collector 1',
         role: UserRole.COLLECTOR,
         isActive: true,
+        district: 'Daun Penh',
       });
 
       mockBinRepo.findOne.mockResolvedValueOnce({
@@ -726,6 +752,7 @@ describe('CollectorsService', () => {
         name: 'Collector 1',
         role: UserRole.COLLECTOR,
         isActive: true,
+        district: 'Daun Penh',
       });
 
       mockBinRepo.findOne.mockResolvedValueOnce({
@@ -756,6 +783,7 @@ describe('CollectorsService', () => {
         name: 'Collector 1',
         role: UserRole.COLLECTOR,
         isActive: true,
+        district: 'Daun Penh',
       });
 
       mockBinRepo.findOne.mockResolvedValueOnce({
