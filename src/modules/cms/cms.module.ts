@@ -5,6 +5,7 @@ import { CmsFaq } from './entities/cms-faq.entity';
 import { CmsProduct } from './entities/cms-product.entity';
 import { CmsService } from './cms.service';
 import { CmsController } from './cms.controller';
+import { CmsTranslatorService } from './cms-translator.service';
 import { MinioModule } from '../media/minio.module';
 
 @Module({
@@ -15,7 +16,7 @@ import { MinioModule } from '../media/minio.module';
     MinioModule,
   ],
   controllers: [CmsController],
-  providers: [CmsService],
+  providers: [CmsService, CmsTranslatorService],
   exports: [CmsService, TypeOrmModule],
 })
 export class CmsModule {}

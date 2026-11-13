@@ -13,6 +13,11 @@ import {
   CmsPublishPage,
 } from '../entities/cms-content.entity';
 import { IsStringRecord } from './is-string-record.validator';
+import {
+  CONTENT_TRANSLATION_SCHEMA,
+  IsCmsTranslations,
+} from './is-cms-translations.validator';
+import type { CmsContentTranslation, CmsTranslations } from '../cms-locale';
 
 export class CreateCmsContentDto {
   @ApiProperty({ enum: CmsContentType })
@@ -104,4 +109,16 @@ export class CreateCmsContentDto {
   @IsOptional()
   @IsStringRecord()
   fields?: Record<string, string>;
+
+  // Non-nullable column (default `{}`): omit to leave as-is, `{}` to clear.
+  @ApiPropertyOptional({
+    description:
+      'Khmer/Chinese overlays of heading, body, buttonLabel and text `fields`. English stays in the fields above; a missing translation falls back to it.',
+    type: 'object',
+    additionalProperties: true,
+    example: { km: { heading: 'ចំណងជើង', fields: { title: 'ចំណងជើង' } } },
+  })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsCmsTranslations(CONTENT_TRANSLATION_SCHEMA)
+  translations?: CmsTranslations<CmsContentTranslation>;
 }

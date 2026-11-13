@@ -327,7 +327,10 @@ export class MinioService implements OnModuleInit {
       );
       const originalName = name?.trim() || pathName || 'remote-image';
 
-      return this.storeBuffer(buffer, originalName);
+      // `return await`, not `return`: the finally block below awaits, and a
+      // bare returned promise that rejects during that await has no handler
+      // attached yet — Node reports it as an unhandled rejection and exits.
+      return await this.storeBuffer(buffer, originalName);
     } finally {
       // The fetch timeout and dispatcher are both kept open until the body
       // above is fully read — clearing/closing either earlier would either

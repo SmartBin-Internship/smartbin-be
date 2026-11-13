@@ -326,6 +326,18 @@ export class CollectorsService {
       throw new NotFoundException(`SmartBin with ID ${dto.binId} not found`);
     }
 
+    // Collectors may only collect bins assigned to their own district.
+    // Admins may record a collection on behalf of a collector and are
+    // governed by their own jurisdiction rules below.
+    if (
+      actor.role === UserRole.COLLECTOR &&
+      !isMatchingDistrict(collector.district, bin.district)
+    ) {
+      throw new ForbiddenException(
+        'Collectors can only collect bins in their assigned district',
+      );
+    }
+
     // 3. Enforce district jurisdiction for Sub-Admin
     assertDistrictJurisdiction(
       actor,

@@ -761,6 +761,38 @@ describe('MinioService', () => {
         service.uploadFromUrl('http://example.com/a.png'),
       ).rejects.toThrow(/Unsupported image format/);
     });
+
+    it('does not leak an unhandled rejection while the dispatcher closes', async () => {
+      // Regression: a bare `return this.storeBuffer(...)` inside try/finally
+      // left its rejection unhandled while the finally block awaited
+      // dispatcher.close(), which crashed the whole process.
+      const service = await build();
+      dnsMock.lookup.mockResolvedValue([{ address: '93.184.216.34' }]);
+      fetchMock.mockResolvedValue(
+        fakeRemoteResponse({
+          bodyChunks: [Buffer.from('<!doctype html>not an image')],
+        }),
+      );
+      const closeSpy = jest
+        .spyOn(Agent.prototype, 'close')
+        .mockImplementation(
+          () => new Promise<void>((resolve) => setImmediate(resolve)),
+        );
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        await expect(
+          service.uploadFromUrl('http://example.com/a.png'),
+        ).rejects.toThrow(/Unsupported image format/);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        closeSpy.mockRestore();
+      }
+    });
   });
 
   describe('remove', () => {

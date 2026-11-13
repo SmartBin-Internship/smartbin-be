@@ -1,6 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEnum, IsOptional, IsString } from 'class-validator';
 import { CmsProductCapacity } from '../entities/cms-product.entity';
+import { CmsLocale } from '../cms-locale';
 
 export enum PublicProductSort {
   NEWEST = 'newest',
@@ -8,6 +9,14 @@ export enum PublicProductSort {
 }
 
 export class QueryPublicProductsDto {
+  @ApiPropertyOptional({
+    description: 'Requested public-site language',
+    enum: CmsLocale,
+  })
+  @IsOptional()
+  @IsEnum(CmsLocale)
+  lang?: CmsLocale;
+
   @ApiPropertyOptional({
     description: 'Filter by product capacity',
     enum: CmsProductCapacity,

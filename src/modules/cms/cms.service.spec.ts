@@ -13,8 +13,17 @@ import { CmsProduct, CmsProductStatus } from './entities/cms-product.entity';
 import { PublicProductSort } from './dto/query-public-products.dto';
 import { LegacyCmsFaqCategory } from './dto/query-public-faqs.dto';
 import { MinioService } from '../media/minio.service';
+import { CmsLocale } from './cms-locale';
+import { CmsTranslatorService } from './cms-translator.service';
 
 const PUBLIC_URL = 'https://cdn.example.com';
+
+/**
+ * Drains pending microtasks so a write started just before has run its async
+ * pre-lock work (`withTranslations`) and holds its lock — letting a race test
+ * pick which side locks first.
+ */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 /**
  * Stands in for `dataSource.transaction`, implementing the same per-key
@@ -121,6 +130,13 @@ describe('CmsService', () => {
     ),
     urlFromKey: jest.fn((key: string) => `${PUBLIC_URL}/${key}`),
   };
+  // Disabled, so writes keep the admin's payload as-is and never hit the API.
+  const translator = {
+    enabled: false,
+    translateContent: jest.fn(),
+    translateProduct: jest.fn(),
+    translateFaq: jest.fn(),
+  };
   let dataSource: ReturnType<typeof createMockDataSource>;
 
   beforeEach(async () => {
@@ -135,6 +151,7 @@ describe('CmsService', () => {
         { provide: getRepositoryToken(CmsFaq), useValue: faqRepo },
         { provide: MinioService, useValue: minioService },
         { provide: DataSource, useValue: dataSource },
+        { provide: CmsTranslatorService, useValue: translator },
       ],
     }).compile();
 
@@ -215,6 +232,30 @@ describe('CmsService', () => {
       expect(content.imageUrl).toBeNull();
       expect(content.fields).toBeNull();
     });
+
+    it('serves the requested language and still resolves shared media', async () => {
+      contentRepo.find.mockResolvedValue([
+        {
+          heading: 'Get in Touch',
+          fields: { title: 'Get in Touch', image: 'media:hero.png' },
+          translations: {
+            km: { heading: 'ទំនាក់ទំនង', fields: { title: 'ទំនាក់ទំនង' } },
+          },
+        },
+      ]);
+
+      const [content] = await service.findPublishedContent(
+        CmsPublishPage.CONTACT,
+        CmsLocale.KM,
+      );
+
+      expect(content.heading).toBe('ទំនាក់ទំនង');
+      expect(content.fields).toEqual({
+        title: 'ទំនាក់ទំនង',
+        image: `${PUBLIC_URL}/hero.png`,
+      });
+      expect(content).not.toHaveProperty('translations');
+    });
   });
 
   describe('findPublishedProducts', () => {
@@ -261,6 +302,49 @@ describe('CmsService', () => {
         expect.anything(),
       );
     });
+
+    it('also searches the translated name/tagline when a language is set', async () => {
+      productQueryBuilder.getMany.mockResolvedValue([]);
+      await service.findPublishedProducts({
+        search: 'ធុង',
+        lang: CmsLocale.KM,
+      });
+      expect(productQueryBuilder.andWhere).toHaveBeenCalledWith(
+        expect.stringContaining("product.translations -> :lang ->> 'name'"),
+        { search: '%ធុង%', lang: CmsLocale.KM },
+      );
+    });
+
+    it('searches English only for lang=en', async () => {
+      productQueryBuilder.getMany.mockResolvedValue([]);
+      await service.findPublishedProducts({
+        search: 'pro',
+        lang: CmsLocale.EN,
+      });
+      expect(productQueryBuilder.andWhere).toHaveBeenCalledWith(
+        '(product.name ILIKE :search OR product.tagline ILIKE :search)',
+        { search: '%pro%' },
+      );
+    });
+
+    it('returns each product in the requested language', async () => {
+      productQueryBuilder.getMany.mockResolvedValue([
+        {
+          id: 'p1',
+          name: 'SmartBin Pro',
+          features: [],
+          benefits: [],
+          applications: [],
+          specifications: [],
+          translations: { zh: { name: '智能垃圾桶 Pro' } },
+        },
+      ]);
+      const [product] = await service.findPublishedProducts({
+        lang: CmsLocale.ZH,
+      });
+      expect(product.name).toBe('智能垃圾桶 Pro');
+      expect(product).not.toHaveProperty('translations');
+    });
   });
 
   describe('findPublishedProduct', () => {
@@ -276,6 +360,20 @@ describe('CmsService', () => {
       await expect(service.findPublishedProduct('p1')).resolves.toEqual({
         id: 'p1',
       });
+    });
+
+    it('returns the product in the requested language', async () => {
+      productRepo.findOne.mockResolvedValue({
+        id: 'p1',
+        tagline: 'AI-guided',
+        features: [],
+        benefits: [],
+        applications: [],
+        specifications: [],
+        translations: { km: { tagline: 'ដោយ AI' } },
+      });
+      const product = await service.findPublishedProduct('p1', CmsLocale.KM);
+      expect(product.tagline).toBe('ដោយ AI');
     });
   });
 
@@ -333,6 +431,19 @@ describe('CmsService', () => {
           where: expect.objectContaining({ type: CmsFaqType.MONITORING }),
         }),
       );
+    });
+
+    it('returns FAQs in the requested language', async () => {
+      faqRepo.find.mockResolvedValue([
+        {
+          question: 'What is a Smart Bin?',
+          answer: 'A connected bin.',
+          translations: { zh: { question: '什么是 Smart Bin？' } },
+        },
+      ]);
+      const [faq] = await service.findPublishedFaqs({ lang: CmsLocale.ZH });
+      expect(faq.question).toBe('什么是 Smart Bin？');
+      expect(faq.answer).toBe('A connected bin.');
     });
 
     it('does not narrow at all when neither field is sent', async () => {
@@ -473,6 +584,7 @@ describe('CmsService', () => {
       const writePromise = service.createContent({
         image: 'media:uuid.png',
       } as never);
+      await settle();
       const removeFn = jest.fn().mockResolvedValue(undefined);
       const deletePromise = service.deleteMediaObject('uuid.png', removeFn);
 
@@ -1127,6 +1239,7 @@ describe('CmsService', () => {
       const writePromise = service.createContent({
         fields: { faqPicks: '11111111-1111-1111-1111-111111111111' },
       } as never);
+      await settle();
       const removePromise = service.removeFaq(
         '11111111-1111-1111-1111-111111111111',
         3,
@@ -1197,6 +1310,7 @@ describe('CmsService', () => {
       const writePromise = service.createProduct({
         images: [`${PUBLIC_URL}/uuid.png`],
       } as never);
+      await settle();
       const removeFn = jest.fn().mockResolvedValue(undefined);
       const deletePromise = service.deleteMediaObject('uuid.png', removeFn);
 
