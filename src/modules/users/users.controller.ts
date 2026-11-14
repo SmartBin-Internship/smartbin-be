@@ -34,7 +34,7 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { UserRole } from './entities/user.entity';
-import { RequestUserWithDistrict } from '../../common/utils/district-jurisdiction.util';
+import type { RequestUserWithDistrict } from '../../common/utils/district-jurisdiction.util';
 
 const avatarUploadDir = join(process.cwd(), 'uploads', 'avatars');
 

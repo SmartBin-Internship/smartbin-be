@@ -30,10 +30,8 @@ import { UserRole } from '../users/entities/user.entity';
 import { IotService } from './iot.service';
 import { ChirpStackUplinkDto } from './dto/chirpstack-uplink.dto';
 
-import {
-  ChirpstackBridgeService,
-  RequestUser,
-} from './chirpstack-bridge.service';
+import { ChirpstackBridgeService } from './chirpstack-bridge.service';
+import type { RequestUser } from './chirpstack-bridge.service';
 
 @ApiTags('IoT / ChirpStack')
 @Controller('iot')

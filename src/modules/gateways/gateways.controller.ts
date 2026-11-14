@@ -24,7 +24,8 @@ import {
   ApiSecurity,
   ApiHeader,
 } from '@nestjs/swagger';
-import { GatewaysService, RequestUser } from './gateways.service';
+import { GatewaysService } from './gateways.service';
+import type { RequestUser } from './gateways.service';
 import { CreateGatewayDto } from './dto/create-gateway.dto';
 import { UpdateGatewayDto } from './dto/update-gateway.dto';
 import { QueryGatewaysDto } from './dto/query-gateways.dto';

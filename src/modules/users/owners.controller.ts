@@ -16,7 +16,8 @@ import {
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
-import { UserService, OwnerDetailsResponse } from './users.service';
+import { UserService } from './users.service';
+import type { OwnerDetailsResponse } from './users.service';
 import { CreateOwnerDto } from './dto/create-owner.dto';
 import { UpdateOwnerDto } from './dto/update-owner.dto';
 import { ResetOwnerPasswordDto } from './dto/reset-owner-password.dto';
@@ -26,7 +27,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
-import { RequestUserWithDistrict } from '../../common/utils/district-jurisdiction.util';
+import type { RequestUserWithDistrict } from '../../common/utils/district-jurisdiction.util';
 import { UserRole } from './entities/user.entity';
 
 /**

@@ -19,8 +19,9 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { Response } from 'express';
-import { AlertsService, RequestUser } from './alerts.service';
+import type { Response } from 'express';
+import { AlertsService } from './alerts.service';
+import type { RequestUser } from './alerts.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';

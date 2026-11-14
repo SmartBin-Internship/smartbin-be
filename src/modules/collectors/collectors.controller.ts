@@ -16,7 +16,8 @@ import {
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
-import { CollectorsService, RequestUser } from './collectors.service';
+import { CollectorsService } from './collectors.service';
+import type { RequestUser } from './collectors.service';
 import { CreateCollectorDto } from './dto/create-collector.dto';
 import { UpdateCollectorDto } from './dto/update-collector.dto';
 import { CreateCollectionLogDto } from './dto/create-collection-log.dto';

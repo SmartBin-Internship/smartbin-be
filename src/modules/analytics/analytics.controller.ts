@@ -12,8 +12,9 @@ import {
   ApiResponse,
   ApiBearerAuth,
 } from '@nestjs/swagger';
-import { Response } from 'express';
-import { AnalyticsService, RequestUser } from './analytics.service';
+import type { Response } from 'express';
+import { AnalyticsService } from './analytics.service';
+import type { RequestUser } from './analytics.service';
 import { AnalyticsFilterDto } from './dto/analytics-filter.dto';
 import { ExportFormat, ExportReportDto } from './dto/export-report.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';

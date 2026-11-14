@@ -20,7 +20,8 @@ import {
   ApiResponse,
   ApiQuery,
 } from '@nestjs/swagger';
-import { BinsService, RequestUser } from './bins.service';
+import { BinsService } from './bins.service';
+import type { RequestUser } from './bins.service';
 import { CreateBinDto } from './dto/create-bin.dto';
 import { UpdateBinDto } from './dto/update-bin.dto';
 import { UpdateBinStatusDto } from './dto/update-bin-status.dto';

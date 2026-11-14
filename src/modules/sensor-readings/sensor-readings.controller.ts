@@ -24,7 +24,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { CreateSensorReadingDto } from './dto/create-sensor-reading.dto';
 import { QuerySensorReadingsDto } from './dto/query-sensor-readings.dto';
 import { QueryBinReadingsDto } from './dto/query-bin-readings.dto';
-import { RequestUser } from '../bins/bins.service';
+import type { RequestUser } from '../bins/bins.service';
 import { UserRole } from '../users/entities/user.entity';
 
 @ApiTags('Sensor Readings')
